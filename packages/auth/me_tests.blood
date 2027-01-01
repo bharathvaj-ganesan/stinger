@@ -104,6 +104,16 @@ fn own_behaviors() needs { http.App, sql.Db } fails { sql.Error, std.json.Bad } 
     assert as_user(again, .Delete, "/sessions").status == 204
     for token in [again, laptop] { assert as_user(token, .Get, "").status == 401 }
 
+    // A stolen session does not help to guess the password for long.
+    let carol = std.json.decode<Me.Info>(text(with_key(.Post, "", "{\"email\": \"carol@example.com\", \"password\": \"purple monkey\"}")))?
+    let stolen = sign_in_as("carol@example.com", "purple monkey", "Thief")
+    let tries = [as_user(stolen, .Put, "/password", "{\"current\": \"guess $i\", \"new\": \"long enough\"}").status for i in 0..11]
+    assert tries[..10].to_vec() == [422u16 for _ in 0..10]
+    assert tries[10] == 429
+    assert as_user(stolen, .Post, "/delete", "{\"password\": \"purple monkey\"}").status == 429
+    assert with_key(.Delete, "/${carol.id}").status == 204
+    let _ = sql"DELETE FROM left_accounts".exec()?
+
     // The last super admin stays, whoever asks.
     assert set_super_admin("nobody@example.com", true)? == .Missing
     assert set_super_admin("ada@example.com", false)? == .LastSuperAdmin
@@ -126,8 +136,8 @@ fn own_behaviors() needs { http.App, sql.Db } fails { sql.Error, std.json.Bad } 
     assert sql"SELECT count(*) FROM left_accounts WHERE id = 'stuck'".scalar<i64>()? == 0
 }
 
-fn own_app() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, std.json.Bad, stinger.http.BadRoutes } {
-    provide { stinger.page.Assets.None, stinger.http.ErrorPages.None, crypto.Unaudited, stinger.http.Current.Live, stinger.db.TestDb(own_schema()) } {
+fn own_app() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, std.json.Bad, stinger.http.BadRoutes, std.os.Errno } {
+    provide { Named, stinger.limits.Store.Memory(1000), stinger.page.Assets.None, stinger.http.ErrorPages.None, crypto.Unaudited, stinger.http.Current.Live, stinger.db.TestDb(own_schema()) } {
         provide {
             Passwords.Argon2(CHEAP, 2), Sessions, Leaving.Traced, Pages.Live("Test"), Me.Live, Users.Live(.Some(std.Redacted.new("$KEY"))), Own.Live, Own.Http.App,
             stinger.http.Stack(own_rules(), .{}),

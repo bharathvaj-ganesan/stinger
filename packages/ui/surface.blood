@@ -1,0 +1,97 @@
+/// What holds content: cards, sections, alerts and the frame of a page.
+namespace stinger.ui
+
+pub struct Alert {
+    pub tone: Tone = .Neutral,
+    pub text: str = "",
+    /// Buttons that help.
+    pub actions: html.Html = html.Html.empty(),
+}
+
+/// Something the person should know. Screen readers say a `Danger` at once and others when they
+/// are free, so it may also appear later.
+pub fn alert(title: str, o: Alert = .{}) -> html.Html {
+    html"""
+        <div class="alert ${tone_class(o.tone)}" role="${if o.tone is .Danger { "alert" } else { "status" }}">${icon(sign_of(o.tone))}
+        <div class="grow"><p class="strong">$title</p>${html.when(o.text != "") { html"<p>${o.text}</p>" }}</div>
+        ${html.when(!o.actions.is_empty()) { html"<div class=\"actions\">${o.actions}</div>" }}</div>
+        """
+}
+
+pub struct Card {
+    pub title: str = "",
+    pub text: str = "",
+    pub actions: html.Html = html.Html.empty(),
+    pub footer: html.Html = html.Html.empty(),
+    /// Lets a list or a table reach the edges.
+    pub flush: bool = false,
+}
+
+/// A raised surface for one thing.
+pub fn card(content: html.Html, o: Card = .{}) -> html.Html {
+    html"""
+        <section class="card">${heading(o.title, o.text, html.Html.empty(), o.actions)}
+        <div class="${if o.flush { "card-flush" } else { "card-body" }}">$content</div>
+        ${html.when(!o.footer.is_empty()) { html"<div class=\"card-footer\">${o.footer}</div>" }}</section>
+        """
+}
+
+pub struct Section {
+    pub text: str = "",
+    /// Beside the title, such as a count.
+    pub beside: html.Html = html.Html.empty(),
+    pub actions: html.Html = html.Html.empty(),
+}
+
+/// A titled part of a page.
+pub fn section(title: str, content: html.Html, o: Section = .{}) -> html.Html {
+    html"<section class=\"section\">${heading(title, o.text, o.beside, o.actions)}$content</section>"
+}
+
+/// The heading of a card or a section.
+priv fn heading(title: str, text: str, beside: html.Html, actions: html.Html) -> html.Html {
+    if title == "" && text == "" && actions.is_empty() { return html.Html.empty() }
+    html"""
+        <header class="heading"><div class="grow">${html.when(title != "") { html"<h2>$title</h2>" }}$beside${html.when(text != "") { html"<p>$text</p>" }}</div>
+        ${html.when(!actions.is_empty()) { html"<div class=\"actions\">$actions</div>" }}</header>
+        """
+}
+
+@derive(Copy, Eq)
+pub enum Width { Narrow, Normal, Wide, Full }
+
+pub struct PageFrame {
+    pub text: str = "",
+    /// Beside the title, such as a [[status]].
+    pub beside: html.Html = html.Html.empty(),
+    pub actions: html.Html = html.Html.empty(),
+    /// Above the title: [[trail]].
+    pub trail: html.Html = html.Html.empty(),
+    pub width: Width = .Normal,
+}
+
+/// The title of a page and what is on it. Put it into `<main>`. It has the page's only `<h1>`.
+pub fn page(title: str, content: html.Html, o: PageFrame = .{}) -> html.Html {
+    let width = match o.width { .Narrow => "narrow", .Normal => "", .Wide => "wide", .Full => "full" }
+    html"""
+        <div class="page $width">${o.trail}
+        <header class="page-head"><div class="grow"><div class="title"><h1>$title</h1>${o.beside}</div>${html.when(o.text != "") { html"<p>${o.text}</p>" }}</div>
+        ${html.when(!o.actions.is_empty()) { html"<div class=\"actions\">${o.actions}</div>" }}</header>
+        $content</div>
+        """
+}
+
+/// The way to this page: the pages above it as `(label, address)`, and its own name.
+///
+///     stinger.ui.trail([("Jobs", "/jobs")], job.name)
+pub fn trail(above: [(str, str)], here: str) -> html.Html {
+    html"""
+        <nav class="trail" aria-label="Breadcrumb"><ol>${[html"<li><a href=\"$href\">$label</a>${icon(.ChevronRight)}</li>" for (label, href) in above]}
+        <li aria-current="page">$here</li></ol></nav>
+        """
+}
+
+/// Details that open below their title. The browser does it, and remembers it while the page changes.
+pub fn collapsible(title: str, content: html.Html, open: bool = false) -> html.Html {
+    html"<details class=\"collapse\" ${html.flag("open", open)}><summary>${icon(.ChevronRight)}$title</summary><div>$content</div></details>"
+}

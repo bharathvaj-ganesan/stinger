@@ -78,6 +78,7 @@ pub layer Stack(rules: Vec<Rule>, options: Options): http.App, Guarded
             let page = if (req.header("Accept") ?? "").contains("text/html") { ErrorPages.page(req, p) } else { Option<http.Response>.None }
             res = match move page { .Some(html) => html, .None => http.Response { headers: res.headers, ..http.Response.problem_json(p.status, p) } }
         }
+        if res.content_type.starts_with("text/html") { res = themed(move res, req.header("Cookie") ?? "") }
         if has_cors { req.apply_cors(mut res, options.cors) }
         for (name, value) in options.headers {
             if res.header(name) is .None { res = res.with_added_header(name, value) }
@@ -98,6 +99,25 @@ pub layer Stack(rules: Vec<Rule>, options: Options): http.App, Guarded
 }
 
 const REQUEST_ID: str = "X-Request-Id"
+
+/// Puts the person's choice of light or dark, which `ui.js` of `stinger.ui` keeps in the cookie
+/// `theme`, on the `<html>` that `stinger.page` writes, so that the first paint is right already. Here
+/// it reaches every page, also those for errors.
+priv fn themed(move res: http.Response, cookies: str) -> http.Response {
+    for cookie in cookies.split(";") {
+        let pair = cookie.trim()
+        // Nothing else from a cookie gets into a page.
+        if pair != "theme=light" && pair != "theme=dark" { continue }
+        if res.body is .Text(text) && text.starts_with(PAGE_START) {
+            res.body = .Text("<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"${pair["theme=".len()..]}\"${text[PAGE_START.len()..]}")
+        }
+        break
+    }
+    res
+}
+
+/// How every document of `stinger.page` begins.
+const PAGE_START: str = "<!DOCTYPE html>\n<html lang=\"en\""
 
 /// Identifies the caller, remembers them for the handler, and returns the refusal if they may not pass.
 priv fn refusal(access: Access, req: http.Request, id: str) -> Option<http.Response> needs { Auth, Current } {

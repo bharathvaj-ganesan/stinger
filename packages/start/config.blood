@@ -10,8 +10,9 @@ pub struct Env {
     @config.Config(env: "HOST") pub host: str = "127.0.0.1",
     /// What the address bar shows, such as `https://app.example.com`. Passkeys and AI clients belong to it.
     @config.Config(env: "ORIGIN") pub origin: Option<str>,
-    /// Addresses of proxies, separated by commas. Only these may say who a client is.
-    @config.Config(env: "TRUSTED_PROXIES") pub trusted_proxies: str = "",
+    /// Addresses of proxies, separated by commas. Only these may say who a client is. One on this machine
+    /// is believed by default.
+    @config.Config(env: "TRUSTED_PROXIES") pub trusted_proxies: str = "127.0.0.1,::1",
     /// Opens `/api/users` to programs. At least 32 characters. Without it, those routes do not exist.
     @config.Config(env: "ADMIN_AUTH_KEY") pub admin_key: Option<std.Redacted<str>>,
     /// The folder of uploaded files.
@@ -57,13 +58,10 @@ pub struct Config {
     pub passwords: crypto.argon2.Params = stinger.auth.STRONG,
 }
 
-/// Against guessing and flooding. Those of AI clients that sign in are in `OauthLimits`.
+/// Against guessing and flooding, by address. `stinger.auth` also counts the attempts on each account. Those of AI clients that sign in are in `OauthLimits`.
 pub fn usual_limits() -> Vec<stinger.limits.Limit> {
     [
-        .{
-            name: "sign-in", max: 20, window_s: 900,
-            routes: ["POST /login", "POST /setup", "POST /api/passkeys/ceremony/login/*", "PUT /api/me/password", "POST /api/me/delete"],
-        },
+        stinger.auth.sign_in_limit(["POST /api/passkeys/ceremony/login/*", "PUT /api/me/password", "POST /api/me/delete"]),
         .{ name: "admin-key", routes: ["/api/users", "/api/users/*"], max: 10, window_s: 900 },
         .{ name: "upload", routes: ["POST /api/files/upload"], max: 50, window_s: 900, by: .Caller },
     ]

@@ -9,14 +9,15 @@ A full-stack framework in [Blood](https://blood-lang.org), pinned to Blood 0.0.2
 | --- | --- |
 | `packages/http` | `stinger.http`: access rules, errors, the request stack, the server |
 | `packages/db` | `stinger.db`: migrations, their risk, the `db` commands, test databases |
-| `packages/page` | `stinger.page`: pages, typed calls, assets, and `app.js`, the only JavaScript |
-| `packages/ui` | `stinger.ui`: components and `stinger.css` |
+| `packages/page` | `stinger.page`: pages, typed calls, assets, and `app.js`, which runs a page |
+| `packages/ui` | `stinger.ui`: components, `stinger.css`, and `ui.js` with the keys they need. Read its `README.md` before drawing a page |
 | `packages/auth` | `stinger.auth`: accounts, passwords, sessions, setup, and their pages |
 | `packages/start` | `stinger.start`: joins all packages into one app. The order of everything around an app is in its `serve.blood` |
 | `packages/jobs`, `kv`, `limits`, `health`, `log`, `files`, `mcp`, `passkeys`, `admin`, `peer` | Features, each with a README or notes in its files. `start` joins them |
 | `packages/ai`, `report` | Features that an app adds by itself |
 | `cli` | `stinger.cli`: the `stinger` command |
 | `examples/todos` | The example app. `stinger new` copies its `app` and `server` into a project, so keep it exemplary |
+| `examples/gallery` | Every component in every state, on one page |
 | `templates` | Other files of a new project. `common` is for all, `sqlite` and `postgres` replace files of the example. `dot-x` becomes `.x` and `{{name}}` the project's name |
 | `scripts` | What CI runs |
 
@@ -28,6 +29,7 @@ blood test --skip-tag postgres
 blood test                                # also needs PostgreSQL, see below
 scripts/smoke.sh sqlite                   # makes a project and uses it over HTTP. PORT=... when 18080 is taken
 BROWSER=1 SHOTS=/tmp/shots scripts/smoke.sh sqlite         # also in headless Chrome, which needs Node 22
+scripts/gallery.sh                        # shows every component at http://127.0.0.1:8090. CHECK=1 tries them in Chrome
 DATABASE_URL=postgres://... scripts/smoke.sh postgres      # needs an empty database
 blood build stinger.cli.main -o bin/stinger
 ```
@@ -60,6 +62,9 @@ docker run -d --rm --name stinger-test-pg -e POSTGRES_PASSWORD=stinger -p 127.0.
 - SQL of a released `schema_N()` never changes. Add `schema_N+1()`.
 - Node is only for `scripts/*.mjs`, which test in Chrome.
 - Colors, radii and type sizes come from the tokens in `packages/ui/stinger.css`.
+- A new or changed component is also in `examples/gallery`, and `scripts/gallery.mjs` uses it with the keyboard.
+- What `ui.js` writes into a page is gone after the next drawing. Keep state in the browser's own places (an open popover,
+  the focus), or write it again in `sync`.
 
 ## Traps
 
@@ -70,4 +75,6 @@ docker run -d --rm --name stinger-test-pg -e POSTGRES_PASSWORD=stinger -p 127.0.
 - `provide { TestDb(...) }` and `sql.tx_write` in the same function do not compile. Call a function with `needs { sql.Db }`.
 - `[a, b]` is an array. Write `let xs: Vec<T> = [a, b]` to push to it or to pass it as a `Vec`.
 - An `impl` of someone else's trait for someone else's type is refused, which is why `stinger.http.db` converts `sql.Error`.
+- `html"""..."""` leaves out any markup put into `<select>`. Use `html.build`, as `stinger.ui.select` does.
+- `html.decode_entities` adds 30 KB to a page's WebAssembly.
 - `blood test` prints an error as `sql.Error (tag N)`. N differs between programs.

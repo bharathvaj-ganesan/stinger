@@ -1,0 +1,53 @@
+/// What stands in for content: nothing there yet, on its way, or failed.
+namespace stinger.ui
+
+pub struct Empty {
+    pub icon: Icon = .Inbox,
+    /// What to do about it, such as a button that adds the first one.
+    pub actions: html.Html = html.Html.empty(),
+}
+
+/// Nothing is here, and why that is fine.
+pub fn empty(title: str, text: str, o: Empty = .{}) -> html.Html { hollow("", title, text, o.icon, o.actions) }
+
+/// Something did not load. Screen readers say it at once.
+pub fn failed(title: str, text: str, actions: html.Html) -> html.Html { html"<div role=\"alert\">${hollow("danger", title, text, .Alert, actions)}</div>" }
+
+priv fn hollow(class: str, title: str, text: str, sign: Icon, actions: html.Html) -> html.Html {
+    html"""
+        <div class="empty $class"><span class="sign">${icon(sign)}</span><p class="strong">$title</p>
+        ${html.when(text != "") { html"<p class=\"meta\">$text</p>" }}${html.when(!actions.is_empty()) { html"<div class=\"actions\">$actions</div>" }}</div>
+        """
+}
+
+/// A bar in the place of a line of text.
+pub fn skeleton() -> html.Html { html"<span class=\"skeleton\"></span>" }
+
+/// Stands for `rows` rows of a list.
+pub fn skeleton_list(rows: u64) -> html.Html {
+    coming(html"<div class=\"skeleton-list\">${[html"<div><span class=\"skeleton square\"></span><span class=\"grow\">${skeleton()}</span><span class=\"skeleton pill\"></span></div>" for _ in 0..rows]}</div>")
+}
+
+/// The same under a shorter name.
+pub fn loading(rows: u64) -> html.Html { skeleton_list(rows) }
+
+/// Stands for a table.
+pub fn skeleton_table(columns: u64, rows: u64) -> html.Html {
+    coming(html"<div class=\"skeleton-list\">${[html"<div>${[html"<span class=\"grow\">${skeleton()}</span>" for _ in 0..columns]}</div>" for _ in 0..rows + 1]}</div>")
+}
+
+/// Stands for a [[card]] with `lines` lines.
+pub fn skeleton_card(lines: u64) -> html.Html { coming(html"<div class=\"card card-body stack\">${[skeleton() for _ in 0..lines]}</div>") }
+
+priv fn coming(shape: html.Html) -> html.Html { html"<div role=\"status\"><span class=\"unseen\">Loading…</span><div aria-busy=\"true\">$shape</div></div>" }
+
+/// Turns while something happens. `label` says what.
+pub fn spinner(label: str) -> html.Html { html"<span class=\"waiting\" role=\"status\">${spinner_ring()}<span>$label</span></span>" }
+
+priv fn spinner_ring() -> html.Html { html"<span class=\"ring\" aria-hidden=\"true\"></span>" }
+
+/// How far something is, of 100. Without a number it only says that it goes on.
+pub fn progress(label: str, percent: Option<u64>) -> html.Html {
+    let value: Option<html.Attr> = match percent { .Some(p) => .Some(html.attr("value", "$p")), .None => .None }
+    html"<label class=\"progress\"><span>$label</span>${html.when(percent is .Some) { meta("${percent ?? 0} %") }}<progress max=\"100\" $value></progress></label>"
+}

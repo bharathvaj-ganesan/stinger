@@ -1,0 +1,11 @@
+/// Light or dark. A page follows the system until the person decides otherwise.
+namespace stinger.ui
+
+/// Lets the person choose. `ui.js` keeps the choice in a cookie and shows it at once, so a page does
+/// not hear of it. `stinger.http` reads the cookie and paints the next page right from the start.
+pub fn theme_choice() -> html.Html {
+    html"""
+        <div class="toggles" role="group" aria-label="Theme">
+        ${[html"<button type=\"button\" data-theme-choice=\"$value\" aria-label=\"$label\" data-tip=\"$label\">${icon(sign)}</button>" for (value, label, sign) in [("", "Like the system", Icon.Monitor), ("light", "Light", Icon.Sun), ("dark", "Dark", Icon.Moon)]]}</div>
+        """
+}

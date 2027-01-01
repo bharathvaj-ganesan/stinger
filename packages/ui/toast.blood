@@ -1,0 +1,44 @@
+/// Short news in the corner that goes away by itself.
+namespace stinger.ui
+
+@derive(std.Json)
+priv struct Toast { id: u64, tone: Tone, title: str, text: str }
+
+/// What a page keeps in its state for its toasts.
+@derive(std.Json)
+pub struct Toasts { priv shown: Vec<Toast>, priv last: u64 }
+
+pub fn Toasts.none() -> Toasts { Toasts { shown: [], last: 0 } }
+
+/// Says `title`. Use it for what the page does not show anyway.
+pub fn Toasts.say(mut t: Toasts, title: str, o: News = .{}) {
+    t.last += 1
+    t.shown.push(Toast { id: t.last, tone: o.tone, title: title.clone(), text: o.text.clone() })
+    let last = t.last
+    t.shown.retain({ x => x.id + MOST_TOASTS > last })
+}
+
+pub struct News { pub tone: Tone = .Success, pub text: str = "" }
+
+pub fn Toasts.drop(mut t: Toasts, id: u64) { t.shown.retain({ x => x.id != id }) }
+
+pub fn Toasts.len(t: Toasts) -> u64 { t.shown.len() }
+
+priv const MOST_TOASTS: u64 = 4
+
+/// Draw it once, at the end of the page, also while there is nothing to say: screen readers only
+/// hear news in a place they already know. `close` makes the message that drops a toast. `ui.js`
+/// sends it after a while, except for a `Danger`.
+///
+///     ${stinger.ui.toasts(s.toasts, { id => stinger.page.click(Msg.Heard { id }) })}
+pub fn toasts(t: Toasts, close: (u64) -> html.Attr) -> html.Html {
+    html"<section class=\"toasts\" aria-label=\"News\" aria-live=\"polite\" data-key=\"toasts\">${[x.draw(close(x.id)) for x in t.shown]}</section>"
+}
+
+priv fn Toast.draw(t: Toast, close: html.Attr) -> html.Html {
+    html"""
+        <div class="toast ${tone_class(t.tone)}" data-key="toast-${t.id}" ${html.flag("data-passes", t.tone != .Danger)}>${icon(sign_of(t.tone))}<div class="grow"><p class="strong">${t.title}</p>
+        ${html.when(t.text != "") { html"<p class=\"meta\">${t.text}</p>" }}</div>
+        ${button("Dismiss", close, look: .Quiet, size: .Tiny, icon: .X, icon_only: true, more: html.Attrs.new().flag("data-closer"))}</div>
+        """
+}

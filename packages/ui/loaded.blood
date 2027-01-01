@@ -1,0 +1,70 @@
+/// Data that a page loads, in a form that cannot show a failure as an empty list.
+namespace stinger.ui
+
+/// Something the page asked the server for.
+@derive(std.Json)
+pub enum Loaded<T> {
+    /// The first answer is on its way.
+    Loading,
+    /// There is nothing to show, and why. `again` while the page asks once more.
+    Failed { problem: stinger.http.Problem, again: bool },
+    /// The value. `problem` says why a later answer did not come, so the value may be old.
+    Ready { value: T, problem: Option<stinger.http.Problem> },
+}
+
+pub fn Loaded.ready<T>(move value: T) -> Loaded<T> { .Ready { value, problem: .None } }
+
+/// The page asks again. What it shows stays until the answer is there.
+pub fn Loaded.ask<T>(mut l: Loaded<T>) { if l is .Failed { problem, .. } { l = .Failed { problem: problem.clone(), again: true } } }
+
+/// Takes the answer: `s.jobs.take(reply.result())`. A value survives a failed reload, unless the
+/// server says that it is gone or not for this person.
+pub fn Loaded.take<T: std.Storable>(mut l: Loaded<T>, move answer: Result<T, stinger.http.Problem>) {
+    match move answer {
+        .Ok(value) => l = .Ready { value: move value, problem: .None },
+        .Err(p) => {
+            let gone = p.status == 401 || p.status == 403 || p.status == 404 || p.status == 410
+            l = match move std.mem.replace(mut l, Loaded<T>.Loading) {
+                .Ready { value, .. } if !gone => .Ready { value, problem: .Some(p) },
+                _ => .Failed { problem: p, again: false },
+            }
+        },
+    }
+}
+
+/// Changes the value where it stands, if there is one: `s.jobs.change({ mut jobs => jobs.push(job) })`.
+pub fn Loaded.change<T: std.Storable>(mut l: Loaded<T>, edit: (mut T) -> ()) {
+    match move std.mem.replace(mut l, Loaded<T>.Loading) {
+        .Ready { value, problem } => { edit(mut value); l = .Ready { value: move value, problem } },
+        other => l = move other,
+    }
+}
+
+/// What to show while there is no value. None of it has a default: every page decides.
+pub struct Waiting {
+    /// Shaped like the content: [[skeleton_list]], [[skeleton_table]] or [[skeleton_card]].
+    pub loading: html.Html,
+    /// The message that asks again, for a button under a failure.
+    pub retry: html.Attr,
+}
+
+/// Shows one value. `subject` completes "Could not load ...".
+///
+///     stinger.ui.loaded(s.job, "the job", loading: stinger.ui.skeleton_card(3), retry: stinger.page.click(Msg.Reload)) { job => facts_of(job) }
+pub fn loaded<T>(l: Loaded<T>, subject: str, w: Waiting, ready: (T) -> html.Html) -> html.Html {
+    match l {
+        .Loading => w.loading.clone(),
+        .Failed { problem, again } => failed("Could not load $subject", reason(problem), button("Try again", w.retry, look: .Outline, busy: again)),
+        .Ready { value, problem } => html"""
+            ${if problem is .Some(p) { alert("Could not refresh $subject", tone: .Warning, text: reason(p), actions: button("Try again", w.retry, look: .Outline, size: .Small)) } else { html.Html.empty() }}${ready(value)}
+            """,
+    }
+}
+
+/// Shows a list. `empty` is for one that loaded and has nothing in it.
+///
+///     stinger.ui.loaded_list(s.jobs, "the jobs", stinger.ui.empty("No jobs yet", ""),
+///         loading: stinger.ui.skeleton_list(5), retry: stinger.page.click(Msg.Reload)) { jobs => table_of(jobs) }
+pub fn loaded_list<T>(l: Loaded<Vec<T>>, subject: str, empty: html.Html, w: Waiting, ready: ([T]) -> html.Html) -> html.Html {
+    loaded(l, subject, w) { items => if items.is_empty() { empty.clone() } else { ready(items) } }
+}

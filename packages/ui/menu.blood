@@ -1,0 +1,56 @@
+/// Menus of actions, under a button or where somebody clicks with the right mouse button. The
+/// browser opens and closes them. `ui.js` adds the arrow keys, typing to find, and the right click.
+namespace stinger.ui
+
+/// A button with a menu. `id` is unique on the page. The options are those of the button:
+///
+///     stinger.ui.menu("job-7", "Actions for job 7", [
+///         stinger.ui.menu_item("Retry", stinger.page.click(Msg.Retry { id: 7 }), icon: .Refresh),
+///         stinger.ui.menu_line(),
+///         stinger.ui.menu_item("Delete", stinger.ui.opens("delete-7"), icon: .Trash, danger: true),
+///     ], look: .Quiet, icon: .More, icon_only: true)
+pub fn menu(id: str, label: str, items: [html.Html], o: Button = .{}) -> html.Html {
+    let opener = html.Attrs.new().set("popovertarget", id).set("aria-haspopup", "menu")
+    html"${button(label, opener, o)}${menu_list(id, label, items)}"
+}
+
+/// The menu of everything in `content`, for a right click, a long press or Shift+F10. It is a short
+/// cut: offer the same actions in plain sight too, since not everybody finds it.
+pub fn context_menu(id: str, label: str, items: [html.Html], content: html.Html) -> html.Html {
+    html"<div data-context=\"$id\">$content</div>${menu_list(id, label, items)}"
+}
+
+pub struct MenuItem {
+    pub icon: Icon = .None,
+    /// The keys that do the same, such as "⌘D". Showing them does not bind them.
+    pub keys: str = "",
+    /// For what cannot be undone.
+    pub danger: bool = false,
+    pub disabled: bool = false,
+    /// Makes it an item that is on or off.
+    pub checked: Option<bool> = .None,
+}
+
+pub fn menu_item<A: html.Render>(label: str, on: A, o: MenuItem = .{}) -> html.Html {
+    let role = if o.checked is .Some { "menuitemcheckbox" } else { "menuitem" }
+    let checked: Option<html.Attr> = match o.checked { .Some(c) => .Some(html.attr("aria-checked", "$c")), .None => .None }
+    html"<button type=\"button\" role=\"$role\" class=\"${o.class()}\" $checked $on ${html.flag("disabled", o.disabled)}>${o.inside(label)}</button>"
+}
+
+/// An item that opens another page.
+pub fn menu_link(label: str, href: str, o: MenuItem = .{}) -> html.Html { html"<a role=\"menuitem\" class=\"${o.class()}\" href=\"$href\">${o.inside(label)}</a>" }
+
+/// Names the items that follow.
+pub fn menu_heading(text: str) -> html.Html { html"<div class=\"float-heading\" role=\"presentation\">$text</div>" }
+
+pub fn menu_line() -> html.Html { html"<hr class=\"float-line\">" }
+
+priv fn menu_list(id: str, label: str, items: [html.Html]) -> html.Html {
+    html"<div class=\"float menu\" popover role=\"menu\" id=\"$id\" data-key=\"$id\" aria-label=\"$label\">$items</div>"
+}
+
+priv fn MenuItem.class(o: MenuItem) -> str { if o.danger { "float-row danger" } else { "float-row" } }
+
+priv fn MenuItem.inside(o: MenuItem, label: str) -> html.Html {
+    html"${icon(o.icon)}<span class=\"grow\">$label</span>${html.when(o.keys != "") { html"<span class=\"meta\" aria-hidden=\"true\">${o.keys}</span>" }}${html.when(o.checked == .Some(true)) { icon(.Check) }}"
+}

@@ -51,7 +51,7 @@ fn build_web(root: str, folder: str, tools: WasmTools, release: bool) needs { st
     cmd.cwd = root.clone()
     cmd.env = .Some(env_with([("BLOOD_CC", tools.clang.clone()), ("BLOOD_WASM_LD", tools.linker.clone())]))
     must_build(std.sys.Process.run_status(cmd)?, "The pages do not build.")?
-    std.sys.write_text("$root/$folder/app.js", read("$root/vendor/stinger/page/app.js")?)?
+    std.sys.write_text("$root/$folder/app.js", "${read("$root/vendor/stinger/page/app.js")?}\n${read("$root/vendor/stinger/ui/ui.js")?}")?
     std.sys.write_text("$root/$folder/app.css", "${read("$root/vendor/stinger/ui/stinger.css")?}\n${read("$root/app/app.css")?}")?
 }
 

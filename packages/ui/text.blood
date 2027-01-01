@@ -1,0 +1,22 @@
+/// Small pieces of text with a look of their own.
+namespace stinger.ui
+
+/// Supporting text, such as a time or a count.
+pub fn meta(text: str) -> html.Html { html"<span class=\"meta\">$text</span>" }
+
+/// A name, an ID or a command within a sentence.
+pub fn code(text: str) -> html.Html { html"<code>$text</code>" }
+
+/// Several lines of code or output. Long lines scroll, also with the keyboard. `label` names it.
+pub fn code_block(label: str, text: str) -> html.Html {
+    html"<pre class=\"code-block\" tabindex=\"0\" role=\"region\" aria-label=\"$label\"><code>$text</code></pre>"
+}
+
+/// Keys that are pressed together: `keys(["Ctrl", "K"])`.
+pub fn keys(names: [str]) -> html.Html { html"<span class=\"keys\">${[html"<kbd>$name</kbd>" for name in names]}</span>" }
+
+/// The label of the control with the ID `target`. [[field]] writes its own.
+pub fn label(target: str, text: str) -> html.Html { html"<label class=\"label\" for=\"$target\">$text</label>" }
+
+/// Text that only screen readers get.
+pub fn unseen(text: str) -> html.Html { html"<span class=\"unseen\">$text</span>" }

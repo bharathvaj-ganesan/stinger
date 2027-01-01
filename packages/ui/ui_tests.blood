@@ -1,0 +1,182 @@
+/// The markup that the looks, the keys and screen readers depend on. `scripts/gallery.sh` tries the
+/// components in Chrome.
+namespace stinger.ui
+
+fn text(h: html.Html) -> str { h.as_str().to_owned() }
+
+fn hears(name: str) -> html.Attr { html.attr("data-click", "{\"$name\":{}}") }
+
+fn named(name: str) -> html.Attrs { html.Attrs.new().set("name", name) }
+
+const EVIL: str = "\"><script>alert('x')</script>&"
+
+test "everything that is given as text is escaped" {
+    let pairs = [("v", EVIL), (EVIL, "l")]
+    let drawn = [
+        button(EVIL, hears(EVIL), icon_only: true), submit(EVIL), link_button(EVIL, "/"), badge(EVIL), status(EVIL),
+        alert(EVIL, text: EVIL), card(html"", title: EVIL, text: EVIL), section(EVIL, html""), page(EVIL, html"", text: EVIL), trail([(EVIL, "/")], EVIL),
+        field(EVIL, named("a").set("value", EVIL).set("placeholder", EVIL), EVIL, about: EVIL), area(EVIL, named("a"), EVIL, EVIL), select(EVIL, named("a"), pairs, EVIL, EVIL),
+        check_field(EVIL, named("a"), true, EVIL), toggle_field(EVIL, named("a"), true, EVIL), radio_field(EVIL, "a", pairs, EVIL, EVIL),
+        checkbox(EVIL, true, hears("A")), radios(EVIL, pairs, EVIL, { v => hears(v) }), toggle_group(EVIL, pairs, EVIL, { v => hears(v) }), tabs("t", EVIL, pairs, EVIL, { v => hears(v) }, html""),
+        search_select("s", EVIL, [.{ value: EVIL, label: EVIL, about: EVIL, group: EVIL, words: EVIL }], EVIL, { v => hears(v) }),
+        menu("m", EVIL, [menu_item(EVIL, hears("A"), keys: EVIL), menu_link(EVIL, "/"), menu_heading(EVIL)]), dialog("d", EVIL, html"", text: EVIL), confirm("c", EVIL, EVIL, hears("A"), text: EVIL),
+        table(EVIL, [.{ label: EVIL }], [row(EVIL, [html"$EVIL"])]), list(EVIL, [list_row(EVIL, item(EVIL, text: EVIL))]), facts([(EVIL, html"$EVIL")]), stat(EVIL, EVIL, text: EVIL),
+        empty(EVIL, EVIL), failed(EVIL, EVIL, html""), progress(EVIL, .Some(3)), spinner(EVIL), code_block(EVIL, EVIL), keys([EVIL]), tipped(EVIL), icon(.Path(EVIL)), collapsible(EVIL, html""),
+    ]
+    for d in drawn {
+        assert !text(d).contains("<script")
+        assert text(d).contains("&lt;script&gt;")
+    }
+    // An address that is code is left out.
+    assert !text(link_button("x", "javascript:alert(1)")).contains("javascript")
+}
+
+fn tipped(words: str) -> html.Html { button("x", hears("A"), more: tip(words)) }
+
+test "a button says what it is" {
+    assert text(button("Save", hears("Save"))) == "<button type=\"button\" data-click=\"{&quot;Save&quot;:{}}\" class=\"button\" ><span>Save</span></button>"
+    assert text(submit("Save", size: .Small, look: .Quiet)).starts_with("<button type=\"submit\" class=\"button quiet small\"")
+    let named = text(button("Delete", hears("D"), icon: .Trash, icon_only: true))
+    assert named.contains("aria-label=\"Delete\"") && named.contains("aria-hidden=\"true\"") && !named.contains("<span>")
+    // `disabled` would drop the focus.
+    let busy = text(button("Save", hears("S"), busy: true))
+    assert busy.contains("aria-disabled=\"true\"") && !busy.contains(" disabled")
+    assert text(button("Save", hears("S"), disabled: true)).contains(" disabled")
+}
+
+test "a state has the color of its word, and a word nobody knows is neutral" {
+    assert text(status("Failed")).contains("status danger")
+    assert text(status("completed")).contains("status success")
+    assert !text(status("nothing")).contains("danger")
+    assert text(status("nothing")).contains(">nothing<")
+}
+
+test "a field is tied to its label, its text and its error" {
+    let plain = text(field("Email", named("email").set("type", "email").set("value", "a@b.c"), ""))
+    assert plain.contains("<label class=\"label\" for=\"field-email\">Email</label>")
+    assert plain.contains("id=\"field-email\"") && plain.contains("value=\"a@b.c\"") && !plain.contains("aria-invalid")
+    let wrong = text(field("Email", named("email"), "must not be empty", about: "For news."))
+    assert wrong.contains("aria-describedby=\"field-email-about field-email-error\"") && wrong.contains("aria-invalid=\"true\"")
+    assert wrong.contains("id=\"field-email-error\" role=\"alert\">Must not be empty.</p>")
+    // Two fields of one name.
+    assert text(field("Email", named("email").set("id", "second"), "")).contains("for=\"second\"")
+    assert text(field("Email", named("email"), "", hide_label: true)).contains("class=\"unseen\" for=\"field-email\"")
+}
+
+test "what a field hears arrives as it was written" {
+    let on = html.attr("data-input", "{\"Draft\":{\"text\":\"it's <\\\"&amp;\\\">\"}}")
+    let drawn = text(select("Due", named("due"), [("a", "A"), ("b", "B")], "b", "", on: .Some(on.clone())))
+    assert drawn.contains((html"<i $on>").as_str().to_owned().replace("<i ", "").replace(">", ""))
+    assert drawn.contains("value=\"b\"") && drawn.contains("<option value=\"b\" selected=\"\">B</option>")
+    assert !text(select("Due", named("due"), [("a", "A")], "a", "")).contains("data-input")
+}
+
+test "the first line break of a text stays" {
+    assert text(area("Note", named("note"), "\nHello", "")).contains(">\n\nHello</textarea>")
+}
+
+test "a form says the problems that no field shows" {
+    let p = stinger.http.Problem { status: 422, code: "validation_failed", title: "Unprocessable", detail: "Some fields are not valid.", errors: [.{ field: "title", message: "must not be empty" }, .{ field: "owner", message: "must exist" }] }
+    let drawn = text(form_problem(p, ["title"]))
+    assert drawn.contains("Owner must exist.") && !drawn.contains("must not be empty")
+    assert form_problem(p, ["title", "owner"]).is_empty()
+    assert error_of(p.errors, "title") == "must not be empty"
+    assert error_of(p.errors, "other") == ""
+    assert text(form_problem(stinger.http.Problem { status: 0, code: "no_answer", title: "" }, [])).contains("The server could not be reached.")
+}
+
+test "a group of choices is one stop of the Tab key" {
+    let options = [("a", "A"), ("b", "B"), ("c", "C")]
+    assert stop(options, "b", "b") == "0"
+    assert stop(options, "a", "b") == "-1"
+    // Nothing is chosen.
+    assert stop(options, "a", "") == "0"
+    assert stop(options, "b", "") == "-1"
+    let drawn = text(tabs("t", "T", options, "b", { v => hears(v) }, html"Hi"))
+    assert drawn.contains("id=\"t-b\" aria-controls=\"t-panel\" aria-selected=\"true\" tabindex=\"0\"")
+    assert drawn.contains("id=\"t-panel\" aria-labelledby=\"t-b\" tabindex=\"0\">Hi</div>")
+}
+
+test "the search select shows what is chosen, in groups" {
+    let options: Vec<Found> = [.{ value: "1", label: "One", group: "Odd" }, .{ value: "2", label: "Two", group: "Even" }, .{ value: "3", label: "Three", group: "Odd" }]
+    let drawn = text(search_select("n", "Number", options, "3", { v => hears(v) }))
+    assert drawn.contains("<span class=\"grow\">Three</span>")
+    assert drawn.split("role=\"group\"").len() == 3
+    assert drawn.contains("id=\"n-2\" class=\"float-row\" aria-selected=\"true\"")
+    assert text(search_select("n", "Number", options, "", { v => hears(v) })).contains("Choose…")
+}
+
+test "a dialog of the page closes through the page" {
+    let own = text(dialog("d", "D", html"Hi"))
+    assert !own.contains("data-open") && own.contains("commandfor=\"d\" command=\"close\"")
+    let open = text(dialog("d", "D", html"Hi", open: true, close: .Some(hears("Close"))))
+    assert open.contains("data-open=\"true\" open") && open.contains("data-click=\"{&quot;Close&quot;:{}}\"") && !open.contains("command=\"close\"")
+    assert text(dialog("d", "D", html"Hi", close: .Some(hears("Close")))).contains("data-open=\"false\"")
+    let sure = text(confirm("c", "Delete?", "Delete job", hears("Delete"), danger: true))
+    assert sure.contains("role=\"alertdialog\"") && sure.contains("data-keep") && sure.contains("data-closes")
+    // The page closes it after the work is done, so the button does not.
+    assert !text(confirm("c", "Delete?", "Delete job", hears("Delete"), open: true, close: .Some(hears("Close")))).contains("data-closes")
+}
+
+test "pages leave out what is far away" {
+    assert shown(1, 1) == ""
+    assert shown(1, 3) == "1 2 3 Next page"
+    assert shown(5, 9) == "Previous page 1 … 4 5 6 … 9 Next page"
+    assert shown(9, 9) == "Previous page 1 … 8 9"
+    assert text(pagination(2, 3, { n => "?page=$n" })).contains("href=\"?page=2\" aria-label=\"Page 2\" aria-current=\"page\"")
+}
+
+fn shown(page: u64, pages: u64) -> str {
+    let parts = text(pagination(page, pages, { n => "?page=$n" })).split("<li")
+    let words: Vec<str> = []
+    for part in parts {
+        if part.contains("class=\"gap\"") { words.push("…") }
+        let label = part.split("aria-label=\"")
+        if label.len() > 1 && !label[1].starts_with("Pages") { words.push(label[1].split("\"")[0].replace("Page ", "")) }
+    }
+    std.text.join(words, " ")
+}
+
+fn said(status: u16) -> stinger.http.Problem { stinger.http.Problem { status, code: "x", title: "X" } }
+
+fn numbers(l: Loaded<Vec<u64>>) -> str {
+    text(loaded_list(l, "the numbers", empty("None", ""), loading: html"Wait", retry: hears("Again")) { ns => html"${ns.len()} numbers" })
+}
+
+test "loaded data is waited for, failed, empty or there" {
+    let l: Loaded<Vec<u64>> = .Loading
+    assert numbers(l) == "Wait"
+    l.take(.Err(said(500)))
+    assert numbers(l).contains("Could not load the numbers") && !numbers(l).contains("aria-busy")
+    l.ask()
+    assert numbers(l).contains("aria-busy=\"true\"")
+    l.take(.Ok([]))
+    assert numbers(l).contains("None")
+    l.take(.Ok([1, 2]))
+    assert numbers(l).contains("2 numbers")
+    l.change({ mut ns => ns.push(3) })
+    // A failed reload keeps what is there and says so.
+    l.take(.Err(said(503)))
+    assert numbers(l).contains("3 numbers") && numbers(l).contains("Could not refresh the numbers")
+    l.take(.Ok([1]))
+    assert !numbers(l).contains("refresh")
+    // Gone is gone.
+    l.take(.Err(said(404)))
+    assert !numbers(l).contains("1 numbers") && numbers(l).contains("Could not load")
+    // It survives the way to the browser.
+    assert std.json.encode(std.json.decode<Loaded<Vec<u64>>>(std.json.encode(l))?) == std.json.encode(l)
+}
+
+test "toasts are few, and a bad one stays" {
+    let t = Toasts.none()
+    for i in 1..=6 { t.say("News $i") }
+    assert t.len() == 4
+    t.say("Broken", tone: .Danger)
+    let drawn = text(toasts(t, { id => html.attr("data-click", "$id") }))
+    assert !drawn.contains("News 3") && drawn.contains("News 4") && drawn.contains("Broken")
+    assert drawn.split("data-passes").len() == 4
+    t.drop(7)
+    assert t.len() == 3
+    // The place is there before the news.
+    assert text(toasts(Toasts.none(), { _ => hears("x") })).contains("aria-live=\"polite\"")
+}

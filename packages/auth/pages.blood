@@ -35,7 +35,7 @@ pub service Pages {
 }
 
 pub layer Pages.Live(brand: str): Pages
-    needs { sql.Db, Passwords, stinger.http.Current, stinger.page.Assets, std.sys.Clock, std.sys.Random } {
+    needs { sql.Db, Passwords, stinger.limits.Store, stinger.limits.Client, stinger.http.Current, stinger.page.Assets, std.sys.Clock, std.sys.Random } {
     fn show_login(next: Option<str>) -> http.Response fails { http.Answered } {
         if stinger.http.db(try needs_setup())? { return go("/setup") }
         if stinger.http.Current.caller().is_some() { return go(local_path(next ?? "")) }
@@ -46,10 +46,12 @@ pub layer Pages.Live(brand: str): Pages
         only_from_here(req)?
         let errors = stinger.http.Input.problems(input)
         if !errors.is_empty() { return login_form(422, brand, input, errors, "") }
-        let .Some(account) = verify(input.email, input.password)? else {
-            return login_form(422, brand, input, [], "The email or the password is not right.")
+        match attempt(input.email, input.password, req)? {
+            .SignedIn { account_id, cookie } => go(local_path(input.next))
+                .with_added_header("Set-Cookie", session_cookie(req, start_session(account_id, req.header("User-Agent") ?? "")?, SESSION_MS / 1000)).with_added_header("Set-Cookie", cookie),
+            .Wrong => login_form(422, brand, input, [], "The email or the password is not right."),
+            .Wait { seconds } => login_form(429, brand, input, [], "Too many attempts. Try again in ${in_words(seconds)}.").with_header("Retry-After", "$seconds"),
         }
-        go(local_path(input.next)).with_added_header("Set-Cookie", session_cookie(req, start_session(account, req.header("User-Agent") ?? "")?, SESSION_MS / 1000))
     }
 
     fn logout(req: view http.Request) -> http.Response fails { http.Answered } {
