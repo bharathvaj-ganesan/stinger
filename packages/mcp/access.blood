@@ -1,0 +1,54 @@
+/// Who is behind a credential.
+namespace stinger.mcp
+
+/// The accounts of the app. Every request with a token asks it, so access ends as soon as an
+/// account is gone, and an administrator who is none any more loses the admin tools.
+pub service Accounts {
+    /// The account `id` as a caller, or `None` when it does not exist or may not sign in.
+    fn find(id: str) -> Option<stinger.http.Caller> fails { stinger.http.AuthUnavailable }
+}
+
+/// Deletes what an account can be reached with: its keys, connected apps and unused codes. Call it
+/// when the account is deleted.
+pub fn forget(account: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM mcp_codes WHERE account_id = $account".exec()?
+    let _ = sql"DELETE FROM mcp_grants WHERE account_id = $account".exec()?
+    let _ = sql"DELETE FROM mcp_keys WHERE account_id = $account".exec()?
+}
+
+/// Identifies callers of the endpoint by their access token or API key, and all others with the
+/// `Auth` to its left. Neither credential opens any other route, and nothing else, such as a
+/// session cookie, opens the endpoint.
+///
+///     provide { AppAuth, stinger.mcp.Auth(settings) } { ... }
+pub layer Auth(settings: Settings): stinger.http.Auth
+    needs { stinger.http.Auth, Accounts, sql.Db, std.sys.Clock } {
+    fn identify(req: http.Request) -> Option<stinger.http.Caller> fails { stinger.http.AuthUnavailable } {
+        if req.pattern != PATH { return stinger.http.Auth.identify(req)? }
+        let .Some(token) = req.bearer() else { return .None }
+        match try holder(settings, token) { .Ok(caller) => caller, .Err(_) => fail stinger.http.AuthUnavailable {} }
+    }
+}
+
+@derive(sql.Row)
+priv struct Held { id: str, account_id: str, resource: str }
+
+/// The account that `token` belongs to, if it is good now and for this endpoint.
+priv fn holder(settings: Settings, token: str) -> Option<stinger.http.Caller> needs { Accounts, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now()
+    let hashed = hash(token)
+    let a_while_ago = now - 60
+    let account = if token.starts_with(KEY_PREFIX) {
+        let .Some(key) = sql"SELECT id, account_id, '' AS resource FROM mcp_keys WHERE key_hash = $hashed AND (expires_at IS NULL OR expires_at > $now)".query_opt<Held>()? else { return .None }
+        // Written at most once a minute. Not knowing when a key was used is no reason to refuse it.
+        let _ = (try sql"UPDATE mcp_keys SET last_used_at = $now WHERE id = ${key.id} AND (last_used_at IS NULL OR last_used_at <= $a_while_ago)".exec()).ok()
+        key.account_id
+    } else if token.starts_with(ACCESS_PREFIX) {
+        let .Some(grant) = sql"SELECT id, account_id, resource FROM mcp_grants WHERE access_hash = $hashed AND access_expires_at > $now".query_opt<Held>()? else { return .None }
+        // The origin of the app may have changed since the token was issued.
+        if grant.resource != settings.resource() { return .None }
+        let _ = (try sql"UPDATE mcp_grants SET last_used_at = $now WHERE id = ${grant.id} AND (last_used_at IS NULL OR last_used_at <= $a_while_ago)".exec()).ok()
+        grant.account_id
+    } else { return .None }
+    Accounts.find(account) catch { stinger.http.AuthUnavailable {} => fail sql.Error.Connection }
+}

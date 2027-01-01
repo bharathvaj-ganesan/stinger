@@ -1,0 +1,291 @@
+/// The OAuth 2.1 authorization server: the authorization code flow with PKCE, tokens bound to the
+/// endpoint (RFC 8707), `iss` in every answer that goes through the browser (RFC 9207), refresh
+/// tokens that work once, and revocation (RFC 7009).
+namespace stinger.mcp
+
+priv const REQUEST_SECONDS: i64 = 600
+priv const CODE_SECONDS: i64 = 300
+
+/// A checked request that waits for an answer on the consent page, and then what its code stands
+/// for.
+@derive(std.Json)
+priv struct Parked {
+    client_id: str,
+    client_name: str,
+    client_uri: Option<str>,
+    logo_uri: Option<str>,
+    verified: bool,
+    redirect_uri: str,
+    state: Option<str>,
+    challenge: str,
+    resource: str,
+}
+
+@derive(sql.Row)
+priv struct Details { details: str, expires_at: i64 }
+
+/// The address that takes the browser back to the client.
+priv fn back(settings: Settings, redirect_uri: str, state: Option<str>, answer: [(str, str)]) -> str {
+    let out = redirect_uri.clone()
+    for (key, value) in answer { out = with_query(out, key, value) }
+    if state is .Some(s) { out = with_query(out, "state", s) }
+    with_query(out, "iss", settings.issuer())
+}
+
+priv fn with_query(base: str, key: str, value: str) -> str {
+    let out = ""
+    std.url.push_with_query(mut out, base, key, value)
+    out
+}
+
+/// The consent page with an error that must not go to the client, because nobody knows whether the
+/// redirect URI is really the client's.
+priv fn consent_error(r: Refusal) -> str { with_query(with_query(CONSENT_PATH, "error", r.code), "error_description", r.detail) }
+
+/// Checks `GET /oauth/authorize` and returns where the browser goes: to the consent page, or back
+/// to the client with an error.
+priv fn authorize(settings: Settings, query: str) -> str
+    needs { Documents, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { http.Answered } {
+    try { park(settings, once(http.Form.parse(query))?)? } catch {
+        Refusal { status, code, detail } => consent_error(Refusal { status, code, detail }),
+        e => fail e,
+    }
+}
+
+priv fn park(settings: Settings, query: Vec<(str, str)>) -> str
+    needs { Documents, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { Refusal, http.Answered } {
+    let id = field(query, "client_id")
+    if id == "" { fail refuse("invalid_request", "client_id is missing.") }
+    sweep()
+    let client = find_client(settings, id)?
+    let redirect_uri = field(query, "redirect_uri")
+    if redirect_uri == "" && client.redirect_uris.len() == 1 { redirect_uri = client.redirect_uris[0].clone() }
+    if redirect_uri == "" { fail refuse("invalid_request", "redirect_uri is missing.") }
+    if !is_registered(client.redirect_uris, redirect_uri) { fail refuse("invalid_request", "The client did not register this redirect_uri.") }
+
+    let state = http.Form.get_cloned(query, "state")
+    if (state ?? "").len() > MAX_URI { fail refuse("invalid_request", "state is too long.") }
+    let challenge = field(query, "code_challenge")
+    let resource = field(query, "resource")
+    let problem: Option<(str, str)> = if field(query, "response_type") != "code" { .Some(("unsupported_response_type", "response_type must be code.")) }
+        else if field(query, "code_challenge_method") != "S256" { .Some(("invalid_request", "PKCE is required, with code_challenge_method S256.")) }
+        else if !is_challenge(challenge) { .Some(("invalid_request", "code_challenge must be the base64url form of a SHA-256.")) }
+        else if !is_scope(field(query, "scope")) { .Some(("invalid_scope", "The only scope is $SCOPE.")) }
+        else if resource != "" && !is_resource(settings, resource) { .Some(("invalid_target", "Tokens are issued only for ${settings.resource()}.")) }
+        else { .None }
+    if problem is .Some((code, detail)) { return back(settings, redirect_uri, state, [("error", code), ("error_description", detail)]) }
+
+    let parked = Parked {
+        client_id: client.id, client_name: client.name, client_uri: client.uri, logo_uri: client.logo_uri, verified: client.verified,
+        redirect_uri, state, challenge, resource: settings.resource(),
+    }
+    let request = random_text(32)?
+    let _ = stinger.http.db(try sql"INSERT INTO mcp_requests (id, details, expires_at) VALUES ($request, ${std.json.encode(parked)}, ${now() + REQUEST_SECONDS})".exec())?
+    with_query(CONSENT_PATH, "request", request)
+}
+
+priv fn is_challenge(text: str) -> bool { text.len() == 43 && (try std.enc.base64_decode_vec(text, .UrlNoPad)).is_ok() }
+
+/// No scope means the only one.
+priv fn is_scope(text: str) -> bool {
+    for part in text.split(" ") { if part != "" && part != SCOPE { return false } }
+    true
+}
+
+/// Deletes what has expired. Nothing depends on it, as every query checks the time itself.
+priv fn sweep() needs { sql.Db, std.sys.Clock } {
+    let now = now()
+    let _ = (try sql"DELETE FROM mcp_requests WHERE expires_at <= $now".exec()).ok()
+    let _ = (try sql"DELETE FROM mcp_codes WHERE expires_at <= $now".exec()).ok()
+    let _ = (try sql"DELETE FROM mcp_grants WHERE refresh_expires_at <= $now".exec()).ok()
+}
+
+priv fn no_request() -> http.Answered {
+    stinger.http.problem(404, "authorization_request_not_found", "This request has expired or was already answered. Connect again from your app.")
+}
+
+priv fn live(row: Option<Details>) -> Option<Parked> needs { std.sys.Clock } {
+    let .Some(found) = row else { return .None }
+    if found.expires_at <= now() { return .None }
+    (try std.json.decode<Parked>(found.details)).ok()
+}
+
+priv fn pending(request: str) -> Parked needs { sql.Db, stinger.http.Current, std.sys.Clock } fails { http.Answered } {
+    live(stinger.http.db(try sql"SELECT details, expires_at FROM mcp_requests WHERE id = $request".query_opt<Details>())?) ?? fail no_request()
+}
+
+/// Records the answer of `account` and returns where the browser goes. A request is answered once.
+priv fn decide(settings: Settings, request: str, account: str, approve: bool) -> str
+    needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { http.Answered } {
+    let taken = stinger.http.db(try sql"DELETE FROM mcp_requests WHERE id = $request RETURNING details, expires_at".returning_opt<Details>())?
+    let parked = live(taken) ?? fail no_request()
+    if !approve {
+        return back(settings, parked.redirect_uri, parked.state, [("error", "access_denied"), ("error_description", "The request was denied.")])
+    }
+    let code = new_secret(CODE_PREFIX)?
+    let _ = stinger.http.db(try sql"INSERT INTO mcp_codes (code_hash, account_id, details, expires_at) VALUES (${hash(code)}, $account, ${std.json.encode(parked)}, ${now() + CODE_SECONDS})".exec())?
+    back(settings, parked.redirect_uri, parked.state, [("code", code)])
+}
+
+/// RFC 6749, section 5.1.
+@derive(std.Json)
+struct Tokens { access_token: str, token_type: str = "Bearer", expires_in: i64, refresh_token: str, scope: str = SCOPE }
+
+/// `POST /oauth/token`.
+priv fn exchange(settings: Settings, req: http.Request) -> Tokens
+    needs { Accounts, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { Refusal, http.Answered } {
+    let form = read_form(req)?
+    let client = authenticate(req, form)?
+    match field(form, "grant_type") {
+        "authorization_code" => redeem(settings, form, client)?,
+        "refresh_token" => refresh(settings, form, client)?,
+        "" => fail refuse("invalid_request", "grant_type is missing."),
+        _ => fail refuse("unsupported_grant_type", "grant_type must be authorization_code or refresh_token."),
+    }
+}
+
+priv fn bad_code() -> Refusal { refuse("invalid_grant", "The authorization code is invalid, expired or used.") }
+priv fn bad_refresh() -> Refusal { refuse("invalid_grant", "The refresh token is invalid, expired or used.") }
+
+@derive(sql.Row)
+priv struct Code { account_id: str, details: str, expires_at: i64 }
+
+priv fn redeem(settings: Settings, form: [(str, str)], client: str) -> Tokens
+    needs { Accounts, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { Refusal, http.Answered } {
+    let code = field(form, "code")
+    let verifier = field(form, "code_verifier")
+    if code == "" { fail refuse("invalid_request", "code is missing.") }
+    if verifier == "" { fail refuse("invalid_request", "code_verifier is missing.") }
+    sweep()
+    let code_hash = hash(code)
+    let row = stinger.http.db(try sql"SELECT account_id, details, expires_at FROM mcp_codes WHERE code_hash = $code_hash".query_opt<Code>())?
+    let .Some(found) = row else { return reused_code(code_hash)? }
+    let parked = try { check_code(settings, form, client, found)? } catch {
+        Refusal { status, code: kind, detail } => {
+            // Whoever presents a code uses it up, also with a wrong verifier, so there is one try.
+            let _ = stinger.http.db(try sql"DELETE FROM mcp_codes WHERE code_hash = $code_hash".exec())?
+            fail Refusal { status, code: kind, detail }
+        },
+        e => fail e,
+    }
+    let family = random_text(32)?
+    let (tokens, secrets) = mint(settings, family)?
+    let id = new_id()?
+    let insert = sql"""
+        INSERT INTO mcp_grants (id, account_id, client_id, client_name, scope, resource, code_hash, family_hash, access_hash, access_expires_at, refresh_hash, refresh_expires_at, created_at)
+        VALUES ($id, ${found.account_id}, $client, ${parked.client_name}, $SCOPE, ${parked.resource}, $code_hash, ${hash(family)}, ${secrets.access_hash}, ${secrets.access_expires_at}, ${secrets.refresh_hash}, ${secrets.refresh_expires_at}, ${now()})
+        """
+    if !stinger.http.db(try use_code(code_hash, insert))? { return reused_code(code_hash)? }
+    tokens
+}
+
+/// What a code stands for, if it is good and the form proves that it is the client's.
+priv fn check_code(settings: Settings, form: [(str, str)], client: str, found: Code) -> Parked
+    needs { Accounts, std.sys.Clock } fails { Refusal, http.Answered } {
+    let parked = live(.Some(Details { details: found.details.clone(), expires_at: found.expires_at })) ?? fail bad_code()
+    if parked.client_id != client { fail bad_code() }
+    let redirect_uri = field(form, "redirect_uri")
+    if redirect_uri != "" && redirect_uri != parked.redirect_uri { fail refuse("invalid_grant", "redirect_uri is not the one of the authorization request.") }
+    if !same(s256(field(form, "code_verifier")), parked.challenge) { fail refuse("invalid_grant", "code_verifier does not match the code_challenge.") }
+    check_resource(settings, form, parked.resource)?
+    check_account(found.account_id, bad_code())?
+    parked
+}
+
+/// Uses up the code and stores its grant, both or neither. False when somebody else used it first:
+/// their grant is then stored, as the deletion waits for it.
+priv fn use_code(code_hash: str, insert: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        if tx.exec(sql"DELETE FROM mcp_codes WHERE code_hash = $code_hash")? == 0 { return false }
+        let _ = tx.exec(insert)?
+        true
+    })?
+}
+
+/// A code that comes back was seen by somebody else, so what it was exchanged for ends.
+priv fn reused_code(code_hash: str) -> Tokens needs { sql.Db, stinger.http.Current } fails { Refusal, http.Answered } {
+    let _ = stinger.http.db(try sql"DELETE FROM mcp_grants WHERE code_hash = $code_hash".exec())?
+    fail bad_code()
+}
+
+/// What the database keeps of new tokens.
+priv struct Secrets { access_hash: str, access_expires_at: i64, refresh_hash: str, refresh_expires_at: i64 }
+
+/// A refresh token is the secret of its grant, which stays, and one that changes each time. That
+/// way an old token still names its grant, and nothing has to be kept about it.
+priv fn mint(settings: Settings, family: str) -> (Tokens, Secrets) needs { std.sys.Clock, std.sys.Random } fails { http.Answered } {
+    let access = new_secret(ACCESS_PREFIX)?
+    let turn = "$REFRESH_PREFIX$family.${random_text(32)?}"
+    let now = now()
+    let secrets = Secrets {
+        access_hash: hash(access), access_expires_at: now + settings.access_seconds,
+        refresh_hash: hash(turn), refresh_expires_at: now + settings.refresh_seconds,
+    }
+    (Tokens { access_token: access, expires_in: settings.access_seconds, refresh_token: turn }, secrets)
+}
+
+/// The secret of the grant in a refresh token, or "".
+priv fn family_of(token: str) -> str {
+    if !token.starts_with(REFRESH_PREFIX) { return "" }
+    let secrets = token[REFRESH_PREFIX.len()..token.len()].clone()
+    let parts = secrets.split(".")
+    if parts.len() == 2 { parts[0].clone() } else { "" }
+}
+
+priv fn check_resource(settings: Settings, form: [(str, str)], granted: str) fails { Refusal } {
+    let asked = field(form, "resource")
+    if granted != settings.resource() || asked != "" && !is_resource(settings, asked) {
+        fail refuse("invalid_target", "resource is not the one that was allowed.")
+    }
+}
+
+priv fn check_account(id: str, move gone: Refusal) needs { Accounts } fails { Refusal, http.Answered } {
+    match try Accounts.find(id) {
+        .Ok(.Some(_)) => {},
+        .Ok(.None) => fail gone,
+        .Err(_) => fail stinger.http.problem(503, "auth_unavailable", "The account could not be checked. Try again."),
+    }
+}
+
+@derive(sql.Row)
+priv struct Grant { id: str, account_id: str, client_id: str, resource: str, refresh_hash: str, refresh_expires_at: i64 }
+
+priv fn refresh(settings: Settings, form: [(str, str)], client: str) -> Tokens
+    needs { Accounts, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { Refusal, http.Answered } {
+    let token = field(form, "refresh_token")
+    if token == "" { fail refuse("invalid_request", "refresh_token is missing.") }
+    let family = family_of(token)
+    let grant = stinger.http.db(try sql"SELECT id, account_id, client_id, resource, refresh_hash, refresh_expires_at FROM mcp_grants WHERE family_hash = ${hash(family)}".query_opt<Grant>())? ?? fail bad_refresh()
+    if grant.client_id != client { fail bad_refresh() }
+    let presented = hash(token)
+    if !same(presented, grant.refresh_hash) { return reused(grant.id)? }
+    if grant.refresh_expires_at <= now() { fail bad_refresh() }
+    check_resource(settings, form, grant.resource)?
+    if !is_scope(field(form, "scope")) { fail refuse("invalid_scope", "A refresh cannot widen the scope.") }
+    check_account(grant.account_id, bad_refresh())?
+
+    let (tokens, next) = mint(settings, family)?
+    // Of two refreshes at the same time, one finds the hash still in place.
+    let changed = stinger.http.db(try sql"""
+        UPDATE mcp_grants SET access_hash = ${next.access_hash}, access_expires_at = ${next.access_expires_at}, refresh_hash = ${next.refresh_hash}, refresh_expires_at = ${next.refresh_expires_at}
+        WHERE id = ${grant.id} AND refresh_hash = $presented
+        """.exec())?
+    if changed == 0 { return reused(grant.id)? }
+    tokens
+}
+
+/// An old refresh token came back. Either the client or a thief has a copy, and nobody can tell who
+/// holds the newer one, so the grant ends for both.
+priv fn reused(grant: str) -> Tokens needs { sql.Db, stinger.http.Current } fails { Refusal, http.Answered } {
+    let _ = stinger.http.db(try sql"DELETE FROM mcp_grants WHERE id = $grant".exec())?
+    fail bad_refresh()
+}
+
+/// `POST /oauth/revoke`: ends the grant that the token belongs to. An unknown token is no error.
+priv fn revoke(req: http.Request) needs { sql.Db, stinger.http.Current } fails { Refusal, http.Answered } {
+    let form = read_form(req)?
+    let client = authenticate(req, form)?
+    let token = field(form, "token")
+    if token == "" { fail refuse("invalid_request", "token is missing.") }
+    let _ = stinger.http.db(try sql"DELETE FROM mcp_grants WHERE client_id = $client AND (access_hash = ${hash(token)} OR family_hash = ${hash(family_of(token))})".exec())?
+}

@@ -1,0 +1,64 @@
+/// How the app is reached by AI clients.
+namespace stinger.mcp
+
+/// The endpoint. Its URL is the resource that OAuth tokens are for (RFC 8707).
+pub const PATH: str = "/mcp"
+
+/// The page that asks a signed-in person whether an app may connect: `/connect?request=ID`, or
+/// `/connect?error=CODE&error_description=TEXT` when a request cannot go back to the client.
+pub const CONSENT_PATH: str = "/connect"
+
+/// The one scope: to use the app's tools as the person who allowed it.
+pub const SCOPE: str = "mcp"
+
+/// Give the same settings to every layer of this package.
+pub struct Settings {
+    /// The public URL of the app, such as `https://app.example.com`. Clients refuse metadata that
+    /// names another one.
+    pub origin: str,
+    /// What clients show as the name of the server.
+    pub name: str,
+    pub version: str = "1.0.0",
+    /// Tells the model how the tools belong together.
+    pub instructions: Option<str> = .None,
+    /// Also serve clients of the 2025 protocol, which open with `initialize`.
+    pub legacy_clients: bool = true,
+    /// Origins that browser-based clients may call from, beside the app's own.
+    pub allowed_origins: Vec<str> = [],
+    /// Let clients register themselves at `/oauth/register` (RFC 7591).
+    pub dynamic_registration: bool = true,
+    /// Accept clients that are named by the URL of their metadata document. Needs a [[Documents]]
+    /// layer that can fetch.
+    pub metadata_documents: bool = true,
+    pub access_seconds: i64 = 3600,
+    /// Starts again on every refresh.
+    pub refresh_seconds: i64 = 2_592_000,
+}
+
+/// The settings or the tools cannot be served, so the server must not start.
+@derive(Eq, Show)
+pub struct BadSetup { pub reason: str }
+
+/// The app as an OAuth issuer: its origin without a path or a trailing slash.
+pub fn Settings.issuer(s: Settings) -> str {
+    match try std.url.parse(s.origin) { .Ok(url) => url.origin(), .Err(_) => "" }
+}
+
+/// The URL of the endpoint.
+pub fn Settings.resource(s: Settings) -> str { "${s.issuer()}$PATH" }
+
+priv fn check_settings(s: Settings) fails { BadSetup } {
+    if !(s.issuer().starts_with("https://") || s.issuer().starts_with("http://")) {
+        fail BadSetup { reason: "The origin for MCP must be the public URL of the app, not \"${s.origin}\"." }
+    }
+    if s.access_seconds <= 0 || s.refresh_seconds <= 0 { fail BadSetup { reason: "MCP tokens must live for some time." } }
+}
+
+/// Whether `url` names the endpoint. One trailing slash makes no difference.
+priv fn is_resource(s: Settings, url: str) -> bool {
+    let ours = s.resource()
+    match try std.url.parse(url) { .Ok(given) => given.text == ours || given.text == "$ours/", .Err(_) => false }
+}
+
+/// Browsers send `Origin`. Everything else does not, and is let through to authentication.
+priv fn is_allowed_origin(s: Settings, origin: str) -> bool { origin == s.issuer() || s.allowed_origins.contains(origin) }

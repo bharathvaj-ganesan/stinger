@@ -1,0 +1,257 @@
+/// The OAuth clients: who asks to connect, and where the browser may go back to.
+///
+/// A client registered itself (RFC 7591) and is a row in `mcp_clients`, or its ID is the HTTPS URL
+/// of its metadata document, which is fetched when it asks and never stored.
+namespace stinger.mcp
+
+/// An OAuth error: its code, and words for the developer of the client.
+@derive(Eq, Show)
+priv struct Refusal { status: u16 = 400, code: str, detail: str }
+
+priv fn refuse(code: str, detail: str, status: u16 = 400) -> Refusal { Refusal { status, code: code.clone(), detail: detail.clone() } }
+
+/// [[Front]] sends it in the form of RFC 6749.
+priv fn oauth_error(status: u16, code: str, detail: str) -> http.Answered {
+    let out = stinger.http.problem(status, code, detail)
+    if status == 401 { out.answer = out.answer.with_header("WWW-Authenticate", "Basic realm=\"oauth\"") }
+    out
+}
+
+priv struct Client {
+    id: str,
+    name: str,
+    redirect_uris: Vec<str>,
+    uri: Option<str>,
+    logo_uri: Option<str>,
+    /// Whether the ID is a URL that its publisher controls. Otherwise nobody vouches for the name.
+    verified: bool,
+}
+
+priv const MAX_URI: u64 = 2048
+
+priv fn is_loopback(host: str) -> bool { host == "localhost" || host == "127.0.0.1" || host == "[::1]" }
+
+/// The URL, if it can be put in a header and shown to people without saying something else than it
+/// means: visible ASCII, no backslash, no credentials and no fragment.
+priv fn plain_url(text: str) -> Option<std.url.Url> {
+    if text.len() > MAX_URI { return .None }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c <= 0x20 || c >= 0x7f || c == '\\' || c == '"' || c == '<' || c == '>' { return .None }
+    }
+    let .Ok(url) = try std.url.parse(text) else { return .None }
+    if url.userinfo != "" || url.fragment.is_some() { return .None }
+    .Some(url)
+}
+
+/// Why a client may not have this redirect URI, or `None`. It must be HTTPS, HTTP on the person's
+/// own computer, or the private scheme of a native app such as `cursor://` (RFC 8252).
+priv fn redirect_problem(uri: str) -> Option<str> {
+    let .Some(url) = plain_url(uri) else { return .Some("A redirect URI must be an absolute URL without a fragment or credentials.") }
+    match url.scheme {
+        "https" => .None,
+        "http" => if is_loopback(url.host) { .None } else { .Some("A redirect URI must use HTTPS, except on localhost.") },
+        "javascript" | "data" | "file" | "vbscript" | "blob" | "about" | "filesystem" | "view-source" | "ws" | "wss" | "ftp" =>
+            .Some("A redirect URI cannot use the scheme ${url.scheme}."),
+        _ => .None,
+    }
+}
+
+/// Whether the client registered `wanted`. Only the port of a loopback address may differ, because
+/// a native app takes a free one each time (RFC 8252, section 7.3).
+priv fn is_registered(registered: [str], wanted: str) -> bool {
+    for uri in registered { if uri == wanted { return true } }
+    let .Some(want) = plain_url(wanted) else { return false }
+    if want.scheme != "http" || !is_loopback(want.host) { return false }
+    for uri in registered {
+        if (try std.url.parse(uri)) is .Ok(have)
+            && have.scheme == "http" && have.host == want.host && have.path == want.path && have.query == want.query { return true }
+    }
+    false
+}
+
+/// A link for the consent page. Anything but HTTPS is left out.
+priv fn link(uri: Option<str>) -> Option<str> {
+    let .Some(text) = uri else { return .None }
+    match plain_url(text) { .Some(url) if url.scheme == "https" => .Some(url.text.clone()), _ => .None }
+}
+
+/// The name that people see, if it is one.
+priv fn display_name(name: str) -> Option<str> {
+    let out = name.trim()
+    if out.is_empty() || out.len() > 200 { return .None }
+    for c in out.chars() {
+        let code: u32 = c
+        // Control characters, and those that turn the direction of the text around them.
+        if code < 0x20 || (code >= 0x7f && code < 0xa0) || (code >= 0x200e && code <= 0x200f) || (code >= 0x2028 && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) { return .None }
+    }
+    .Some(out)
+}
+
+priv fn check_redirects(uris: [str], code: str) fails { Refusal } {
+    if uris.len() == 0 || uris.len() > 20 { fail refuse(code, "redirect_uris must hold 1 to 20 URIs.") }
+    for uri in uris { if redirect_problem(uri) is .Some(why) { fail refuse(code, why) } }
+}
+
+/// RFC 7591, section 2. Keys that are not here are ignored.
+@derive(std.Json)
+struct Registration {
+    redirect_uris: Vec<str> = [],
+    client_name: Option<str>,
+    client_uri: Option<str>,
+    logo_uri: Option<str>,
+    token_endpoint_auth_method: Option<str>,
+    grant_types: Option<Vec<str>>,
+    response_types: Option<Vec<str>>,
+}
+
+/// RFC 7591, section 3.2.1. The secret is shown this once.
+@derive(std.Json)
+struct Registered {
+    client_id: str,
+    @std.Json(omit_empty) client_secret: Option<str>,
+    @std.Json(omit_empty) client_secret_expires_at: Option<i64>,
+    client_id_issued_at: i64,
+    client_name: str,
+    redirect_uris: Vec<str>,
+    token_endpoint_auth_method: str,
+    grant_types: Vec<str>,
+    response_types: Vec<str>,
+    scope: str,
+    @std.Json(omit_empty) client_uri: Option<str>,
+    @std.Json(omit_empty) logo_uri: Option<str>,
+}
+
+priv fn register(body: [u8]) -> Registered
+    needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { Refusal, http.Answered } {
+    let asked = std.json.decode_bytes<Registration>(body) catch {
+        std.json.Bad { field, expected, .. } => fail refuse("invalid_client_metadata", "${field ?? "The body"}: expected $expected."),
+    }
+    check_redirects(asked.redirect_uris, "invalid_redirect_uri")?
+    let method = asked.token_endpoint_auth_method ?? "client_secret_basic"
+    if method != "none" && method != "client_secret_basic" && method != "client_secret_post" {
+        fail refuse("invalid_client_metadata", "token_endpoint_auth_method must be none, client_secret_basic or client_secret_post.")
+    }
+    let grants = asked.grant_types ?? ["authorization_code"]
+    for g in grants { if g != "authorization_code" && g != "refresh_token" { fail refuse("invalid_client_metadata", "Only the grant types authorization_code and refresh_token are supported.") } }
+    let responses = asked.response_types ?? ["code"]
+    for r in responses { if r != "code" { fail refuse("invalid_client_metadata", "Only the response type code is supported.") } }
+    let .Some(name) = display_name(asked.client_name ?? "Unnamed MCP client") else {
+        fail refuse("invalid_client_metadata", "client_name must have 1 to 200 bytes and no control characters.")
+    }
+
+    let id = random_text(16)?
+    let secret: Option<str> = if method == "none" { .None } else { .Some(new_secret(CLIENT_PREFIX)?) }
+    let secret_hash: Option<str> = match secret { .Some(s) => .Some(hash(s)), .None => .None }
+    let uri = link(asked.client_uri)
+    let logo = link(asked.logo_uri)
+    let now = now()
+    let _ = stinger.http.db(try sql"INSERT INTO mcp_clients (id, name, redirect_uris, auth_method, secret_hash, client_uri, logo_uri, created_at) VALUES ($id, $name, ${std.json.encode(asked.redirect_uris)}, $method, $secret_hash, $uri, $logo, $now)".exec())?
+    Registered {
+        client_id: id, client_secret: secret.clone(), client_secret_expires_at: if secret.is_some() { .Some(0) } else { .None },
+        client_id_issued_at: now, client_name: name, redirect_uris: asked.redirect_uris.clone(),
+        token_endpoint_auth_method: method, grant_types: grants, response_types: responses, scope: SCOPE, client_uri: uri, logo_uri: logo,
+    }
+}
+
+@derive(sql.Row)
+priv struct ClientRow { id: str, name: str, redirect_uris: str, auth_method: str, secret_hash: Option<str>, client_uri: Option<str>, logo_uri: Option<str> }
+
+priv fn registered_client(id: str) -> ClientRow needs { sql.Db, stinger.http.Current } fails { Refusal, http.Answered } {
+    let row = stinger.http.db(try sql"SELECT id, name, redirect_uris, auth_method, secret_hash, client_uri, logo_uri FROM mcp_clients WHERE id = $id".query_opt<ClientRow>())?
+    row ?? fail refuse("invalid_client", "This client is not registered here.", 401)
+}
+
+/// Whether a client ID is the URL of a metadata document: HTTPS with a path.
+priv fn is_document_id(id: str) -> bool {
+    match plain_url(id) { .Some(url) => url.scheme == "https" && url.path != "/" && url.text == id, .None => false }
+}
+
+/// The client that `id` names.
+priv fn find_client(settings: Settings, id: str) -> Client
+    needs { Documents, sql.Db, stinger.http.Current } fails { Refusal, http.Answered } {
+    if id.starts_with("https:") {
+        if !settings.metadata_documents { fail refuse("invalid_client", "Client metadata documents are not accepted here.") }
+        return read_client(id)?
+    }
+    let row = registered_client(id)?
+    Client {
+        id: row.id, name: row.name, redirect_uris: std.json.decode<Vec<str>>(row.redirect_uris) ?? [],
+        uri: row.client_uri, logo_uri: row.logo_uri, verified: false,
+    }
+}
+
+/// What this server reads of a Client ID Metadata Document.
+@derive(std.Json)
+struct Document {
+    client_id: str,
+    client_name: str,
+    redirect_uris: Vec<str>,
+    client_uri: Option<str>,
+    logo_uri: Option<str>,
+    token_endpoint_auth_method: Option<str>,
+}
+
+priv fn read_client(id: str) -> Client needs { Documents } fails { Refusal } {
+    if !is_document_id(id) { fail refuse("invalid_client", "The client ID is not a plain HTTPS URL of a document.") }
+    let text = Documents.fetch(id) catch { NoDocument {} => fail refuse("invalid_client", "The client metadata document could not be fetched.") }
+    let doc = std.json.decode<Document>(text) catch { _ => fail refuse("invalid_client", "The client metadata document is not valid.") }
+    if doc.client_id != id { fail refuse("invalid_client", "The client metadata document names another client ID.") }
+    if (doc.token_endpoint_auth_method ?? "none") != "none" { fail refuse("invalid_client", "A client with a metadata document cannot have a secret.") }
+    check_redirects(doc.redirect_uris, "invalid_client")?
+    let .Some(name) = display_name(doc.client_name) else { fail refuse("invalid_client", "The client metadata document has no usable name.") }
+    Client { id: id.clone(), name, redirect_uris: doc.redirect_uris, uri: link(doc.client_uri), logo_uri: link(doc.logo_uri), verified: true }
+}
+
+/// The fields of a form, each given once (RFC 6749, section 3.2).
+priv fn read_form(req: http.Request) -> Vec<(str, str)> fails { Refusal } {
+    if !(req.header("Content-Type") ?? "").trim().starts_with("application/x-www-form-urlencoded") {
+        fail refuse("invalid_request", "The body must be application/x-www-form-urlencoded.")
+    }
+    let text = std.bytes.to_str(req.body_bytes()) catch { _ => fail refuse("invalid_request", "The body is not text.") }
+    once(http.Form.parse(text))?
+}
+
+priv fn once(fields: Vec<(str, str)>) -> Vec<(str, str)> fails { Refusal } {
+    if fields.len() > 30 { fail refuse("invalid_request", "There are too many parameters.") }
+    for i in 0..fields.len() {
+        for j in 0..i { if fields[i].0 == fields[j].0 { fail refuse("invalid_request", "A parameter is given twice.") } }
+    }
+    fields.clone()
+}
+
+/// The value of a field, or "" when it is missing. OAuth treats both alike.
+priv fn field(fields: [(str, str)], name: str) -> str { http.Form.get_cloned(fields, name) ?? "" }
+
+/// The client that sends a form, after checking its secret if it has one. A public client has only
+/// its ID, and the code or token it holds is bound to that.
+priv fn authenticate(req: http.Request, form: [(str, str)]) -> str
+    needs { sql.Db, stinger.http.Current } fails { Refusal, http.Answered } {
+    let id = field(form, "client_id")
+    let secret = field(form, "client_secret")
+    let header = req.header("Authorization") ?? ""
+    if header.len() > 6 && std.text.eq_ignore_ascii_case(header[0..header.floor_char_boundary(6)], "basic ") {
+        let (basic_id, basic_secret) = read_basic(header[6..header.len()].trim()) ?? fail refuse("invalid_client", "The Basic credentials cannot be read.", 401)
+        if id != "" && id != basic_id || secret != "" { fail refuse("invalid_request", "The client identified itself in two ways.") }
+        id = basic_id
+        secret = basic_secret
+    }
+    if id == "" { fail refuse("invalid_client", "client_id is missing.", 401) }
+    if is_document_id(id) { return id }
+    let client = registered_client(id)?
+    if client.auth_method == "none" { return id }
+    if !same(hash(secret), client.secret_hash ?? "") { fail refuse("invalid_client", "The client secret is wrong.", 401) }
+    id
+}
+
+/// ID and secret, which are form-encoded before they are joined (RFC 6749, section 2.3.1).
+priv fn read_basic(text: str) -> Option<(str, str)> {
+    let .Ok(raw) = try std.enc.base64_decode_vec(text, .Standard) else { return .None }
+    let .Ok(pair) = try std.text.from_utf8(raw) else { return .None }
+    let .Ok(colon) = try pair.find(":") else { return .None }
+    let id = ""
+    let secret = ""
+    if (try std.enc.push_percent_decode_form(mut id, pair[0..colon])) is .Err(_) { return .None }
+    if (try std.enc.push_percent_decode_form(mut secret, pair[colon + 1..pair.len()])) is .Err(_) { return .None }
+    .Some((id, secret))
+}
