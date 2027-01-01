@@ -87,7 +87,7 @@ call 200 GET "/api/todos/$id" "${auth[@]}"
 call 200 PUT "/api/todos/$id" "${auth[@]}" -d '{"title":"Changed","done":true}'
 say "the page has the todo in its HTML"
 call 200 GET / -H "Cookie: session=$token"
-has '<span class="text">Changed</span>' <answer.txt
+has '>Changed</span>' <answer.txt
 
 say "and it refuses with typed problems"
 call 401 POST /api/todos -d '{"title":"No"}'

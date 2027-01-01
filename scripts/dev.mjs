@@ -25,12 +25,12 @@ try {
   await step('a change reloads the browser, which keeps what was typed', async expect => {
     expect('ERR_CONNECTION_REFUSED')
     await t.click('.add input'); await t.type('half a thought')
-    edit('app/todos_page.blood', '<h1>Todos</h1>', '<h1>Plans</h1>')
-    await t.until(`document.querySelector('h1').textContent === 'Plans' && 'ready' in document.body.dataset`)
+    edit('app/todos_page.blood', 'page("Todos"', 'page("Plans"')
+    await t.until(`document.querySelector('h1').textContent === 'Plans' && 'ready' in document.querySelector('[data-page]').dataset`)
     assert.equal(await t.run(`document.querySelector('.add input').value`), 'half a thought')
   })
   await step('a broken build is shown, and the last good server goes on', async () => {
-    edit('app/todos_page.blood', '<h1>Plans</h1>', '<h1>${s.nothing}</h1>')
+    edit('app/todos_page.blood', 'page("Plans"', 'page(s.nothing')
     await t.until(`document.querySelector('.build-error')?.textContent.includes('nothing')`)
     await t.click('.add button')
     await t.until(`document.querySelector('.list .text')?.textContent === 'half a thought'`)
@@ -38,10 +38,10 @@ try {
   await step('a repaired build comes back, and a state of another shape is dropped', async expect => {
     expect('ERR_CONNECTION_REFUSED')
     await t.click('.add input'); await t.type('dropped')
-    edit('app/todos_page.blood', '<h1>${s.nothing}</h1>', '<h1>Again</h1>')
-    edit('app/todos_page.blood', '    email: str,', '    email: str,\n    /// New.\n    greeting: str,')
-    edit('app/routes.blood', 'TodosPage { email', 'TodosPage { greeting: "hi", email')
-    await t.until(`document.querySelector('h1').textContent === 'Again' && !document.querySelector('.build-error') && 'ready' in document.body.dataset`)
+    edit('app/todos_page.blood', 'page(s.nothing', 'page("Again"')
+    edit('app/todos_page.blood', '    todos: stinger.ui.Loaded<Vec<Todo>>,', '    todos: stinger.ui.Loaded<Vec<Todo>>,\n    /// New.\n    greeting: str,')
+    edit('app/routes.blood', 'TodosPage { todos:', 'TodosPage { greeting: "hi", todos:')
+    await t.until(`document.querySelector('h1').textContent === 'Again' && !document.querySelector('.build-error') && 'ready' in document.querySelector('[data-page]').dataset`)
     assert.equal(await t.run(`document.querySelector('.add input').value`), '')
   })
   await step('a migration that loses data is not applied by saving a file', async expect => {

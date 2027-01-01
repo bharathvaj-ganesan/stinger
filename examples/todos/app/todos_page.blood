@@ -1,19 +1,19 @@
 /// The page of the todos. The server draws it once, and the browser runs the same code from there.
 namespace app
 
+/// What the page shows of the list. It is in the address, so a reload or a link shows the same.
+@derive(http.Query, std.Json, Eq)
+struct Filters { show: str = "" }
+
 /// Everything the page shows. All of it is sent to the browser.
 @derive(std.Json)
 struct TodosPage {
-    email: str,
-    todos: Vec<Todo>,
+    todos: stinger.ui.Loaded<Vec<Todo>>,
+    filters: Filters = .{},
     draft: str = "",
     /// What is wrong with the draft.
     draft_error: str = "",
-    adding: bool = false,
-    loading: bool = false,
-    /// Todos with a request on its way.
-    busy: Vec<str> = [],
-    problem: str = "",
+    doing: stinger.shell.Doing = stinger.shell.Doing.none(),
 }
 
 @derive(std.Json)
@@ -25,6 +25,7 @@ enum TodosPage.Msg {
     Changed { id: str, reply: stinger.page.Reply<Todo> },
     Delete { id: str },
     Deleted { id: str, reply: stinger.page.Reply<stinger.page.Done> },
+    Filter { to: Filters },
     Reload,
     Loaded { reply: stinger.page.Reply<Vec<Todo>> },
 }
@@ -37,62 +38,37 @@ fn TodosPage.on(mut s: TodosPage, move msg: TodosPage.Msg, mut cmds: stinger.pag
         .Add => {
             let input = Todo.Input { title: s.draft.clone() }
             s.draft_error = stinger.ui.error_of(stinger.http.Input.problems(input), "title")
-            if s.adding || s.draft_error != "" { return }
-            s.adding = true
-            s.problem = ""
-            cmds.call(TODOS.create(input), { move reply => TodosPage.Msg.Added { reply } })
+            if s.draft_error == "" && s.doing.start("add") { cmds.call(TODOS.create(input), { move reply => TodosPage.Msg.Added { reply } }) }
         },
-        .Added { reply } => {
-            s.adding = false
-            match reply.result() {
-                .Ok(todo) => { s.todos.insert(0, todo) ?? (); s.draft = "" },
-                .Err(p) => { s.draft_error = stinger.ui.error_of(p.errors, "title"); if s.draft_error == "" { s.problem = said(p) } },
-            }
+        .Added { reply } => match s.doing.settle("add", reply) {
+            .Ok(todo) => { s.todos.change({ mut list => list.insert(0, todo.clone()) ?? () }); s.draft = "" },
+            .Err(p) => { s.draft_error = stinger.ui.error_of(p.errors, "title"); if s.draft_error == "" { cmds.say(.{ title: "The todo was not added", text: stinger.ui.reason(p), failed: true }) } },
         },
         .Toggle { id } => {
-            let .Some(i) = s.todos.find_index({ t => t.id == id }) else { return }
-            if s.busy.contains(id) { return }
-            s.problem = ""
+            if !s.doing.start(id) { return }
             // Shows the change at once. `Changed` takes it back if the server refuses.
-            s.todos[i].done = !s.todos[i].done
-            let input = Todo.Input { title: s.todos[i].title.clone(), done: s.todos[i].done }
-            s.busy.push(id.clone())
+            let input = flipped(mut s, id)
             cmds.call(TODOS.update(id, input), { move reply => TodosPage.Msg.Changed { id: id.clone(), reply } })
         },
-        .Changed { id, reply } => {
-            s.busy.retain({ b => b != id })
-            if reply.result() is .Err(p) {
-                s.problem = said(p)
-                for t in mut s.todos { if t.id == id { t.done = !t.done } }
-            }
-        },
-        .Delete { id } => {
-            if s.busy.contains(id) { return }
-            s.problem = ""
-            s.busy.push(id.clone())
-            cmds.call(TODOS.delete(id), { move reply => TodosPage.Msg.Deleted { id: id.clone(), reply } })
-        },
+        .Changed { id, reply } => if s.doing.end(id, reply, mut cmds, failed: "The todo was not changed") is .None { let _ = flipped(mut s, id) },
+        .Delete { id } => if s.doing.start(id) { cmds.call(TODOS.delete(id), { move reply => TodosPage.Msg.Deleted { id: id.clone(), reply } }) },
         .Deleted { id, reply } => {
-            s.busy.retain({ b => b != id })
-            match reply.result() {
-                .Ok(_) => s.todos.retain({ t => t.id != id }),
-                // Somebody else was faster, for example in another tab.
-                .Err(p) => if p.code == "not_found" { s.todos.retain({ t => t.id != id }) } else { s.problem = said(p) },
-            }
+            // Somebody else was faster, for example in another tab.
+            let gone = match s.doing.settle(id, reply) { .Ok(_) => true, .Err(p) => { if p.code != "not_found" { cmds.say(.{ title: "The todo was not deleted", text: stinger.ui.reason(p), failed: true }) }; p.code == "not_found" } }
+            if gone { s.todos.change({ mut list => list.retain({ t => t.id != id }) }) }
         },
-        .Reload => {
-            s.loading = true
-            s.problem = ""
-            cmds.call(TODOS.list(), { move reply => TodosPage.Msg.Loaded { reply } })
-        },
-        .Loaded { reply } => {
-            s.loading = false
-            match reply.result() { .Ok(todos) => s.todos = todos, .Err(p) => s.problem = said(p) }
-        },
+        .Filter { to } => { s.filters = to; cmds.address(stinger.page.address("/", s.filters)) },
+        .Reload => { s.todos.ask(); cmds.call(TODOS.list(), { move reply => TodosPage.Msg.Loaded { reply } }) },
+        .Loaded { reply } => s.todos.take(reply.result()),
     }
 }
 
-fn said(p: stinger.http.Problem) -> str { if p.status == 0 { "The server could not be reached." } else { "That did not work: ${if p.detail == "" { p.title } else { p.detail }}" } }
+/// Turns a todo around and returns what to send for it.
+fn flipped(mut s: TodosPage, id: str) -> Todo.Input {
+    let input = Todo.Input { title: "" }
+    s.todos.change({ mut list => for t in mut list { if t.id == id { t.done = !t.done; input = Todo.Input { title: t.title.clone(), done: t.done } } } })
+    input
+}
 
 impl stinger.page.Page for TodosPage {
     fn name() -> str { "todos" }
@@ -100,35 +76,32 @@ impl stinger.page.Page for TodosPage {
     fn title(s: Self) -> str { "Todos" }
 
     fn draw(s: Self) -> html.Html {
-        let open = s.todos.filter({ t => !t.done }).len()
-        let title = stinger.page.limits(Todo.Input.fields().title)
-            .set("value", s.draft).set("placeholder", "What needs doing?").set("aria-label", "New todo").set("autocomplete", "off")
+        let title = stinger.page.limits(Todo.Input.fields().title).set("value", s.draft).set("placeholder", "What needs doing?").set("autocomplete", "off")
         let content = html"""
-            <div class="row"><h1>Todos</h1><span class="meta" role="status">${if s.todos.is_empty() { "" } else { "$open open" }}</span></div>
             <form class="add" ${stinger.page.submit(TodosPage.Msg.Add)}>
-            <input class="input" $title ${stinger.page.input({ text => TodosPage.Msg.Draft { text: text.clone() } })} ${html.attr_if("aria-invalid", "true", s.draft_error != "")}>
-            <button class="button" ${html.flag("disabled", s.adding)}>${if s.adding { "Adding…" } else { "Add" }}</button>
+            ${stinger.ui.field("New todo", title, s.draft_error, hide_label: true, on: .Some(stinger.page.input({ text => TodosPage.Msg.Draft { text: text.clone() } })))}
+            ${stinger.ui.submit("Add", busy: s.doing.is("add"))}
             </form>
-            ${html.when(s.draft_error != "") { html"<p class=\"field-error\" role=\"alert\">${stinger.ui.sentence(s.draft_error)}</p>" }}
-            ${html.when(s.problem != "") { html"<div class=\"notice row\" role=\"alert\"><span>${s.problem}</span><button type=\"button\" class=\"button quiet small\" ${stinger.page.click(TodosPage.Msg.Reload)}>Load again</button></div>" }}
-            <section class="card" aria-label="Your todos">${list(s)}</section>
+            <div class="row" ${stinger.page.on_return(TodosPage.Msg.Reload)}>${stinger.ui.toggle_group("Show", [("", "All"), ("open", "Open"), ("done", "Done")], s.filters.show, { v => stinger.page.click(TodosPage.Msg.Filter { to: Filters { show: v.clone() } }) })}</div>
+            ${stinger.ui.card(stinger.ui.loaded_list(s.todos, "the todos", stinger.ui.empty("Nothing to do", "Add your first todo above.", icon: .Done),
+                loading: stinger.ui.skeleton_list(3), retry: stinger.page.click(TodosPage.Msg.Reload)) { all => list(s, all) }, flush: true)}
             """
-        stinger.ui.app("Todos", s.email, content)
+        stinger.ui.page("Todos", content, width: .Narrow, beside: stinger.ui.meta(open_count(s)))
     }
 }
 
-fn list(s: TodosPage) -> html.Html {
-    if s.loading { return stinger.ui.loading(3) }
-    if s.todos.is_empty() { return stinger.ui.empty("Nothing to do", "Add your first todo above.") }
-    html"<ul class=\"list\">${[row(t, s.busy.contains(t.id)) for t in s.todos]}</ul>"
+fn open_count(s: TodosPage) -> str { match s.todos { .Ready { value, .. } if !value.is_empty() => "${value.filter({ t => !t.done }).len()} open", _ => "" } }
+
+fn list(s: TodosPage, all: [Todo]) -> html.Html {
+    let shown: Vec<Todo> = [t.clone() for t in all if s.filters.show == "" || t.done == (s.filters.show == "done")]
+    if shown.is_empty() { return stinger.ui.empty(if s.filters.show == "done" { "Nothing is done yet" } else { "Everything is done" }, "", icon: .Done) }
+    stinger.ui.list("Your todos", [row(t, s.doing.is(t.id)) for t in shown])
 }
 
 fn row(t: Todo, busy: bool) -> html.Html {
-    html"""
-        <li data-key="${t.id}" class="${if t.done { "done" } else { "" }}" aria-busy="$busy">
-        <button type="button" class="check" role="checkbox" aria-checked="${t.done}" aria-label="${t.title}" ${stinger.page.click(TodosPage.Msg.Toggle { id: t.id.clone() })}></button>
-        <span class="text">${t.title}</span>
-        <button type="button" class="button quiet danger small" aria-label="Delete ${t.title}" ${stinger.page.click(TodosPage.Msg.Delete { id: t.id.clone() })}>Delete</button>
-        </li>
+    let content = html"""
+        <span class="text">${stinger.ui.checkbox(t.title, t.done, stinger.page.click(TodosPage.Msg.Toggle { id: t.id.clone() }))}</span>
+        ${stinger.ui.button("Delete ${t.title}", stinger.page.click(TodosPage.Msg.Delete { id: t.id.clone() }), look: .Quiet, size: .Small, icon: .Trash, icon_only: true)}
         """
+    stinger.ui.list_row(t.id, content, busy: busy, more: html.Attrs.new().class_if("done", t.done))
 }

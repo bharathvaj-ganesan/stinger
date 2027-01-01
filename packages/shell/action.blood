@@ -1,0 +1,45 @@
+/// Running what a person asks for: once at a time, with a word about how it went.
+namespace stinger.shell
+
+/// The actions a page has under way. Keep one in its state.
+///
+///     .Delete { id } => if s.doing.start("delete-$id") { cmds.call(TODOS.delete(id), { move reply => .Deleted { id: id.clone(), reply } }) },
+///     .Deleted { id, reply } => if s.doing.end("delete-$id", move reply, mut cmds, done: "Todo deleted", failed: "The todo is still there").is_some() { ... },
+///
+/// To ask first, draw a `stinger.ui.confirm` whose button sends the message.
+@derive(std.Json)
+pub struct Doing { priv keys: Vec<str> }
+
+pub fn Doing.none() -> Doing { Doing { keys: [] } }
+
+/// What to say when an action ends. An empty text says nothing.
+pub struct Words { pub done: str = "", pub failed: str = "That did not work" }
+
+/// Whether the action may start. It may not while it is under way, so a second click does nothing.
+pub fn Doing.start(mut d: Doing, key: str) -> bool {
+    if d.keys.contains(key) { return false }
+    d.keys.push(key.clone())
+    true
+}
+
+pub fn Doing.is(d: Doing, key: str) -> bool { d.keys.contains(key) }
+
+/// Ends the action and returns what came back. The person hears of a failure, in words.
+pub fn Doing.end<T, M>(mut d: Doing, key: str, move reply: stinger.page.Reply<T>, mut cmds: stinger.page.Commands<M>, o: Words = .{}) -> Option<T> {
+    match move d.settle(key, move reply) {
+        .Ok(value) => {
+            if o.done != "" { cmds.say(.{ title: o.done.clone() }) }
+            .Some(value)
+        },
+        .Err(p) => {
+            if o.failed != "" { cmds.say(.{ title: o.failed.clone(), text: stinger.ui.reason(p), failed: true }) }
+            .None
+        },
+    }
+}
+
+/// Ends the action without a word, for a form that shows itself what was wrong.
+pub fn Doing.settle<T>(mut d: Doing, key: str, move reply: stinger.page.Reply<T>) -> Result<T, stinger.http.Problem> {
+    d.keys.retain({ k => k != key })
+    reply.result()
+}
