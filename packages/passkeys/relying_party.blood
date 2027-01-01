@@ -1,0 +1,30 @@
+namespace stinger.passkeys
+
+/// The site that passkeys are for.
+pub struct RelyingParty {
+    /// The domain passkeys belong to. They stop working when it changes.
+    pub id: str,
+    /// The app's name, which the browser shows.
+    pub name: str,
+    /// What the address bar shows, such as `https://app.example`.
+    pub origin: str,
+    /// Also offers security keys and phones when a passkey is made, not just this device.
+    pub security_keys: bool = false,
+}
+
+/// The settings could not belong to a site with passkeys.
+@derive(Eq, Show)
+pub struct BadOrigin { pub reason: str }
+
+/// `id` is the host of `origin`, unless the passkeys are shared with a parent domain. Browsers want
+/// HTTPS everywhere except on localhost.
+pub fn RelyingParty.new(name: str, origin: str, id: Option<str> = .None) -> RelyingParty fails { BadOrigin } {
+    let .Ok(url) = try std.url.parse(origin) else { fail BadOrigin { reason: "$origin is not an address." } }
+    if url.origin() != origin { fail BadOrigin { reason: "An origin is a scheme, a host and perhaps a port, like https://app.example. $origin is not." } }
+    let local = url.host == "localhost" || url.host.ends_with(".localhost")
+    if url.scheme != "https" && !(url.scheme == "http" && local) { fail BadOrigin { reason: "Passkeys need HTTPS, except on localhost. $origin has neither." } }
+    if url.host.starts_with("[") || std.text.is_ascii_digit(url.host.byte(url.host.len() - 1)) { fail BadOrigin { reason: "Passkeys need a domain. $origin has an IP address." } }
+    let domain = match id { .Some(given) => given.clone(), .None => url.host.clone() }
+    if domain == "" || url.host != domain && !url.host.ends_with(".$domain") { fail BadOrigin { reason: "$domain is neither the host of $origin nor a parent domain of it." } }
+    RelyingParty { id: domain, name: name.clone(), origin: origin.clone() }
+}

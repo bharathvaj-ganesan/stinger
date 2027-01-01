@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, 'feat/**']
+    branches: [main, "feat/**"]
 
 permissions:
   contents: read
@@ -49,6 +49,8 @@ jobs:
           name: screenshots ${{ matrix.name }}
           path: ${{ runner.temp }}/screenshots
           if-no-files-found: ignore
+      - name: Kill a worker in the middle of a job
+        run: packages/jobs_trial/run.sh
 
   postgres:
     name: PostgreSQL
@@ -82,3 +84,9 @@ jobs:
         run: scripts/smoke.sh postgres
         env:
           DATABASE_URL: postgres://postgres:stinger@127.0.0.1:5432/shop
+      - name: Kill a worker in the middle of a job
+        run: |
+          psql postgres://postgres:stinger@127.0.0.1:5432/postgres -c 'CREATE DATABASE trial'
+          packages/jobs_trial/run.sh
+        env:
+          DATABASE_URL: postgres://postgres:stinger@127.0.0.1:5432/trial

@@ -1,0 +1,193 @@
+/// OpenAI's Chat Completions, as OpenAI and everybody else serve it.
+/// The differences between hosts are adapted from Groot's `packages/ai` by Ashik Nesin and from
+/// pi-ai by Earendil Inc. (both MIT).
+namespace stinger.ai
+
+priv fn chat_body(ask: Ask, req: Request) -> std.json.Value {
+    let id = ask.route.id
+    let openai = ask.host == "api.openai.com"
+    let claude = ask.host == "openrouter.ai" && id.starts_with("anthropic/")
+    let cache = if claude { req.cache } else { Cache.Off }
+    let out: Vec<(str, std.json.Value)> = [
+        ("model", text(id)), ("stream", yes()), ("stream_options", object_of([("include_usage", yes())])), ("messages", chat_messages(ask, req, cache)),
+    ]
+    if req.tools.len() > 0 {
+        out.push(("tools", list_of([object_of([("type", text("function")), ("function", object_of([
+            ("name", text(tool.name)), ("description", text(tool.description)), ("parameters", tool.schema.clone()),
+        ]))]) for tool in req.tools])))
+        out.push(("tool_choice", match req.choice {
+            .Auto => text("auto"),
+            .None => text("none"),
+            .Required => text("required"),
+            .Named { name } => object_of([("type", text("function")), ("function", object_of([("name", text(name))]))]),
+        }))
+    }
+    // OpenAI renamed the field, and most others only know the old one.
+    if req.max_tokens is .Some(n) { out.push((if openai || is_gpt(id) { "max_completion_tokens" } else { "max_tokens" }, number(n))) }
+    if req.temperature is .Some(t) && ask.facts.temperature { out.push(("temperature", std.json.Value.from_f64(t))) }
+    if openai && req.cache_key != "" && !(req.cache is .Off) {
+        out.push(("prompt_cache_key", text(req.cache_key)))
+        if req.cache is .Long { out.push(("prompt_cache_retention", text("24h"))) }
+    }
+    if req.effort is .Some(wanted) && ask.facts.reasoning {
+        let level = fit_effort(ask.facts, wanted)
+        let thinks = host_in(ask.host, ["z.ai", "bigmodel.cn", "deepseek.com"])
+        if thinks { out.push(("thinking", object_of([("type", text("enabled"))]))) }
+        if level is .Some(effort) {
+            if ask.host == "openrouter.ai" { out.push(("reasoning", object_of([("effort", text(word_of(effort)))]))) }
+            // Cloudflare's endpoint for every provider has no such field.
+            else if !ask.route.url.ends_with("/compat/chat/completions") { out.push(("reasoning_effort", text(word_of(effort)))) }
+        }
+    }
+    object_of(out)
+}
+
+priv fn chat_messages(ask: Ask, req: Request, cache: Cache) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    if req.system != "" {
+        out.push(object_of([("role", text("system")), ("content", if cache is .Off { text(req.system) } else {
+            list_of([with_cache([("type", text("text")), ("text", text(req.system))], cache)])
+        })]))
+    }
+    for i in 0..req.messages.len() {
+        match req.messages[i] {
+            .User { parts } => out.push(object_of([("role", text("user")), ("content", if has_files(parts) || !(cache is .Off) {
+                list_of(chat_parts(ask, parts, if i + 1 == req.messages.len() { cache } else { .Off }))
+            } else { text(text_of(parts)) })])),
+            .Assistant { blocks, api, model } => if chat_answer(blocks, ask.wrote(api, model) && replays_thoughts(ask)) is .Some(message) { out.push(message) },
+            .Tools { results } => {
+                let files: Vec<Part> = []
+                for r in results {
+                    let words = text_of(r.parts)
+                    if words == "" { words = if has_files(r.parts) { "(see the attached file)" } else { NO_OUTPUT } }
+                    out.push(object_of([("role", text("tool")), ("tool_call_id", text(r.call_id)), ("content", text(words))]))
+                    for part in r.parts { if part is .File { .. } { files.push(part.clone()) } }
+                }
+                // A tool's message holds text only.
+                if files.len() > 0 {
+                    let parts: Vec<Part> = [.Text { text: "From the tools:" }]
+                    for file in files { parts.push(file.clone()) }
+                    out.push(object_of([("role", text("user")), ("content", list_of(chat_parts(ask, parts, .Off)))]))
+                }
+            },
+        }
+    }
+    list_of(out)
+}
+
+priv fn chat_parts(ask: Ask, parts: Vec<Part>, mark: Cache) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..parts.len() {
+        let fields: Vec<(str, std.json.Value)> = match parts[i] {
+            .Text { text: words } => [("type", text("text")), ("text", text(words))],
+            .File { media_type, data } => if !is_image(media_type) && ask.host == "api.openai.com" {
+                [("type", text("file")), ("file", object_of([("filename", text("document.pdf")), ("file_data", data_url(media_type, data))]))]
+            } else {
+                // Gemini reads a PDF from here too.
+                [("type", text("image_url")), ("image_url", object_of([("url", data_url(media_type, data))]))]
+            },
+        }
+        out.push(with_cache(move fields, if i + 1 == parts.len() { mark } else { .Off }))
+    }
+    out
+}
+
+priv fn chat_answer(blocks: Vec<Block>, thoughts: bool) -> Option<std.json.Value> {
+    let words = ""
+    let thought = ""
+    let field = ""
+    let calls: Vec<std.json.Value> = []
+    for block in blocks {
+        match block {
+            .Text { text: more, .. } => words.push(more),
+            // The signature is the field the thought came in, and goes back in.
+            .Thinking { text: more, signature, .. } => if thoughts && signature != "" { thought.push(more); field = signature.clone() },
+            .Call { call } => calls.push(object_of([("id", text(call.id)), ("type", text("function")), ("function", object_of([
+                ("name", text(call.name)), ("arguments", text(arguments_of(call.arguments).encode())),
+            ]))])),
+        }
+    }
+    if words == "" && calls.len() == 0 { return .None }
+    let out: Vec<(str, std.json.Value)> = [("role", text("assistant"))]
+    if thought != "" { out.push((field, text(thought))) }
+    out.push(("content", if words == "" { .Null } else { text(words) }))
+    if calls.len() > 0 { out.push(("tool_calls", list_of(calls))) }
+    .Some(object_of(out))
+}
+
+/// Hosts that want a model's thoughts back with its calls. The others refuse the field, or ignore
+/// it.
+priv fn replays_thoughts(ask: Ask) -> bool {
+    !ask.no_thoughts && (host_in(ask.host, [
+        "deepseek.com", "z.ai", "bigmodel.cn", "moonshot.ai", "moonshot.cn", "openrouter.ai", "fireworks.ai", "opencode.ai", "chutes.ai",
+        "localhost", "local",
+    ]) || ask.host == "127.0.0.1" || ask.host == "::1")
+}
+
+priv fn take_chat(mut d: Draft, v: std.json.Value) fails { Miss } {
+    if v.get_view("error") is .Some(e) && !e.is_null() { fail miss_of_event(v) }
+    if d.id == "" { d.id = str_at(v, "id") }
+    if d.answered_by == "" { d.answered_by = str_at(v, "model") }
+    if v.get_view("usage") is .Some(u) && u.is_object() { d.usage = chat_usage(u) }
+    let .Some(choices) = v.get_view("choices") else { return }
+    let .Some(choice) = choices.at_view(0) else { return }
+    if choice.get_view("usage") is .Some(u) && u.is_object() { d.usage = chat_usage(u) }
+    if choice.get_view("delta") is .Some(delta) {
+        // Thoughts first: some proxies send both in one delta. Some send the same twice.
+        for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+            let more = str_at(delta, field)
+            if more == "" { continue }
+            let i = d.going_on(.Thinking)?
+            d.pieces[i].signature = field.clone()
+            d.grow(i, more)
+            break
+        }
+        let words = str_at(delta, "content")
+        if words != "" { let i = d.going_on(.Text)?; d.grow(i, words) }
+        let refusal = str_at(delta, "refusal")
+        if refusal != "" { d.refused = .Some("${d.refused ?? ""}$refusal") }
+        if delta.get_view("tool_calls") is .Some(calls) {
+            for n in 0..calls.len() { if calls.at_view(n) is .Some(call) { take_chat_call(mut d, call)? } }
+        }
+    }
+    match str_at(choice, "finish_reason") {
+        "" => (),
+        "stop" | "end" | "eos" => d.stop = .Some(.End),
+        "length" => d.stop = .Some(.Length),
+        "tool_calls" | "function_call" => d.stop = .Some(.Tools),
+        "content_filter" => d.refused = .Some("The provider's filter stopped the answer."),
+        "network_error" => fail miss(.Network, "The provider lost the model."),
+        "error" => fail miss(.Overloaded, "The provider ended the answer with an error."),
+        other => fail miss(.InvalidOutput, "The model stopped with $other."),
+    }
+    if d.stop is .Some(.End | .Tools) { for i in 0u64..d.pieces.len() { if d.pieces[i].kind is .Call { d.close(i) } } }
+}
+
+priv fn take_chat_call(mut d: Draft, call: std.json.Value) fails { Miss } {
+    let id = str_at(call, "id")
+    let found = d.at(.Call, count_at(call, "index"))
+    // Some servers number every call 0, and some number none: the id tells them apart.
+    if found is .Some(i) && id != "" && d.pieces[i].id != "" && d.pieces[i].id != id { found = .None }
+    let i = found ?? d.open(Piece { kind: .Call, slot: count_at(call, "index") })?
+    if d.pieces[i].id == "" { d.pieces[i].id = id }
+    if call.get_view("function") is .Some(function) {
+        if d.pieces[i].name == "" { d.pieces[i].name = str_at(function, "name") }
+        d.grow(i, str_at(function, "arguments"))
+    }
+}
+
+/// OpenAI counts cached tokens as part of the prompt, and not every host names them alike.
+priv fn chat_usage(u: std.json.Value) -> Usage {
+    let read = count_at(u, "prompt_cache_hit_tokens")
+    if read == 0 { read = count_at(u, "cached_tokens") }
+    let write: u64 = 0
+    if u.get_view("prompt_tokens_details") is .Some(details) {
+        read = std.num.max(read, count_at(details, "cached_tokens"))
+        write = count_at(details, "cache_write_tokens")
+    }
+    let reasoning = if u.get_view("completion_tokens_details") is .Some(details) { count_at(details, "reasoning_tokens") } else { 0 }
+    Usage {
+        input: count_at(u, "prompt_tokens").saturating_sub(read).saturating_sub(write),
+        output: count_at(u, "completion_tokens"), cache_read: read, cache_write: write, reasoning,
+    }
+}

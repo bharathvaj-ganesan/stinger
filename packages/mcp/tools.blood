@@ -1,0 +1,60 @@
+/// Tools for AI clients. A service whose operations are tools derives [[Tools]]:
+///
+///     @derive(stinger.mcp.Tools)
+///     service NoteTools {
+///         /// Lists the newest notes.
+///         @stinger.mcp.tool(read_only)
+///         fn list_notes(limit: Option<u64>) -> Vec<Note> fails { http.Answered }
+///
+///         @stinger.mcp.tool(description: "Deletes a note.", idempotent, admin)
+///         fn delete_note(id: str) fails { http.Answered }
+///     }
+///
+/// Its layer `NoteTools.Mcp` adds them to the [[Toolbox]], on top of those before it:
+///
+///     provide { stinger.mcp.Toolbox.Empty, NoteTools.Live, NoteTools.Mcp, AdminTools.Live, AdminTools.Mcp }
+///
+/// Tools run while a request is answered, so they ask `stinger.http.Current.caller()` who is
+/// calling, as handlers do, and may call the same services. They fail with `stinger.http.problem`,
+/// `invalid` and `db`: the model reads the detail and never the cause.
+namespace stinger.mcp
+
+/// A tool and who may see and call it.
+@derive(Eq, Show)
+pub struct Tool { pub definition: mcp.Tool, pub admin: bool }
+
+/// Every tool of the app.
+pub service Toolbox {
+    fn list() -> Vec<Tool>
+    /// The result of the tool `name`, or `None` when there is no such tool. `arguments` is a JSON
+    /// object. The endpoint has checked that the caller may call it.
+    fn call(name: str, arguments: str) -> Option<mcp.Tool.Result> fails { http.Answered }
+}
+
+/// No tools. Derived layers stack on top of it.
+pub layer Toolbox.Empty: Toolbox {
+    fn list() -> Vec<Tool> { [] }
+    fn call(_name: str, _arguments: str) -> Option<mcp.Tool.Result> fails { http.Answered } { .None }
+}
+
+/// Marks an operation as a tool.
+///
+/// - `description: "..."`: what the model reads. The doc comment when left out.
+/// - `read_only`: it changes nothing.
+/// - `idempotent`: calling it again with the same arguments changes nothing more.
+/// - `admin`: only administrators see it and can call it.
+pub trait tool {}
+
+/// Writes the layer `{T}.Mcp` for a service whose operations are all marked with [[tool]]. A tool is
+/// named like its operation. Parameters need `std.Json` and `std.JsonSchema`, and so does the
+/// result, unless it is `()`.
+@deriver(
+    derive_tools,
+    outputs: ["layer {T}.Mcp"],
+    uses: [
+        tool, Toolbox, Tool, http.Answered, std.Vec, std.Option, mcp.Tool.Result,
+        internal.Params, internal.Hints, internal.Params.none, internal.param, internal.add, internal.add_silent,
+        internal.argument, internal.answer, internal.done,
+    ],
+)
+pub trait Tools {}

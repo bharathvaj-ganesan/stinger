@@ -1,0 +1,93 @@
+/// The settings as an app serves them. They add no SQL to the store, which is tested on both databases.
+namespace stinger.kv
+
+fn callers() -> Vec<(std.Redacted<str>, stinger.http.Caller)> {
+    [(std.Redacted.new("member"), .{ id: "ada" }), (std.Redacted.new("root"), .{ id: "root-id", admin: true })]
+}
+
+fn send(method: http.Method, path: str, token: str = "root", body: str = "") -> http.Response needs { http.App } {
+    http.call(method, path, if token == "" { "" } else { "Authorization: Bearer $token" }, body)
+}
+
+fn text_of(res: http.Response) -> str { match res.body { .Text(t) => t.clone(), _ => "" } }
+fn code_of(res: http.Response) -> str fails { std.json.Bad } { std.json.decode<stinger.http.Problem>(text_of(res))?.code }
+
+fn only_administrators_get_in() needs { http.App, Kv } fails { std.json.Bad, sql.Error } {
+    let routes: Vec<(http.Method, str, str)> = [(.Get, "/", ""), (.Get, "/a", ""), (.Put, "/a", "{\"value\": 1}"), (.Delete, "/a", "")]
+    for (method, path, body) in routes {
+        assert code_of(send(method, path, "", body))? == "unauthenticated"
+        assert code_of(send(method, path, "member", body))? == "forbidden"
+    }
+    assert setting<u64>("a")? is .None
+}
+
+fn settings_are_written_and_read() needs { http.App, Kv } fails { std.json.Bad, sql.Error } {
+    let made = send(.Put, "/signup.open", "root", "{\"value\": {\"from\": [1, null, \"x\"]}, \"description\": \"Who may join\"}")
+    assert made.status == 200
+    let s = std.json.decode<Setting>(text_of(made))?
+    assert s.key == "signup.open"
+    assert s.description == "Who may join"
+    assert s.updated_by == "root-id"
+    assert s.updated_at == "1970-01-01T00:00:00Z"
+    assert text_of(made).contains("{\"from\":[1,null,\"x\"]}")
+    assert std.json.decode<Setting>(text_of(send(.Get, "/signup.open")))? == s
+
+    assert send(.Put, "/signup.open", "root", "{\"value\": true}").status == 200
+    assert setting<bool>("signup.open")? == .Some(true)
+    assert (try setting<u64>("signup.open")) is .Err(.Decode)
+    assert setting<bool>("unset")? is .None
+
+    assert send(.Delete, "/signup.open").status == 204
+    assert code_of(send(.Delete, "/signup.open"))? == "not_found"
+    assert code_of(send(.Get, "/signup.open"))? == "not_found"
+}
+
+fn bad_input_is_refused() needs { http.App, Kv } fails { std.json.Bad, sql.Error } {
+    for path in ["/a%20b", "/a%2Fb", "/${"k".repeat(201)}", "/%C3%A9", "/?after=%00"] {
+        assert send(.Get, path).status is 422 | 404
+    }
+    assert code_of(send(.Put, "/a", "root", "{}"))? == "invalid_body"
+    for body in ["{\"value\": null}", "{\"value\": 1, \"description\": \"${"d".repeat(501)}\"}"] {
+        assert code_of(send(.Put, "/a", "root", body))? == "validation_failed"
+    }
+    assert send(.Put, "/a", "root", "{\"value\": \"${"v".repeat(70_000)}\"}").status == 413
+    let deep = "[".repeat(10_000)
+    assert send(.Put, "/a", "root", "{\"value\": $deep}").status is 400 | 422
+    assert setting<str>("a")? is .None
+}
+
+fn lists_in_pages_past_bad_entries() needs { http.App, Kv } fails { std.json.Bad, sql.Error } {
+    for i in 100..205u64 { assert send(.Put, "/k$i", "root", "{\"value\": $i}").status == 200 }
+    space().set("k100", "not a setting")?
+    Space.new("other").set("k000", 1u64)?
+    let first = std.json.decode<Setting.List>(text_of(send(.Get, "/")))?
+    assert first.settings.len() == 99
+    assert first.settings[0].key == "k101"
+    assert first.next == "k199"
+    let second = std.json.decode<Setting.List>(text_of(send(.Get, "/?after=${first.next}")))?
+    assert [s.key.clone() for s in second.settings] == ["k200", "k201", "k202", "k203", "k204"]
+    assert second.next == ""
+}
+
+test "app settings" {
+    let lines = log.Ring.Buffer.new(1000)
+    defer lines.close()
+    provide { std.sys.Host } {
+        provide {
+            sql.sqlite.Memory, stinger.db.TestDb(migrations()), std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, log.Ring(lines),
+            stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Kv.Sql, Settings.Live, Settings.Http.App,
+            stinger.http.ErrorPages.None, stinger.http.Stack(stinger.http.rules("", Settings.Http.contract(), Settings.access()), .{}),
+        } {
+            only_administrators_get_in()?
+            lines.clear()
+            settings_are_written_and_read()?
+            // The log says who changed what, and not to what.
+            let written = lines.snapshot().filter { r => r.msg == "setting written" }
+            assert written.len() == 2
+            assert "${written[0]}".contains("root-id")
+            assert !"${lines.snapshot()}".contains("Who may join")
+            bad_input_is_refused()?
+            lists_in_pages_past_bad_entries()?
+        }
+    }
+}

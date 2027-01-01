@@ -1,0 +1,235 @@
+/// What every layer of `Files` must do. A new layer, such as one over R2, joins by running
+/// `storage_behaves` and `busy_key_behaves` in tests of its own.
+namespace stinger.files
+
+fn key(text: str) -> Key fails { BadKey } { Key.parse(text)? }
+
+fn text_at(name: str) -> Option<str> needs { Files } fails { BadKey, Fault, std.Malformed } {
+    match Files.get(key(name)?)? { .Some((_, bytes)) => .Some(bytes.to_str()?), .None => .None }
+}
+
+fn names(query: Query) -> Vec<str> needs { Files } fails { Fault } {
+    let page = Files.list(query)?
+    let out = [o.key.text.clone() for o in page.objects]
+    for folder in page.folders { out.push(folder.clone()) }
+    out.sort()
+    out
+}
+
+/// Every page of a listing in the order it came, and how many pages there were.
+fn all_pages(query: Query) -> (Vec<str>, u64) needs { Files } fails { Fault } {
+    let out: Vec<str> = []
+    let pages = 0u64
+    let cursor = ""
+    while true {
+        let page = Files.list(Query { cursor: cursor, ..query.clone() })?
+        pages += 1
+        let part = [o.key.text.clone() for o in page.objects]
+        for folder in page.folders { part.push(folder.clone()) }
+        part.sort()
+        out.append_move(move part)
+        let .Some(next) = page.cursor else { break }
+        cursor = next
+    }
+    (out, pages)
+}
+
+fn storage_behaves() needs { Files } fails { BadKey, Fault, std.Malformed } {
+    stores_and_replaces()?
+    streams()?
+    an_unfinished_upload_is_invisible()?
+    renames_and_copies()?
+    lists()?
+    keeps_unusual_names_apart()?
+    assert Files.list(.{})? == Page {}
+}
+
+fn stores_and_replaces() needs { Files } fails { BadKey, Fault, std.Malformed } {
+    let name = key("docs/a.txt")?
+    assert Files.head(name)? is .None
+    assert Files.get(name)? is .None
+
+    let first = Files.put(name, "one", "text/plain; charset=utf-8")?
+    assert first.key == name
+    assert first.size == 3
+    assert first.content_type == "text/plain; charset=utf-8"
+    assert Files.head(name)? == .Some(first.clone())
+    assert text_at("docs/a.txt")? == .Some("one")
+
+    let second = Files.put(name, "second", "text/csv")?
+    assert second.version != first.version
+    assert Files.head(name)? == .Some(second.clone())
+    assert text_at("docs/a.txt")? == .Some("second")
+    // Someone who was reading the first one is told, rather than given bytes of the second.
+    let out = std.bytes.Bytes.new()
+    assert (try Files.read(first, 0, 10, mut out)) == .Err(.Changed)
+    assert out.len() == 0
+
+    Files.delete([name.clone(), key("docs/missing")?, key("missing/too")?])?
+    assert Files.head(name)? is .None
+    assert (try Files.read(second, 0, 10, mut out)) == .Err(.Changed)
+
+    // An empty object is an object, and a bad content type does not reach a header.
+    assert Files.put(name, "", "text/html\r\nX-Evil: 1")?.content_type == DEFAULT_TYPE
+    assert text_at("docs/a.txt")? == .Some("")
+    for bad in ["", "text", "/x", "x/", "te xt/x", "text/é"] { assert Files.put(name, "", bad)?.content_type == DEFAULT_TYPE }
+    Files.delete([name])?
+}
+
+fn streams() needs { Files } fails { BadKey, Fault, std.Malformed } {
+    let name = key("big")?
+    let upload = Files.begin(name, "video/mp4")?
+    try { for i in 0..10 { Files.append(mut upload, "$i".repeat(1000))? } } catch { e => { Files.abort(move upload); fail e } }
+    let object = Files.finish(move upload)?
+    assert object.size == 10_000
+    let out = std.bytes.Bytes.new()
+    Files.read(object, 2999, 2, mut out)?
+    assert out.to_str()? == "23"
+    // What `out` held stays, and the end gives what is left and then nothing.
+    Files.read(object, 9998, 100, mut out)?
+    assert out.to_str()? == "2399"
+    Files.read(object, 10_000, 100, mut out)?
+    Files.read(object, std.u64.MAX, 100, mut out)?
+    assert out.len() == 4
+    Files.delete([name])?
+}
+
+fn an_unfinished_upload_is_invisible() needs { Files } fails { BadKey, Fault, std.Malformed } {
+    let name = key("up/file")?
+    let fresh = Files.begin(name, "text/plain")?
+    try {
+        Files.append(mut fresh, "half")?
+        assert Files.head(name)? is .None
+        assert Files.list(.{})? == Page {}
+        assert Files.list(.{ by_folder: true })? == Page {}
+    } catch { e => { Files.abort(move fresh); fail e } }
+    Files.abort(move fresh)
+    assert Files.list(.{})? == Page {}
+
+    let _ = Files.put(name, "old")?
+    let replacing = Files.begin(name, "text/plain")?
+    try {
+        Files.append(mut replacing, "new")?
+        assert text_at("up/file")? == .Some("old")
+    } catch { e => { Files.abort(move replacing); fail e } }
+    Files.abort(move replacing)
+    assert text_at("up/file")? == .Some("old")
+    Files.delete([name])?
+}
+
+fn renames_and_copies() needs { Files } fails { BadKey, Fault, std.Malformed } {
+    let (a, b) = (key("a/one")?, key("b/c/two")?)
+    assert (try Files.rename(a, b)) == .Err(.Missing)
+    assert (try Files.copy(a, b)) == .Err(.Missing)
+    let made = Files.put(a, "1", "text/plain")?
+    let _ = Files.put(b, "2", "text/csv")?
+
+    Files.rename(a, b)?
+    assert Files.head(a)? is .None
+    assert text_at("b/c/two")? == .Some("1")
+    assert Files.head(b)? == .Some(Object { key: b.clone(), ..made.clone() })
+    assert names(.{ by_folder: true })? == ["b/"]
+    Files.rename(b, b)?
+    assert text_at("b/c/two")? == .Some("1")
+
+    let copied = Files.copy(b, a)?
+    assert copied.content_type == "text/plain"
+    assert copied.version != made.version
+    assert text_at("a/one")? == .Some("1")
+    assert text_at("b/c/two")? == .Some("1")
+    let _ = Files.copy(a, a)?
+    assert text_at("a/one")? == .Some("1")
+    Files.delete([a, b])?
+}
+
+fn lists() needs { Files } fails { BadKey, Fault } {
+    // `-`, `.` and `0` sort around the slash, so folders and files must be ordered together.
+    let sorted: Vec<str> = ["a", "a-b", "a.txt", "a/1", "a/b/2", "a/b/3", "a/c", "a0", "b/x/y/z", "c"]
+    for name in sorted { let _ = Files.put(key(name)?, name)? }
+    assert names(.{})? == sorted
+    for limit in 1..=11 {
+        let (all, pages) = all_pages(.{ limit })?
+        assert all == sorted
+        assert pages == (sorted.len() + limit - 1) / limit
+    }
+    let level = ["a", "a-b", "a.txt", "a/", "a0", "b/", "c"]
+    for limit in 1..=8 { assert all_pages(.{ by_folder: true, limit })?.0 == level }
+
+    let inside = Files.list(.{ prefix: "a/", by_folder: true })?
+    assert [o.key.text.clone() for o in inside.objects] == ["a/1", "a/c"]
+    assert inside.folders == ["a/b/"]
+    assert inside.cursor is .None
+    assert names(.{ prefix: "a/b/" })? == ["a/b/2", "a/b/3"]
+    // A prefix may end inside a name.
+    assert names(.{ prefix: "a/b" })? == ["a/b/2", "a/b/3"]
+    assert names(.{ prefix: "a/b", by_folder: true })? == ["a/b/"]
+    assert names(.{ prefix: "b", by_folder: true })? == ["b/"]
+    assert names(.{ prefix: "a", by_folder: true })? == ["a", "a-b", "a.txt", "a/", "a0"]
+    for nothing in ["z", "a/b/2/", "a/1/x", "/", "//", "../", "a/../", "..", "a/\0"] { assert Files.list(.{ prefix: nothing.clone() })? == Page {} }
+    // A cursor need not be a key that still exists.
+    assert names(.{ cursor: "a/b/2x" })? == ["a/b/3", "a/c", "a0", "b/x/y/z", "c"]
+    assert Files.list(.{ limit: 0 })?.objects.len() == 1
+
+    for name in sorted { Files.delete([key(name)?])? }
+}
+
+fn keeps_unusual_names_apart() needs { Files } fails { BadKey, Fault, std.Malformed } {
+    let sorted: Vec<str> = [
+        " ", "%2e%2e/%2e%2e/etc", "%2e%2e%2fetc", "+", ".keep", ".partial/x", "...", "@", "A", "Folder/x", "a", "a@", "a@/b", "con", "folder/x",
+        "long/${"N".repeat(255)}", "long/${"%".repeat(255)}", "${"n".repeat(254)}/x", "${"n".repeat(255)}/x", "tab;name=\"x\"", "\u{fc}", "u\u{308}", "日本語".repeat(28),
+    ]
+    sorted.sort()
+    for name in sorted { let _ = Files.put(key(name)?, name)? }
+    assert names(.{})? == sorted
+    assert all_pages(.{ limit: 4 })?.0 == sorted
+    for name in sorted { assert text_at(name)? == .Some(name.clone()) }
+    assert names(.{ prefix: "${"n".repeat(255)}/" })? == ["${"n".repeat(255)}/x"]
+    assert Files.list(.{ by_folder: true })?.folders.contains("${"n".repeat(254)}/")
+    for name in sorted { Files.delete([key(name)?])? }
+}
+
+/// Two writers and a deleter of one key, and readers of it: a reader sees one whole object or none,
+/// and a writer never fails because someone else removed its folder.
+fn busy_key_behaves() needs { Files, std.tasks.Tasks } fails { BadKey, Fault } {
+    let name = key("busy/folder/key")?
+    scope {
+        let a = fork { write_often(name, "a") }
+        let b = fork { write_often(name, "b") }
+        let gone = fork { for _ in 0..200 { let _ = try Files.delete([name.clone()]) } }
+        let (one, two) = (fork { read_often(name) }, fork { read_often(name) })
+        assert a.join_ok() == 0
+        assert b.join_ok() == 0
+        gone.join_ok()
+        assert one.join_ok() == 0
+        assert two.join_ok() == 0
+    }
+    let last = Files.put(name, "last")?
+    assert Files.list(.{})?.objects == [last]
+    Files.delete([name])?
+    assert Files.list(.{ by_folder: true })? == Page {}
+}
+
+/// Returns how many writes failed.
+fn write_often(name: Key, text: str) -> u64 needs { Files } {
+    let failed = 0u64
+    for i in 1..60 { if (try Files.put(name, text.repeat(i * 1000), "$text/$i")).is_err() { failed += 1 } }
+    failed
+}
+
+/// Returns how many reads gave anything but one whole object.
+fn read_often(name: Key) -> u64 needs { Files } {
+    let bad = 0u64
+    for _ in 0..200 {
+        match try Files.get(name) {
+            .Ok(.None) => (),
+            .Ok(.Some((object, bytes))) => {
+                let text = object.content_type[..1].clone()
+                let whole = object.content_type == "$text/${bytes.len() / 1000}" && std.text.from_utf8_lossy(bytes.view_of()) == text.repeat(bytes.len())
+                if !whole { bad += 1 }
+            },
+            .Err(_) => bad += 1,
+        }
+        if (try Files.list(.{ by_folder: true })).is_err() { bad += 1 }
+    }
+    bad
+}

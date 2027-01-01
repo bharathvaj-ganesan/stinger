@@ -1,0 +1,22 @@
+/// Passkeys: signing in with WebAuthn credentials.
+Package {
+    name: "stinger.passkeys"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "stinger.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "cbor", source: .Blood, caps: [] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    // Lets the tests provide crypto.awslc. The package itself has no native code.
+    ffi: Ffi {}
+    test_caps: [.Env, .Stdio]
+    test_deps: [
+        Dep { name: "stinger.db", caps: [.Clock, .Stdio] }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

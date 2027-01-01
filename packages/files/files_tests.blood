@@ -1,0 +1,178 @@
+namespace stinger.files
+
+test "objects in memory" { provide { std.sys.Clock.Fixed, std.sys.Random.Live, Files.Memory } { storage_behaves()? } }
+
+test "objects on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.join("made/on/demand")?
+        provide { Files.Disk(root) } { storage_behaves()? }
+        // Nothing is left: no folder, no partial upload.
+        assert [e.name.clone() for e in std.sys.Fs.list(root)?] == [".partial"]
+        assert std.sys.Fs.list("$root/.partial")?.len() == 0
+    }
+}
+
+@timeout(ms: 60000)
+test "one key under load" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Files.Memory } { busy_key_behaves()? }
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { Files.Disk(dir.path().clone()) } { busy_key_behaves()? }
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a key never leaves the root" {
+    for bad in [
+        "", "/", "/etc/passwd", "a/", "a//b", ".", "..", "../a", "a/../b", "a/..", "a/./b", "a\\b", "..\\a", "a\0b", "a\nb", "a\u{7f}",
+        "x".repeat(256), "${"abc/".repeat(256)}x",
+    ] { assert (try Key.parse(bad)).is_err() }
+    let longest = "${"abc/".repeat(255)}abcd"
+    assert longest.len() == MAX_KEY_BYTES
+    assert Key.parse(longest)?.name() == "abcd"
+    // Encoded forms are plain names, and stay names on disk.
+    assert object_path("%2e%2e/%2fetc") == "%252e%252e/%252fetc@"
+    assert object_path(".../.ssh/A b") == "%2e../%2essh/%41%20b@"
+    for (given, prefix) in [("", ""), ("/", ""), ("a", "a/"), ("/a/b/", "a/b/")] { assert folder_prefix(given)? == prefix }
+    for bad in ["..", "a//b", "a/../b"] { assert (try folder_prefix(bad)).is_err() }
+}
+
+test "links below the root are not followed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.join("root")?
+        let outside = dir.join("outside")?
+        std.sys.Fs.make_dir_all(outside)?
+        provide { Files.Disk(outside) } { let _ = Files.put(key("secret")?, "secret")? }
+        provide { Files.Disk(root) } {
+            let _ = Files.put(key("kept")?, "kept")?
+            std.sys.Fs.symlink(outside, "$root/dir")?
+            std.sys.Fs.symlink("$outside/secret@", "$root/file@")?
+            for name in ["dir/secret", "file"] {
+                assert Files.head(key(name)?)? is .None
+                assert Files.get(key(name)?)? is .None
+                assert (try Files.rename(key(name)?, key("stolen")?)) == .Err(.Missing)
+            }
+            assert names(.{})? == ["kept"]
+            assert names(.{ by_folder: true })? == ["kept"]
+            assert Files.list(.{ prefix: "dir/" })? == Page {}
+            Files.delete([key("dir/secret")?])?
+            assert (try Files.put(key("dir/planted")?, "x")) is .Err(.Unavailable { .. })
+            assert (try Files.rename(key("kept")?, key("dir/planted")?)) is .Err(.Unavailable { .. })
+            // A link in the place of an object is replaced, not written through.
+            let _ = Files.put(key("file")?, "mine")?
+            assert text_at("file")? == .Some("mine")
+            assert std.sys.Fs.list("$root/.partial")?.len() == 0
+        }
+        assert [e.name.clone() for e in std.sys.Fs.list(outside)?] == [".partial", "secret@"]
+        provide { Files.Disk(outside) } { assert text_at("secret")? == .Some("secret") }
+    }
+}
+
+test "files of others are not objects" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { Files.Disk(dir.path().clone()) } {
+            for name in ["plain", "other@", "%2@", "%zz@", "%41a@", "UPPER@", "empty@"] { std.sys.write_text(dir.join(name)?, "stinger0 not one of ours")? }
+            std.sys.write_text(dir.join("empty@")?, "")?
+            std.sys.Fs.make_dir_all(dir.join("folder@")?)?
+            assert Files.list(.{})? == Page {}
+            assert Files.list(.{ by_folder: true })? == Page {}
+            for name in ["plain", "other", "empty", "folder"] { assert Files.head(key(name)?)? is .None }
+        }
+    }
+}
+
+/// On Linux the limit is 4095 bytes, which the longest key does not reach.
+@target(os: "macos")
+test "a path too long for the disk is refused and leaves nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { Files.Disk(dir.path().clone()) } {
+            let deep = key("${"%%%/".repeat(255)}x")?
+            assert (try Files.put(deep, "x")) is .Err(.TooLong)
+            assert std.sys.Fs.list(dir.join(".partial")?)?.len() == 0
+            assert !std.sys.Fs.exists(dir.join("%25%25%25")?)?
+        }
+    }
+}
+
+test "opening removes what a crash left behind, and nothing newer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { Files.Disk(root) } { let _ = Files.put(key("kept")?, "kept")? }
+        for name in ["old", "new"] { std.sys.write_text("$root/.partial/$name", "half")? }
+        let day_ago = std.sys.Clock.wall().ns - 90_000_000_000_000
+        std.sys.Fs.set_times("$root/.partial/old", .Now, .At(.{ ns: day_ago }))?
+        provide { Files.Disk(root) } {
+            assert [e.name.clone() for e in std.sys.Fs.list("$root/.partial")?] == ["new"]
+            assert text_at("kept")? == .Some("kept")
+        }
+    }
+}
+
+// ── Crashes and failures ────────────────────────────────────────────────────────────────────────
+
+fn io(f: Fault) -> std.sys.IoError { std.sys.io(.Invalid, "$f") }
+
+/// Loses power at every step of replacing one object and adding another.
+layer Replacing: std.sim.CutSweepTarget needs { Files, std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        // What opening the layer does, which the simulated disk forgets each time.
+        let _ = open_root("/files") catch { e => fail io(e) }
+        put_text("a/kept", "old") catch { e => fail io(e) }
+    }
+    fn run() fails { std.sys.IoError } {
+        put_text("a/kept", "new") catch { e => fail io(e) }
+        put_text("b/c/added", "new") catch { e => fail io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let _ = open_root("/files") catch { e => fail io(e) }
+        is_whole() catch { e => fail io(e) }
+    }
+}
+
+fn put_text(name: str, text: str) needs { Files } fails { Fault } { let _ = Files.put(Key { text: name.clone() }, text.repeat(2000), "text/$text")? }
+
+fn is_whole() -> bool needs { Files } fails { Fault } {
+    let .Some((object, bytes)) = Files.get(Key { text: "a/kept" })? else { return false }
+    let text = object.content_type[5..].clone()
+    if (text != "old" && text != "new") || std.text.from_utf8_lossy(bytes.view_of()) != text.repeat(2000) { return false }
+    match Files.get(Key { text: "b/c/added" })? {
+        .Some((added, all)) => added.size == 6000 && std.text.from_utf8_lossy(all.view_of()) == "new".repeat(2000) && text == "new",
+        .None => true,
+    }
+}
+
+test "losing power at any step leaves the old object or the new one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Live, Files.Disk("/files"), Replacing } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline_ok
+        assert sweep.edges > 10
+        assert sweep.passed
+    }
+}
+
+test "a full disk fails the upload and keeps what was there" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { Files.Disk("/files") } {
+            let name = key("a/b")?
+            let _ = Files.put(name, "old")?
+            std.sim.Disk.faults(.{ eio_at: 0, space: 10_000 })
+            assert (try Files.put(name, "x".repeat(50_000))) is .Err(.Unavailable { .. })
+            assert (try Files.put(key("new/one")?, "x".repeat(50_000))) is .Err(.Unavailable { .. })
+            std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+            assert text_at("a/b")? == .Some("old")
+            assert names(.{})? == ["a/b"]
+            assert std.sys.Fs.list("/files/.partial")?.len() == 0
+        }
+    }
+}

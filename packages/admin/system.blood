@@ -1,0 +1,158 @@
+/// The state of the system, for its administrators. Nothing here is a secret or comes from the
+/// environment.
+namespace stinger.admin
+
+/// What only the app knows about itself.
+pub struct About {
+    pub name: str,
+    pub version: str = "",
+    /// Such as the commit the program was built from.
+    pub build: str = "",
+    pub migrations: Vec<sql.Migration> = [],
+}
+
+/// Something that works or does not.
+@derive(std.Json, Eq, Show)
+pub struct Check { pub name: str, pub ok: bool, @std.Json(omit_empty) pub detail: str = "" }
+
+/// A number on the front page.
+@derive(std.Json, Eq, Show)
+pub struct Entry {
+    /// Stays the same between releases, such as `jobs.failed`.
+    pub key: str,
+    pub label: str,
+    pub value: i64,
+    /// Whether somebody should look at it.
+    pub alarm: bool = false,
+    /// The page with more about it, as a path below the area.
+    @std.Json(omit_empty) pub path: str = "",
+}
+
+/// What other packages add to the area. Each wraps the one before it and appends its own:
+///
+///     pub layer Admin.Extras: stinger.admin.Extras needs { stinger.admin.Extras, sql.Db } {
+///         fn entries() -> Vec<stinger.admin.Entry> { let all = stinger.admin.Extras.entries(); all.push(failed()); all }
+///         ..
+///     }
+///
+///     provide { stinger.admin.Extras.None, stinger.jobs.Admin.Extras, stinger.admin.Admin.Live(about) } { ... }
+pub service Extras {
+    /// They cannot fail: a number that is not known is left out.
+    fn entries() -> Vec<Entry>
+    fn checks() -> Vec<Check>
+}
+
+pub layer Extras.None: Extras {
+    fn entries() -> Vec<Entry> { [] }
+    fn checks() -> Vec<Check> { [] }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Overview {
+    /// Whether every check is fine.
+    pub healthy: bool,
+    pub checks: Vec<Check>,
+    /// `errors.new`, `errors.open`, `errors.day`, `records.dropped`, and what [[Extras]] adds.
+    pub entries: Vec<Entry>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SystemInfo {
+    pub name: str,
+    pub version: str,
+    pub build: str,
+    /// Milliseconds since 1970.
+    pub started_at: i64,
+    pub uptime_s: u64,
+    /// Bytes this process has in memory, now and at most. Only Linux tells.
+    pub memory: Option<u64>,
+    pub memory_peak: Option<u64>,
+    pub database: Database,
+    pub healthy: bool,
+    pub checks: Vec<Check>,
+}
+
+/// Without `size` and `migrations` if the database did not answer.
+@derive(std.Json, Eq, Show)
+pub struct Database {
+    /// `sqlite` or `postgres`.
+    pub kind: str,
+    @std.Json(omit_empty) pub version: str = "",
+    /// In bytes.
+    pub size: Option<i64> = .None,
+    pub migrations: Option<stinger.db.Status> = .None,
+}
+
+@derive(Copy)
+priv struct Started { at: i64, clock: u64 }
+
+priv fn started_now() -> Started needs { std.sys.Clock } { Started { at: now_ms(), clock: std.sys.Clock.now() } }
+
+priv fn checks_now() -> Vec<Check> needs { sql.Db, Extras } {
+    let answers = (try sql.scalar<i64>("SELECT 1", [])).is_ok()
+    let out: Vec<Check> = [Check { name: "database", ok: answers, detail: if answers { "" } else { "does not answer" } }]
+    for c in Extras.checks() { out.push(c.clone()) }
+    out
+}
+
+priv fn all_ok(checks: [Check]) -> bool { checks.find_index({ c => !c.ok }) is .None }
+
+priv fn overview_now() -> Overview needs { sql.Db, Inbox, Extras, std.sys.Clock } {
+    let checks = checks_now()
+    let entries: Vec<Entry> = []
+    if (try count_errors(now_ms())) is .Ok(counted) { for e in counted { entries.push(e.clone()) } }
+    let dropped = Inbox.dropped()
+    entries.push(Entry { key: "records.dropped", label: "Records not stored since the start", value: dropped.to_i64(), alarm: dropped > 0 })
+    for e in Extras.entries() { entries.push(e.clone()) }
+    Overview { healthy: all_ok(checks), checks, entries }
+}
+
+priv fn count_errors(now: i64) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    let open = sql"SELECT count(*) FROM admin_errors WHERE state = 'open'".scalar<i64>()?
+    let fresh = sql"SELECT count(*) FROM admin_errors WHERE state = 'open' AND first_seen > ${now - DAY_MS}".scalar<i64>()?
+    let day = sql"SELECT CAST(coalesce(sum(errors), 0) AS BIGINT) FROM admin_hours WHERE hour > ${now / HOUR_MS - 24}".scalar<i64>()?
+    [
+        Entry { key: "errors.new", label: "New errors in the last day", value: fresh, alarm: fresh > 0, path: "/errors" },
+        Entry { key: "errors.open", label: "Open errors", value: open, path: "/errors" },
+        Entry { key: "errors.day", label: "Errors logged in the last day", value: day, path: "/logs" },
+    ]
+}
+
+priv fn system_now(about: About, started: Started) -> SystemInfo needs { sql.Db, Extras, std.sys.Clock, std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    let checks = checks_now()
+    SystemInfo {
+        name: about.name.clone(), version: about.version.clone(), build: about.build.clone(),
+        started_at: started.at, uptime_s: std.u64.saturating_sub(std.sys.Clock.now(), started.clock) / 1_000_000_000,
+        memory: kilobytes(status, "VmRSS:"), memory_peak: kilobytes(status, "VmHWM:"),
+        database: database_now(about.migrations), healthy: all_ok(checks), checks,
+    }
+}
+
+/// The bytes in a line such as `VmRSS:     1234 kB`.
+priv fn kilobytes(status: str, name: str) -> Option<u64> {
+    for line in status.split("\n") {
+        if line.starts_with(name) {
+            let words = line.replace(name, "").replace("kB", "").trim()
+            let n: Option<u64> = try std.num.parse_u64(words)
+            return match n { .Some(kb) => .Some(kb * 1024), .None => .None }
+        }
+    }
+    .None
+}
+
+priv fn database_now(migrations: [sql.Migration]) -> Database needs { sql.Db } {
+    let sqlite = sql.Db.dialect() is .Sqlite
+    let out = Database { kind: if sqlite { "sqlite" } else { "postgres" } }
+    if sqlite {
+        out.version = (try sql.scalar<str>("SELECT sqlite_version()", [])).ok() ?? ""
+        let pages: Option<i64> = try sql.scalar<i64>("PRAGMA page_count", [])
+        let bytes: Option<i64> = try sql.scalar<i64>("PRAGMA page_size", [])
+        out.size = match (pages, bytes) { (.Some(n), .Some(each)) => .Some(n * each), _ => .None }
+    } else {
+        out.version = (try sql.scalar<str>("SELECT current_setting('server_version')", [])).ok() ?? ""
+        out.size = (try sql.scalar<i64>("SELECT pg_database_size(current_database())", [])).ok()
+    }
+    out.migrations = (try stinger.db.status(migrations)).ok()
+    out
+}

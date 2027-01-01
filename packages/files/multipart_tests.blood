@@ -1,0 +1,47 @@
+namespace stinger.files
+
+const KIND: str = "multipart/form-data; boundary=\"a b\""
+
+/// The names and texts of the parts.
+fn parts_of(body: str, kind: str = KIND) -> Vec<(str, str, str)> fails { BadForm } {
+    [(p.name.clone(), (p.file_name ?? "-").clone(), body[p.r#from..p.to].clone()) for p in parse_form(kind, body)?]
+}
+
+fn one(headers: str) -> Vec<(str, str, str)> fails { BadForm } { parts_of("--a b\r\n$headers\r\n\r\nx\r\n--a b--")? }
+
+test "parts of a form" {
+    let head = "Content-Disposition: form-data; name="
+    assert parts_of("--a b--\r\n")? == []
+    assert parts_of("before\r\n--a b  \r\n${head}n\r\n\r\none\r\n--a b\r\ncontent-disposition:form-data;name=\"m\";filename=\"\"\r\n\r\n\r\n--a b--after")?
+        == [("n", "-", "one"), ("m", "", "")]
+    // Almost a boundary, and line breaks that belong to the file.
+    assert parts_of("--a b\r\n${head}n\r\n\r\n\r\n--a \r\n-\n--a b\r\r\n\r\n--a b--")? == [("n", "-", "\r\n--a \r\n-\n--a b\r\r\n")]
+    assert one("${head}\"n\"; filename=\"a;b%22c\\\"d\\e.txt\"")? == [("n", "a;b\"c\"d\\e.txt", "x")]
+    assert one("${head}n; filename*=UTF-8''x")? == [("n", "-", "x")]
+    assert parts_of("--q\r\n${head}n\r\n\r\nx\r\n--q--", "Multipart/Form-Data; charset=x; Boundary=q")?.len() == 1
+}
+
+test "broken forms are refused" {
+    let head = "Content-Disposition: form-data; name=\"n\""
+    for kind in ["", "text/plain; boundary=a", "multipart/form-data", "multipart/form-data; boundary=", "multipart/form-data; boundary=\"a", "multipart/form-data; boundary=${"x".repeat(71)}"] {
+        assert (try parse_form(kind, "--a--")).is_err()
+    }
+    for body in [
+        "", "nothing", "--a b", "--a b-", "--a b\r", "--a b\r\n", "--a b\r\n\r\n", "--a b\r\n\r\nx\r\n--a b--", "--a b\r\n$head\r\n\r\nx", "--a b\r\n$head\r\n\r\nx\r\n--a b",
+        "--a b\r\n$head\r\n\r\nx\r\n--a bc\r\n", "--a b\r\n$head\r\n", "--a b\r\n$head\r\nX: ${"y".repeat(9000)}\r\n\r\nx\r\n--a b--",
+        "--a b\r\n$head\r\n\r\n".repeat(101), "--a b\r\n$head\r\n\r\n\r\n".repeat(101),
+    ] { assert (try parse_form(KIND, body)).is_err() }
+    assert (try parse_form(KIND, b"--a b\r\nContent-Disposition: form-data; name=\"\xff\"\r\n\r\nx\r\n--a b--")).is_err()
+}
+
+test "any bytes come back as they were" (seed: u64, mut t: std.Tape) {
+    let data: Vec<u8> = []
+    for _ in 0..t.pick(200) { data.push(b"\r\n-ab x"[t.pick(7)]) }
+    let body: Vec<u8> = []
+    body.push_bytes("--QQ\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n")
+    body.push_bytes(data)
+    body.push_bytes("\r\n--QQ--\r\n")
+    let parts = parse_form("multipart/form-data; boundary=QQ", body)?
+    assert parts.len() == 1
+    assert std.bytes.eq(body.view_of()[parts[0].r#from..parts[0].to], data)
+}

@@ -1,5 +1,7 @@
 # Stinger
 
+[![Written in Blood](https://awesome-blood.com/badges/written-in-blood.svg)](https://awesome-blood.com/)
+
 Stinger is a full-stack framework for building apps in [Blood](https://blood-lang.org/). Everything is Blood: the server, the
 tools and, later, the pages. There is no Node or npm in the framework or in the apps it makes.
 

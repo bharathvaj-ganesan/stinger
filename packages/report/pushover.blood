@@ -1,0 +1,42 @@
+/// A word to somebody's phone by Pushover.
+/// After Groot's `packages/core` by Ashik Nesin (MIT).
+namespace stinger.report
+
+pub struct Pushover { pub user: std.Redacted<str>, pub token: std.Redacted<str>, pub url: str = "https://api.pushover.net/1/messages.json" }
+
+/// Reads `PUSHOVER_USER_KEY` and `PUSHOVER_API_TOKEN`.
+pub fn Pushover.from_env() -> Wanted<Pushover> needs { std.sys.Env } {
+    let user = variable("PUSHOVER_USER_KEY")
+    let token = variable("PUSHOVER_API_TOKEN")
+    if user == "" && token == "" { return .Off { reason: "" } }
+    if user == "" || token == "" { return .Off { reason: "Pushover needs both PUSHOVER_USER_KEY and PUSHOVER_API_TOKEN." } }
+    .On { value: Pushover { user: std.Redacted.new(user), token: std.Redacted.new(token) } }
+}
+
+@derive(Eq, Show)
+pub struct Note {
+    pub title: str,
+    pub message: str,
+    /// From -2, which makes no sound, to 1, which does at night too.
+    pub priority: i64 = 0,
+    pub url: str = "",
+    pub url_title: str = "",
+}
+
+priv fn note_request(to: Pushover, batch: Vec<Item>) -> http.ClientRequest {
+    let form = ""
+    for item in batch {
+        let .Note { note } = item else { continue }
+        // 2 would repeat until somebody confirms it, and needs more fields.
+        let priority = std.num.clamp(note.priority, -2, 1)
+        let fields: Vec<(str, str)> = [("token", to.token.expose().to_owned()), ("user", to.user.expose().to_owned()), ("title", note.title.clone()), ("message", note.message.clone()), ("priority", "$priority")]
+        if note.url != "" { fields.push(("url", note.url.clone())) }
+        if note.url_title != "" { fields.push(("url_title", note.url_title.clone())) }
+        for (name, value) in fields {
+            if form != "" { form.push("&") }
+            form.push("$name=")
+            std.url.encode_form(mut form, value)
+        }
+    }
+    add_header(http.ClientRequest.post(to.url).with_bytes_body(std.bytes.of_str(form)), "Content-Type", "application/x-www-form-urlencoded")
+}

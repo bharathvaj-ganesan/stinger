@@ -1,0 +1,71 @@
+namespace stinger.log
+
+test "secrets are known by the names of their fields" {
+    for name in ["password", "Password", "smtp_password", "passwordHash", "client-secret", "SECRET", "token", "accessToken", "access_token", "X-Session-Token", "token_id",
+        "authorization", "Set-Cookie", "otp", "totp", "cvc", "cardNumber", "card_number", "api_key", "X-API-Key", "apiKey", "privateKey", "jwt"] {
+        assert is_secret_name(name)
+    }
+    for name in ["", "é", "user", "status", "tokens_used", "input_tokens", "path", "spinner", "captcha", "option", "key", "caller", "request_id", "cause"] {
+        assert !is_secret_name(name)
+    }
+}
+
+test "secrets in text are known by their shape" {
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl-_x"
+    let cases: Vec<(str, str)> = [
+        ("sent Authorization: Bearer abc.DEF-123~+/= ok", "sent Authorization: Bearer [REDACTED] ok"),
+        ("basic dXNlcjpwYXNz", "basic [REDACTED]"),
+        ("got $jwt, twice $jwt", "got [REDACTED], twice [REDACTED]"),
+        ("key ${"sk-proj-"}abcdefgh12345678IJKL!", "key [REDACTED]!"),
+        ("(${"ghp_"}0123456789abcdefghij)", "([REDACTED])"),
+        ("${"AKIA"}0123456789ABCDEF", "[REDACTED]"),
+        ("connect postgres://app:p4ss@db:5432/shop failed", "connect postgres://app:[REDACTED]@db:5432/shop failed"),
+        ("postgres://app:p@s/s@db/shop", "postgres://app:[REDACTED]@db/shop"),
+        ("https://0123token@git.example/x", "https://[REDACTED]@git.example/x"),
+        ("GET /cb?code=1&access_token=abc&x=2", "GET /cb?code=1&access_token=[REDACTED]&x=2"),
+        ("password=hunter2, user=ada", "password=[REDACTED], user=ada"),
+        ("password=\"two words\" x", "password=\"[REDACTED]\" x"),
+        ("{\"password\": \"a\\\"b\", \"user\":\"ada\"}", "{\"password\": \"[REDACTED]\", \"user\":\"ada\"}"),
+        ("{\"pin\":1234,\"n\":1}", "{\"pin\":[REDACTED],\"n\":1}"),
+        ("{\"body\":\"{\\\"token\\\":\\\"abc\\\",\\\"n\\\":1}\"}", "{\"body\":\"{\\\"token\\\":\\\"[REDACTED]\\\",\\\"n\\\":1}\"}"),
+        ("password=\"never closed", "password=\"[REDACTED]"),
+        ("é token=ü é", "é token=[REDACTED] é"),
+        ("a\n-----BEGIN RSA PRIVATE KEY-----\nMII\nabc\n-----END RSA PRIVATE KEY-----\nb", "a\n[REDACTED]\nb"),
+        ("-----BEGIN PRIVATE KEY-----\nMII", "[REDACTED]"),
+    ]
+    for (given, want) in cases {
+        assert redact(given) == want
+        assert redact(want) == want
+    }
+}
+
+test "ordinary text stays as it is" {
+    for text in ["", "Invalid token: expired", "bearer authentication failed", "Bearer", "basic", "re_authentication_failed_again", "task-sk-1", "https://example.com:8080/a@b?c=d",
+        "mail ada@example.com", "http://[::1]:80/", "password", "password=", "-----BEGIN CERTIFICATE-----\nMII\n-----END CERTIFICATE-----", "eyJust a word", "10:30://", "naïve — ok"] {
+        assert redact(text) == text
+    }
+}
+
+@timeout(ms: 60000)
+test "the time does not rise with the square of the length" {
+    // Each of these restarts a search as often as it can. With a square in it this takes minutes.
+    for part in ["://", "eyJ-", "eyJ.", "a:@", "token=\"", "\\\"token\\\":", "-----BEGIN ", "-----BEGIN PRIVATE KEY-----", "Bearer ", "sk-"] {
+        assert redact(part.repeat(200_000 / part.len())).len() > 0
+    }
+}
+
+test "the layer cleans messages, fields and spans" {
+    let lines = log.Ring.Buffer.new(8)
+    defer lines.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, log.Ring(lines), Redact } {
+        std.Log.error("login with password=hunter2", [.Str("user", "ada"), .Str("api_key", "hunter2"), .Uint("otp", 482913), .Uint("status", 500), .Str("note", "Bearer hunter2X")])
+        let s = std.Log.span("GET /?token=hunter2", [.Str("secret", "hunter2")])
+        s.end_with(.Ok, [.Str("cookie", "hunter2"), .Bool("ok", true)])
+    }
+    let records = lines.snapshot()
+    assert records.len() == 3
+    let text = "$records"
+    assert !text.contains("hunter2")
+    assert !text.contains("482913")
+    for kept in ["ada", "500", "login with password=[REDACTED]", "note", "true"] { assert text.contains(kept) }
+}

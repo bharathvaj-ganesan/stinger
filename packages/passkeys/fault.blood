@@ -1,0 +1,32 @@
+namespace stinger.passkeys
+
+/// Why a ceremony was refused. It goes to the log and never to the client.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// Not base64url, JSON, CBOR or DER where the standard says so, or longer than any real answer.
+    Malformed,
+    /// Made for the other ceremony, or not for a public key.
+    WrongType,
+    WrongChallenge,
+    WrongOrigin,
+    /// Made inside a frame of another site.
+    CrossOrigin,
+    WrongRelyingParty,
+    NotPresent,
+    NotVerified,
+    /// The backup flags contradict each other or what was registered.
+    BackupFlags,
+    WrongCredential,
+    /// The user handle is missing or belongs to another account.
+    WrongUser,
+    /// An algorithm that was not offered.
+    Algorithm,
+    /// A public key that is not one.
+    BadKey,
+    Attestation,
+    BadSignature,
+    /// The signature counter did not rise, so the authenticator may have been copied.
+    Counter,
+    /// The crypto layer failed. This says nothing about the answer.
+    Crypto,
+}

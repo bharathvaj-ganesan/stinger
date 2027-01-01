@@ -1,0 +1,211 @@
+/// What a signed-in person does about AI clients: answer the consent page, and manage API keys and
+/// connected apps.
+namespace stinger.mcp
+
+@derive(std.Json, Eq, Show)
+pub struct ServerInfo {
+    /// What a person pastes into their client.
+    pub url: str,
+    pub issuer: str,
+}
+
+/// An API key as its owner sees it. The key itself exists only in [[NewKey]].
+@derive(std.Json, Eq, Show)
+pub struct Key {
+    pub id: str,
+    pub name: str,
+    /// The first characters, to tell keys apart.
+    pub prefix: str,
+    pub created_at: str,
+    /// `None` for a key that does not expire.
+    pub expires_at: Option<str>,
+    pub last_used_at: Option<str>,
+}
+
+/// A new key with its secret, which is shown this once.
+@derive(std.Json)
+pub struct NewKey { pub key: Key, pub secret: str }
+
+@derive(std.Json)
+pub struct KeyInput { pub name: str, pub expires_in_days: Option<u64> }
+
+/// An app that the person connected.
+@derive(std.Json, Eq, Show)
+pub struct Connection {
+    pub id: str, pub client_id: str, pub client_name: str, pub scopes: Vec<str>, pub created_at: str, pub last_used_at: Option<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Scope { pub name: str, pub description: str }
+
+/// What the consent page shows.
+@derive(std.Json, Eq, Show)
+pub struct Consent {
+    pub id: str,
+    pub client_id: str,
+    pub client_name: str,
+    /// The host that vouches for the client, because its metadata document is there. `None` when the
+    /// client registered itself: the page must then say that the name is unverified.
+    pub publisher: Option<str>,
+    pub client_uri: Option<str>,
+    pub logo_uri: Option<str>,
+    pub scopes: Vec<Scope>,
+    /// Where the browser goes afterwards: a host, or the scheme of a native app.
+    pub return_host: str,
+    /// Whether that is this computer. The page must then warn that any program on it may be asking.
+    pub loopback: bool,
+}
+
+@derive(std.Json, Copy)
+pub struct Decision { pub approve: bool }
+
+/// Where the page sends the browser.
+@derive(std.Json, Eq, Show)
+pub struct Redirect { pub redirect_to: str }
+
+/// Mount it anywhere, for example at `/api/mcp`. What changes something takes the request, to
+/// refuse one that another site made the browser send.
+@derive(http.Api, stinger.http.Declared)
+pub service Connections {
+    @http.get(path: "/server") @stinger.http.session
+    fn server() -> ServerInfo
+
+    @http.get(path: "/keys") @stinger.http.session
+    fn list_keys() -> Vec<Key> fails { http.Answered }
+
+    @http.post(path: "/keys", status: 201) @stinger.http.session
+    @http.request(req) @http.body(input)
+    fn create_key(req: http.Request, input: KeyInput) -> NewKey fails { http.Answered }
+
+    @http.delete(path: "/keys/{id}", status: 204) @stinger.http.session
+    @http.request(req)
+    fn revoke_key(req: http.Request, id: str) fails { http.Answered }
+
+    @http.get(path: "/connections") @stinger.http.session
+    fn list_connections() -> Vec<Connection> fails { http.Answered }
+
+    @http.delete(path: "/connections/{id}", status: 204) @stinger.http.session
+    @http.request(req)
+    fn disconnect(req: http.Request, id: str) fails { http.Answered }
+
+    /// The request `id` from the address of the consent page.
+    @http.get(path: "/requests/{id}") @stinger.http.session
+    fn consent(id: str) -> Consent fails { http.Answered }
+
+    @http.post(path: "/requests/{id}") @stinger.http.session
+    @http.request(req) @http.body(input)
+    fn decide(req: http.Request, id: str, input: Decision) -> Redirect fails { http.Answered }
+}
+
+priv const MAX_KEYS: i64 = 100
+
+@derive(sql.Row)
+priv struct KeyRow { id: str, name: str, prefix: str, created_at: i64, expires_at: Option<i64>, last_used_at: Option<i64> }
+
+@derive(sql.Row)
+priv struct GrantRow { id: str, client_id: str, client_name: str, scope: str, created_at: i64, last_used_at: Option<i64> }
+
+priv fn time_or_none(seconds: Option<i64>) -> Option<str> { match seconds { .Some(s) => .Some(time_text(s)), .None => .None } }
+
+priv fn key_of(r: KeyRow) -> Key {
+    Key {
+        id: r.id.clone(), name: r.name.clone(), prefix: r.prefix.clone(), created_at: time_text(r.created_at),
+        expires_at: time_or_none(r.expires_at), last_used_at: time_or_none(r.last_used_at),
+    }
+}
+
+pub layer Connections.Live(settings: Settings): Connections needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } {
+    fn server() -> ServerInfo { ServerInfo { url: settings.resource(), issuer: settings.issuer() } }
+
+    fn list_keys() -> Vec<Key> fails { http.Answered } {
+        let me = signed_in()?
+        let rows = stinger.http.db(try sql"SELECT id, name, prefix, created_at, expires_at, last_used_at FROM mcp_keys WHERE account_id = $me ORDER BY created_at DESC, id DESC".query_as<KeyRow>())?
+        [key_of(r) for r in rows]
+    }
+
+    fn create_key(req: http.Request, input: KeyInput) -> NewKey fails { http.Answered } {
+        check_site(settings, req)?
+        let me = signed_in()?
+        let name = input.name.trim()
+        let problems: Vec<stinger.http.FieldError> = []
+        if name.is_empty() || name.len() > 100 { problems.push(.{ field: "name", message: "must have 1 to 100 bytes" }) }
+        if input.expires_in_days is .Some(days) && (days == 0 || days > 3650) { problems.push(.{ field: "expires_in_days", message: "must be from 1 to 3650" }) }
+        if !problems.is_empty() { fail stinger.http.invalid(problems) }
+        if stinger.http.db(try sql"SELECT count(*) FROM mcp_keys WHERE account_id = $me".scalar<i64>())? >= MAX_KEYS {
+            fail stinger.http.problem(409, "too_many_keys", "Delete a key before making another one.")
+        }
+
+        let secret = new_secret(KEY_PREFIX)?
+        let now = now()
+        let row = KeyRow {
+            id: new_id()?, name, prefix: secret[0..KEY_PREFIX.len() + 4].clone(), created_at: now,
+            expires_at: match input.expires_in_days { .Some(days) => .Some(now + days.to_i64() * 86_400), .None => .None }, last_used_at: .None,
+        }
+        let _ = stinger.http.db(try sql"INSERT INTO mcp_keys (id, account_id, name, prefix, key_hash, created_at, expires_at) VALUES (${row.id}, $me, ${row.name}, ${row.prefix}, ${hash(secret)}, $now, ${row.expires_at})".exec())?
+        NewKey { key: key_of(row), secret }
+    }
+
+    fn revoke_key(req: http.Request, id: str) fails { http.Answered } {
+        check_site(settings, req)?
+        let me = signed_in()?
+        let gone = stinger.http.db(try sql"DELETE FROM mcp_keys WHERE id = $id AND account_id = $me".exec())?
+        if gone == 0 { fail stinger.http.problem(404, "not_found", "") }
+    }
+
+    fn list_connections() -> Vec<Connection> fails { http.Answered } {
+        let me = signed_in()?
+        let now = now()
+        let rows = stinger.http.db(try sql"SELECT id, client_id, client_name, scope, created_at, last_used_at FROM mcp_grants WHERE account_id = $me AND refresh_expires_at > $now ORDER BY created_at DESC, id DESC".query_as<GrantRow>())?
+        [Connection {
+            id: r.id.clone(), client_id: r.client_id.clone(), client_name: r.client_name.clone(), scopes: r.scope.split(" "),
+            created_at: time_text(r.created_at), last_used_at: time_or_none(r.last_used_at),
+        } for r in rows]
+    }
+
+    fn disconnect(req: http.Request, id: str) fails { http.Answered } {
+        check_site(settings, req)?
+        let me = signed_in()?
+        let gone = stinger.http.db(try sql"DELETE FROM mcp_grants WHERE id = $id AND account_id = $me".exec())?
+        if gone == 0 { fail stinger.http.problem(404, "not_found", "") }
+    }
+
+    fn consent(id: str) -> Consent fails { http.Answered } {
+        let _ = signed_in()?
+        let p = pending(id)?
+        let back = std.url.parse(p.redirect_uri) catch { _ => fail no_request() }
+        Consent {
+            id: id.clone(), client_id: p.client_id, client_name: p.client_name, client_uri: p.client_uri, logo_uri: p.logo_uri,
+            publisher: if p.verified { match try std.url.parse(p.client_id) { .Ok(url) => .Some(host_of(url)), .Err(_) => .None } } else { .None },
+            scopes: [Scope { name: SCOPE, description: "Use this app's tools as you" }],
+            return_host: host_of(back), loopback: back.scheme == "http" && is_loopback(back.host),
+        }
+    }
+
+    fn decide(req: http.Request, id: str, input: Decision) -> Redirect fails { http.Answered } {
+        check_site(settings, req)?
+        Redirect { redirect_to: decide(settings, id, signed_in()?, input.approve)? }
+    }
+}
+
+priv fn host_of(url: std.url.Url) -> str {
+    // The rest of a private address is up to the app, so it could pass for the host of another.
+    if url.scheme != "https" && url.scheme != "http" { return url.scheme.clone() }
+    match url.port { .Some(port) => "${url.host}:$port", .None => url.host.clone() }
+}
+
+/// The routes are for signed-in callers, but a page may also call the service.
+priv fn signed_in() -> str needs { stinger.http.Current } fails { http.Answered } {
+    match stinger.http.Current.caller() { .Some(c) => c.id, .None => fail stinger.http.problem(401, "unauthenticated", "This needs a signed-in caller.") }
+}
+
+/// Refuses what another site made the browser send. Only a cookie comes along without being asked,
+/// so a request without one is the caller's own.
+priv fn check_site(settings: Settings, req: http.Request) fails { http.Answered } {
+    if req.header("Cookie") is .None { return }
+    // Scripts can set neither header. Browsers without the first one send the second.
+    let ours = match req.header("Sec-Fetch-Site") { .Some(site) => site == "same-origin", .None => req.header("Origin") == .Some(settings.issuer()) }
+    if !ours { fail stinger.http.problem(403, "cross_site_request", "This request came from another site.") }
+}
+
+/// The access rules of [[Connections]], mounted at `mount`.
+pub fn account_rules(mount: str) -> Vec<stinger.http.Rule> { stinger.http.rules(mount, Connections.Http.contract(), Connections.access()) }
