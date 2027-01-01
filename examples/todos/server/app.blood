@@ -26,8 +26,8 @@ fn serve(c: stinger.start.Config) -> u8
     needs { stinger.start.Machine, sql.Db } fails { stinger.files.Fault, std.os.Errno } {
     provide {
         // Errors are kept for the internal area, and no secret gets into the log.
-        stinger.admin.Inbox.Live(2000), stinger.start.Logs,
-        stinger.start.Base, stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None,
+        stinger.admin.Inbox.Live(2000), stinger.start.Base, stinger.start.Logs,
+        stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None,
         stinger.page.Assets.Live(app.built_assets(), ".stinger/web"),
         app.Todos.Sql, app.TodoJobs.Live, app.TodoJobs.Jobs.Handlers, app.TodoTools.Live, app.TodoTools.Mcp,
         app.Site.Live, app.Site.Http.App,

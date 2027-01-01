@@ -1,0 +1,373 @@
+/// A whole app, used over HTTP as people, programs and AI clients do.
+namespace stinger.start
+
+// ── The app ─────────────────────────────────────────────────────────────────────────────────────
+
+@derive(sql.Row, std.Json, std.JsonSchema, Eq, Show)
+struct Note { id: str, title: str }
+
+@derive(std.Json)
+struct Note.Input { title: str }
+
+@derive(http.Api, stinger.http.Declared)
+service Notes {
+    @http.get(path: "/notes") @stinger.http.session
+    fn list() -> Vec<Note> fails { http.Answered }
+    @http.post(path: "/notes", status: 201) @stinger.http.session
+    @http.body(input)
+    fn add(input: Note.Input) -> Note fails { http.Answered }
+    /// Fails in a way that nobody planned, with a secret in its words.
+    @http.get(path: "/broken") @stinger.http.public
+    fn broken() -> str fails { http.Answered }
+}
+
+fn owner() -> str needs { stinger.http.Current } { match stinger.http.Current.caller() { .Some(c) => c.id, .None => "" } }
+
+layer Notes.Sql: Notes needs { sql.Db, stinger.http.Current, std.sys.Random, std.sys.Clock, stinger.log.Trail } {
+    fn list() -> Vec<Note> fails { http.Answered } { stinger.http.db(try sql"SELECT id, title FROM notes WHERE account_id = ${owner()} ORDER BY id".query_as<Note>())? }
+    fn add(input: Note.Input) -> Note fails { http.Answered } {
+        let id = match try std.Uuid.v7() { .Ok(new) => "$new", .Err(_) => "" }
+        stinger.http.db(try sql"INSERT INTO notes (id, account_id, title) VALUES ($id, ${owner()}, ${input.title}) RETURNING id, title".returning_one<Note>())?
+    }
+    fn broken() -> str fails { http.Answered } {
+        stinger.log.Trail.add("notes", "looked for the note", [.Str("where", "shelf")])
+        stinger.http.Current.explain("the shelf broke, password=hunter2hunter2")
+        fail stinger.http.problem(500, "internal_server_error", "")
+    }
+}
+
+@derive(std.Json, Copy)
+struct Counted { notes: i64 }
+
+@derive(stinger.jobs.Jobs)
+service NoteJobs {
+    @stinger.jobs.job(name: "count_notes")
+    fn count(run: stinger.jobs.Run) -> Counted fails { sql.Error }
+    @stinger.jobs.job(name: "never_works", retries: 0)
+    fn never() fails { sql.Error }
+}
+layer NoteJobs.Live: NoteJobs needs { sql.Db } {
+    fn count(_run: stinger.jobs.Run) -> Counted fails { sql.Error } { Counted { notes: sql"SELECT count(*) FROM notes".scalar<i64>()? } }
+    fn never() fails { sql.Error } { fail .Usage }
+}
+
+@derive(stinger.mcp.Tools)
+service NoteTools {
+    /// Adds a note.
+    @stinger.mcp.tool
+    fn add_note(title: str) -> Note fails { http.Answered }
+}
+layer NoteTools.Live: NoteTools needs { Notes } { fn add_note(title: str) -> Note fails { http.Answered } { Notes.add(Note.Input { title: title.clone() })? } }
+
+fn all_tables() -> Vec<sql.Migration> {
+    let all = migrations()
+    all.push(.{ version: 8, name: "notes", up: "CREATE TABLE notes (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE, title TEXT NOT NULL)" })
+    all
+}
+
+// ── Those who use it ────────────────────────────────────────────────────────────────────────────
+
+const KEY: str = "the-admin-key-of-this-test-has-length"
+
+/// What came back. `to` is where it sends the browser.
+struct Got { status: u16, text: str, to: str, cookie: str }
+
+/// One request. `who` is a whole header such as `Cookie: session=...`.
+fn ask(base: str, method: http.Method, path: str, who: str = "", body: str = "", kind: str = "application/json") -> Got needs { http.Client } {
+    let req = http.ClientRequest.new(method, "$base$path").with_bytes_body(std.bytes.of_str(body))
+    if body == "" { req = http.ClientRequest.new(method, "$base$path") }
+    for line in "Origin: $base\nContent-Type: $kind\n$who".split("\n") {
+        let parts = line.split(": ")
+        if parts.len() == 2 { req = req.clone().with_header(parts[0], parts[1]) ?? req }
+    }
+    match try http.Client.execute(req) {
+        .Ok(res) => Got { status: res.status, text: std.text.from_utf8_lossy(res.bytes()), to: (res.header("Location") ?? "").clone(), cookie: (res.header("Set-Cookie") ?? "").split(";")[0].clone() },
+        .Err(e) => Got { status: 0, text: e.describe(), to: "", cookie: "" },
+    }
+}
+
+/// The text after `"name":"` in JSON.
+fn field(json: str, name: str) -> str {
+    let parts = json.split("\"$name\":\"")
+    if parts.len() < 2 { "" } else { parts[1].split("\"")[0].clone() }
+}
+
+
+fn sign_in(base: str, email: str, password: str) -> str needs { http.Client } {
+    let got = ask(base, .Post, "/login", "", "email=$email&password=$password", "application/x-www-form-urlencoded")
+    if got.status == 303 { "Cookie: ${got.cookie}" } else { "" }
+}
+
+const TOOL_CALL: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"add_note\",\"arguments\":{\"title\":\"from a tool\"}}}"
+
+fn use_tool(base: str, token: str) -> Got needs { http.Client } {
+    ask(base, .Post, "/mcp", "Authorization: Bearer $token\nAccept: application/json, text/event-stream\nMCP-Protocol-Version: 2025-11-25", TOOL_CALL)
+}
+
+/// Asks until the answer holds `part`, which a job or the error writer makes true in a moment.
+fn wait_for(base: str, path: str, who: str, part: str) -> str needs { http.Client, std.tasks.Tasks } {
+    while true {
+        let got = ask(base, .Get, path, who)
+        if got.status != 200 || got.text.contains(part) { return got.text }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    ""
+}
+
+fn use_the_app(base: str, code: str) needs { http.Client, std.tasks.Tasks } {
+    assert ask(base, .Get, "/health").status == 200
+    assert ask(base, .Get, "/ready").status == 200
+
+    // Setup makes the first account, a super admin, and is over then.
+    let form = "application/x-www-form-urlencoded"
+    let made = ask(base, .Post, "/setup", "", "code=$code&email=ada@example.com&password=correct+horse", form)
+    assert made.status == 303
+    assert ask(base, .Post, "/setup", "", "code=$code&email=eve@example.com&password=correct+horse", form).to == "/login"
+    let ada = sign_in(base, "ada@example.com", "correct+horse")
+    assert ask(base, .Get, "/api/me", ada).text.contains("\"super_admin\":true")
+    // A program makes an ordinary one.
+    let bob_id = field(ask(base, .Post, "/api/users", "$KEY_LINE", "{\"email\":\"bob@example.com\",\"password\":\"battery staple\"}").text, "id")
+    assert bob_id != ""
+    let bob = sign_in(base, "bob@example.com", "battery+staple")
+    assert bob != ""
+
+    // A note, and a job that counts it.
+    assert ask(base, .Post, "/notes", ada, "{\"title\":\"by hand\"}").status == 201
+    assert ask(base, .Get, "/notes", ada).text.contains("by hand")
+    assert ask(base, .Get, "/notes", bob).text == "[]"
+    let job = field(ask(base, .Post, "/admin/api/jobs", ada, "{\"name\":\"count_notes\"}").text, "id")
+    assert wait_for(base, "/admin/api/jobs/$job", ada, "\"completed\"").contains("\"notes\":1")
+
+    // A file up and down.
+    let upload = "--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a b.txt\"\r\nContent-Type: text/plain\r\n\r\n${"line\n".repeat(50_000)}\r\n--XyZ--\r\n"
+    assert ask(base, .Post, "/api/files/upload", bob, upload, "multipart/form-data; boundary=XyZ").status == 200
+    assert ask(base, .Get, "/api/files/download?path=a%20b.txt", bob).text == "line\n".repeat(50_000)
+    assert ask(base, .Get, "/api/files/download?path=a%20b.txt").status == 401
+
+    // An AI client with a key, and one that signs in through OAuth.
+    let secret = field(ask(base, .Post, "/api/mcp/keys", bob, "{\"name\":\"laptop\",\"expires_in_days\":null}").text, "secret")
+    assert use_tool(base, secret).text.contains("from a tool")
+    assert ask(base, .Get, "/notes", bob).text.contains("from a tool")
+    assert ask(base, .Get, "/notes", "Authorization: Bearer $secret").status == 401
+    let token = oauth(base, bob)
+    assert use_tool(base, token).text.contains("from a tool")
+    assert ask(base, .Get, "/api/mcp/connections", bob).text.contains("Test client")
+    assert use_tool(base, "nonsense").status == 401
+
+    // What goes wrong is found in the internal area, with its steps and without the secret.
+    assert ask(base, .Get, "/broken").status == 500
+    let errors = wait_for(base, "/admin/api/errors", ada, "the shelf broke")
+    assert !errors.contains("hunter2")
+    let detail = ask(base, .Get, "/admin/api/errors/${field(errors, "id")}", ada).text
+    assert detail.contains("looked for the note")
+    assert !detail.contains("hunter2")
+    assert ask(base, .Post, "/admin/api/jobs", ada, "{\"name\":\"never_works\"}").status == 201
+    let overview = wait_for(base, "/admin/api/overview", ada, "\"key\":\"jobs.failed\",\"label\":\"Failed jobs\",\"value\":1")
+    assert overview.contains("errors.open")
+
+    // Nobody but a super admin gets into the internal area, and no visitor anywhere that is not public.
+    for rule in part_rules() {
+        let path = rule.path.replace("{id}", "x").replace("{state}", "failed").replace("{name}", "x").replace("{key}", "x").replace("{file}", "x")
+        if rule.access is .Public { continue }
+        let (visitor, member) = (ask(base, rule.method, path), ask(base, rule.method, path, if rule.access is .Admin { bob } else { "" }))
+        assert "${rule.path} ${visitor.status}" == "${rule.path} 401"
+        if rule.access is .Admin { assert "${rule.path} ${member.status}" == "${rule.path} 403" }
+    }
+
+    // The cleanup runs as any job does.
+    let chore = field(ask(base, .Post, "/admin/api/jobs", ada, "{\"name\":\"stinger.cleanup\"}").text, "id")
+    assert wait_for(base, "/admin/api/jobs/$chore", ada, "\"completed\"").contains("\"sessions\":0")
+
+    // An account that leaves takes its keys, connections and notes along.
+    assert ask(base, .Post, "/api/me/delete", bob, "{\"password\":\"battery staple\"}").status == 204
+    for key in [secret, token] { assert use_tool(base, key).status == 401 }
+    assert ask(base, .Get, "/api/me", bob).status == 401
+
+    // Guessing the admin key ends after ten requests, of which one was made above.
+    let guesses = [ask(base, .Get, "/api/users", "X-Admin-Auth-Key: guess").status for _ in 0..10]
+    assert guesses[..9].to_vec() == [401u16 for _ in 0..9]
+    assert guesses[9] == 429
+    assert ask(base, .Get, "/api/users", KEY_LINE).status == 429
+    assert ask(base, .Get, "/health").status == 200
+}
+
+const KEY_LINE: str = "X-Admin-Auth-Key: the-admin-key-of-this-test-has-length"
+
+/// Registers a client, asks the person, and returns the access token.
+fn oauth(base: str, who: str) -> str needs { http.Client } {
+    let back = "http%3A%2F%2F127.0.0.1%3A9%2Fdone"
+    let client = field(ask(base, .Post, "/oauth/register", "", "{\"client_name\":\"Test client\",\"redirect_uris\":[\"http://127.0.0.1:9/done\"],\"token_endpoint_auth_method\":\"none\"}").text, "client_id")
+    let verifier = "v".repeat(50)
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    let asked = ask(base, .Get, "/oauth/authorize?response_type=code&client_id=$client&redirect_uri=$back&code_challenge=$challenge&code_challenge_method=S256&state=s")
+    let request = asked.to.split("request=")
+    if request.len() != 2 { return "no request: ${asked.status} ${asked.to}" }
+    let sent = field(ask(base, .Post, "/api/mcp/requests/${request[1]}", who, "{\"approve\":true}").text, "redirect_to").replace("\\u0026", "&")
+    let code = sent.split("code=")
+    if code.len() != 2 { return "no code: $sent" }
+    let form = "grant_type=authorization_code&client_id=$client&redirect_uri=$back&code=${code[1].split("&")[0]}&code_verifier=$verifier"
+    field(ask(base, .Post, "/oauth/token", "", form, "application/x-www-form-urlencoded").text, "access_token")
+}
+
+// ── Running both ────────────────────────────────────────────────────────────────────────────────
+
+/// The code of the setup, once the server is there.
+fn setup_code(lines: log.Ring.Buffer) -> str needs { std.tasks.Tasks } {
+    let code = ""
+    while true {
+        for r in lines.snapshot() {
+            for f in r.fields { if f.key == "path" { if f.value is .Str(text) && text.contains("code=") { code = text.split("code=")[1].clone() } } }
+            if r.msg == "listening" { return code }
+            if r.msg == "refused to start" { return "" }
+        }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    ""
+}
+
+fn visit(base: str, lines: log.Ring.Buffer) -> bool needs { http.Client, std.tasks.Tasks, std.sys.Signals.TestControl } {
+    defer std.sys.Signals.Test.inject(.Term)
+    let code = setup_code(lines)
+    if code == "" { return false }
+    use_the_app(base, code)
+    true
+}
+
+fn serve_it(c: Config, lines: log.Ring.Buffer, folder: str) -> u8
+    needs { Machine, sql.Db, http.Client, std.sys.Signals.TestControl } fails { stinger.files.Fault, std.os.Errno } {
+    provide {
+        stinger.admin.Inbox.Live(1000), Base, Logs, stinger.files.Files.Disk(folder), stinger.mcp.Documents.None, stinger.page.Assets.None,
+        Notes.Sql, NoteJobs.Live, NoteJobs.Jobs.Handlers, NoteTools.Live, NoteTools.Mcp, Notes.Http.App,
+    } { side_by_side(c, lines) }
+}
+
+fn side_by_side(c: Config, lines: log.Ring.Buffer) -> u8
+    needs { Machine, sql.Db, http.App, stinger.admin.Inbox, stinger.log.Trail, Base, stinger.files.Files, stinger.mcp.Documents, stinger.page.Assets, http.Client, std.sys.Signals.TestControl } {
+    scope {
+        let visitor = fork { visit(c.env.origin_or_local(), lines) }
+        let status = serve(c, stinger.http.rules("", Notes.Http.contract(), Notes.access()))
+        if status != 0 { std.Log.log(.Error, "test", "refused to start") }
+        let written = "${lines.snapshot()}"
+        assert written.contains("looked for the note")
+        assert !written.contains("hunter2")
+        assert visitor.join_ok()
+        status
+    }
+}
+
+/// A free port: passkeys and AI clients need to know the address before the server starts.
+fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let (probe, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
+    let port = probe.port()
+    handle.release()
+    probe.close()
+    port
+}
+
+fn config_for(url: str, port: u16, folder: str) -> Config {
+    Config {
+        name: "Test", migrations: all_tables(), passwords: stinger.auth.CHEAP,
+        env: Env { database_url: url.clone(), port, origin: .Some("http://localhost:$port"), admin_key: .Some(std.Redacted.new("$KEY")), files_dir: folder.clone() },
+    }
+}
+
+/// What is off is not there, and the rest is.
+fn miss_what_is_off(base: str, lines: log.Ring.Buffer) -> Vec<u16> needs { http.Client, std.tasks.Tasks, std.sys.Signals.TestControl } {
+    defer std.sys.Signals.Test.inject(.Term)
+    let code = setup_code(lines)
+    let _ = ask(base, .Post, "/setup", "", "code=$code&email=ada@example.com&password=correct+horse", "application/x-www-form-urlencoded")
+    let ada = sign_in(base, "ada@example.com", "correct+horse")
+    [ask(base, .Get, path, ada).status for path in ["/mcp", "/.well-known/oauth-authorization-server", "/api/mcp/keys", "/api/files", "/api/passkeys", "/api/passkeys/ceremony/script.js", "/api/me", "/notes", "/admin/api/jobs"]]
+}
+
+fn without_features(c: Config, lines: log.Ring.Buffer) -> Vec<u16>
+    needs { Machine, sql.Db, http.App, stinger.admin.Inbox, Base, stinger.files.Files, stinger.mcp.Documents, stinger.page.Assets, http.Client, std.sys.Signals.TestControl } {
+    scope {
+        let visitor = fork { miss_what_is_off(c.env.origin_or_local(), lines) }
+        let _ = serve(c, stinger.http.rules("", Notes.Http.contract(), Notes.access()))
+        visitor.join_ok()
+    }
+}
+
+@timeout(ms: 120000)
+test "features that are off, and settings that cannot work" {
+    let lines = log.Ring.Buffer.new(2000)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, stinger.http.Sockets.Unknown } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide {
+            std.Log.Null, log.Ring(lines), std.sys.Signals.Test, crypto.Unaudited, tls.Disabled, http.DnsLookup,
+            http.ClientFetch(.{ allow_http: true, allow_private_ips: true }), sql.sqlite.Open(dir.join("app.db")?, .{ readers: 4 }),
+        } {
+            let c = config_for("", free_port()?, dir.join("files")?)
+            provide {
+                stinger.admin.Inbox.Live(1000), Base, Logs, stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None, stinger.page.Assets.None,
+                Notes.Sql, Notes.Http.App,
+            } {
+                let rules = stinger.http.rules("", Notes.Http.contract(), Notes.access())
+                // Pending migrations, and then what is wrong in the settings.
+                assert serve(c, rules) == 1
+                assert stinger.db.command(["migrate"], c.migrations)? == 0
+                assert serve(Config { env: Env { admin_key: .Some(std.Redacted.new("short")), ..c.env.clone() }, ..c.clone() }, rules) == 1
+                assert serve(Config { env: Env { origin: .Some("app.example.com"), ..c.env.clone() }, ..c.clone() }, rules) == 1
+                assert serve(Config { env: Env { trusted_proxies: "10.0.0.0/99", ..c.env.clone() }, ..c.clone() }, rules) == 1
+                assert serve(Config { env: Env { host: "localhost", ..c.env.clone() }, ..c.clone() }, rules) == 1
+                // A route of the app without a rule.
+                assert serve(c, []) == 1
+                assert !"${lines.snapshot()}".contains("listening")
+                let off = Config { features: .{ files: false, mcp: false, passkeys: false }, job_workers: 0, ..c.clone() }
+                assert without_features(off, lines) == [404, 404, 404, 404, 404, 404, 200, 200, 200]
+            }
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "a whole app on sqlite" {
+    let lines = log.Ring.Buffer.new(2000)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, stinger.http.Sockets.Unknown } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide {
+            std.Log.Null, log.Ring(lines), std.sys.Signals.Test, crypto.Unaudited, tls.Disabled, http.DnsLookup,
+            http.ClientFetch(.{ allow_http: true, allow_private_ips: true }), sql.sqlite.Open(dir.join("app.db")?, .{ readers: 4 }),
+        } {
+            let c = config_for("", free_port()?, dir.join("files")?)
+            assert stinger.db.command(["migrate"], c.migrations)? == 0
+            assert serve_it(c, lines, c.env.files_dir)? == 0
+        }
+    }
+}
+
+@tag("postgres") @timeout(ms: 120000)
+test "a whole app on postgres" {
+    let lines = log.Ring.Buffer.new(2000)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, stinger.http.Sockets.Unknown } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let url = std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
+        let name = "stinger_start_${std.sys.Process.pid()}"
+        provide { crypto.Unaudited, tls.Unaudited } {
+            let server = sql.pg.Pool.open_url(url)?
+            defer server.close()
+            provide { sql.pg.Pooled(server) } {
+                let _ = sql.exec("CREATE DATABASE $name", [])?
+                defer { let _ = (try sql.exec("DROP DATABASE $name WITH (FORCE)", [])).ok() }
+                let parts = url.split("/")
+                let pool = sql.pg.Pool.open_url("${std.text.join(parts.slice(0, parts.len() - 1), "/")}/$name")?
+                defer pool.close()
+                provide {
+                    std.Log.Null, log.Ring(lines), std.sys.Signals.Test, http.DnsLookup,
+                    http.ClientFetch(.{ allow_http: true, allow_private_ips: true }), sql.pg.Pooled(pool),
+                } {
+                    let c = config_for("", free_port()?, dir.join("files")?)
+                    assert stinger.db.command(["migrate"], c.migrations)? == 0
+                    assert serve_it(c, lines, c.env.files_dir)? == 0
+                }
+            }
+        }
+    }
+}

@@ -34,9 +34,7 @@ An object has a `version` that is new with every write. `read` fails with `Chang
   with users who must not do that needs routes of its own.
 - Downloads are attachments. `inline=true` shows pictures, sound, film and plain text. Any other type, such as HTML, SVG,
   PDF, scripts and styles, is sent as `application/octet-stream`, so nothing stored can run in the app's origin.
-- **Other sites.** A form on another site can send an upload or make a folder, and the browser may add the session cookie.
-  Such a request is refused with 403 unless `Sec-Fetch-Site` or `Origin` says that it comes from this app. Requests with
-  a bearer token are not affected. Give the session cookie `SameSite=Lax` all the same.
+- A form on another site can send an upload. `stinger.http.Stack` refuses it when it comes with a cookie.
 - There are no rate limits here, and no limit on how much is stored.
 
 ## On disk

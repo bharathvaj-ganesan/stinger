@@ -1,0 +1,21 @@
+/// The log of an app.
+namespace stinger.start
+
+/// Goes after the layers that write. A record passes redaction first, so no secret gets any further.
+/// Then an error gets the steps of its request, and warnings and errors are kept for the internal area.
+///
+///     stinger.admin.Inbox.Live(2000), stinger.start.Base, stinger.start.Logs, ...
+pub layer Logs: std.Log needs { std.Log, stinger.admin.Inbox, stinger.log.Trail, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        provide { stinger.admin.Capture, stinger.log.WithSteps, stinger.log.Redact } { std.Log.enabled(level, target) }
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        provide { stinger.admin.Capture, stinger.log.WithSteps, stinger.log.Redact } { std.Log.emit(level, target, ctx, msg, fields) }
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        provide { stinger.admin.Capture, stinger.log.WithSteps, stinger.log.Redact } { std.Log.begin_span(level, target, parent, name, fields) }
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        provide { stinger.admin.Capture, stinger.log.WithSteps, stinger.log.Redact } { std.Log.end_span(move open, status, fields) }
+    }
+}
