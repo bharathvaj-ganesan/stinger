@@ -29,8 +29,8 @@ say() { printf '\n== %s\n' "$*"; }
 # Expects a command to end with a status.
 ends() { local want=$1 got=0; shift; "$@" || got=$?; [ "$got" = "$want" ] || { echo "smoke: '$*' ended with $got, not $want" >&2; return 1; }; }
 has() { grep -qF -- "$1" || { echo "smoke: no '$1' in the output" >&2; return 1; }; }
-# The path with the code that opens the setup, from a server's log.
-setup_path() { sed -n 's/.*"path":"\(\/setup?code=[^"]*\)".*/\1/p' "$1" | tail -1; }
+# The path with the code that opens the setup, from what a server printed.
+setup_path() { sed -n 's/.*\(\/setup?code=[0-9a-f]*\).*/\1/p' "$1" | tail -1; }
 answers() { for _ in $(seq "$1"); do curl -s -o /dev/null "http://127.0.0.1:$port/login" && return; sleep 0.5; done; return 1; }
 
 (cd "$home" && blood build stinger.cli.main --dev -o bin/stinger)
@@ -110,12 +110,44 @@ has '"code":"not_found"' <answer.txt
 call 204 DELETE "/api/todos/$id" "${auth[@]}"
 call 404 GET "/api/todos/$id" "${auth[@]}"
 
+say "a job of the app runs when an administrator starts it"
+call 201 POST /api/todos "${auth[@]}" -d '{"title":"Old","done":true}'
+call 201 POST /admin/api/jobs "${auth[@]}" -d '{"name":"todo_cleanup","input":{"days_to_keep":0}}'
+job=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' answer.txt)
+for _ in $(seq 50); do call 200 GET "/admin/api/jobs/$job" "${auth[@]}" >/dev/null; grep -q '"state":"completed"' answer.txt && break; sleep 0.1; done
+has '"output":{"deleted":1}' <answer.txt
+
+say "a file goes up and comes back"
+head -c 300000 /dev/urandom >photo.bin
+curl -sS -H "Authorization: Bearer $token" -F "file=@photo.bin" "http://localhost:$port/api/files/upload" | has '"name":"photo.bin"'
+curl -sS -H "Authorization: Bearer $token" "http://localhost:$port/api/files/download?path=photo.bin" | cmp - photo.bin
+
+say "an AI client with a key adds a todo"
+call 201 POST /api/mcp/keys "${auth[@]}" -d '{"name":"smoke","expires_in_days":1}' >/dev/null
+secret=$(sed -n 's/.*"secret":"\([^"]*\)".*/\1/p' answer.txt)
+call 200 POST /mcp -H "Authorization: Bearer $secret" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2025-11-25' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_todo","arguments":{"title":"From an AI"}}}' >/dev/null
+call 200 GET /api/todos "${auth[@]}"
+has 'From an AI' <answer.txt
+
+say "the internal area knows about the server, and super admins are named on it"
+call 200 GET /admin/api/overview "${auth[@]}"
+has '"healthy":true' <answer.txt
+call 404 GET /api/users
+stinger admin list | has 'ada@example.com'
+ends 1 ./bin/server admin remove ada@example.com
+
+say "signing in is limited"
+for _ in $(seq 20); do curl -s -o /dev/null "${here[@]}" -d 'email=eve@example.com&password=guess' "http://localhost:$port/login"; done
+call 429 POST /login "${here[@]}" -d 'email=ada@example.com&password=correct horse'
+
 say "SIGTERM stops it cleanly, and it logged one line per request"
 kill -TERM "$server"
 ends 0 wait "$server"
 server=
 tail -2 server.log
 [ "$(grep -c "$(sed -n 's/^X-Request-Id: //p' answer.txt)" server.log)" = 1 ]
+if grep -F "$secret" server.log; then echo "smoke: the log holds an API key" >&2; exit 1; fi
 has '"msg":"stopped"' <server.log
 if grep -F "$token" server.log; then echo "smoke: the log holds a session token" >&2; exit 1; fi
 

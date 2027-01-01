@@ -12,6 +12,9 @@ A full-stack framework in [Blood](https://blood-lang.org), pinned to Blood 0.0.2
 | `packages/page` | `stinger.page`: pages, typed calls, assets, and `app.js`, which runs a page |
 | `packages/ui` | `stinger.ui`: components, `stinger.css`, and `ui.js` with the keys they need. Read its `README.md` before drawing a page |
 | `packages/auth` | `stinger.auth`: accounts, passwords, sessions, setup, and their pages |
+| `packages/start` | `stinger.start`: joins all packages into one app. The order of everything around an app is in its `serve.blood` |
+| `packages/jobs`, `kv`, `limits`, `health`, `log`, `files`, `mcp`, `passkeys`, `admin`, `peer` | Features, each with a README or notes in its files. `start` joins them |
+| `packages/ai`, `report` | Features that an app adds by itself |
 | `cli` | `stinger.cli`: the `stinger` command |
 | `examples/todos` | The example app. `stinger new` copies its `app` and `server` into a project, so keep it exemplary |
 | `examples/gallery` | Every component in every state, on one page |
@@ -68,6 +71,7 @@ docker run -d --rm --name stinger-test-pg -e POSTGRES_PASSWORD=stinger -p 127.0.
 - The closure given to `cmds.call` runs at once with a placeholder. It may only put the reply into a message.
 - A struct derives `stinger.http.Input` for limits. `Field` and `Input.Limits` must name the same things.
 
+- A group of layers, `pub layer G = { A, B }`, mixes up the order of two that wrap the same service. Never put both into one.
 - `provide { TestDb(...) }` and `sql.tx_write` in the same function do not compile. Call a function with `needs { sql.Db }`.
 - `[a, b]` is an array. Write `let xs: Vec<T> = [a, b]` to push to it or to pass it as a `Vec`.
 - An `impl` of someone else's trait for someone else's type is refused, which is why `stinger.http.db` converts `sql.Error`.

@@ -49,6 +49,8 @@ pub struct Config {
     pub version: str = "",
     /// Such as the commit the program was built from.
     pub build: str = "",
+    /// Accept AI clients that are named by a URL. Needs a `stinger.mcp.Documents` that can fetch.
+    pub metadata_documents: bool = false,
     /// Jobs at the same time in this process. 0 leaves them to other processes.
     pub job_workers: u64 = 4,
     /// Two hashes at once keep memory and other requests safe when many people sign in.
@@ -83,7 +85,7 @@ priv fn checked(c: Config) -> Checked fails { BadStart } {
             stinger.limits.BadProxy { reason } => fail BadStart { reason: "TRUSTED_PROXIES: $reason" },
         },
         party: stinger.passkeys.RelyingParty.new(c.name, origin) catch { e => fail BadStart { reason: "ORIGIN must be the public address of the app, such as https://app.example.com, not \"$origin\"." } },
-        mcp: stinger.mcp.Settings { origin, name: c.name.clone(), version: if c.version == "" { "1.0.0" } else { c.version.clone() }, metadata_documents: c.features.mcp },
+        mcp: stinger.mcp.Settings { origin, name: c.name.clone(), version: if c.version == "" { "1.0.0" } else { c.version.clone() }, metadata_documents: c.metadata_documents },
         addr: ip.bits(),
     }
 }

@@ -1,20 +1,14 @@
 /// The order of everything around an app. It is written down here and nowhere else.
 namespace stinger.start
 
-/// The log of an app, after the layers that write: errors are kept for the internal area, an error gets
-/// the steps of its request, and no secret is written. Redaction is last in the list and so first to
-/// see a record.
-///
-///     stinger.admin.Inbox.Live(2000), stinger.start.Logs,
-pub layer Logs = { stinger.admin.Capture, stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact }
-
 /// What `main` has to provide beside a database, for a function of the app to ask for in one word.
 pub layer Machine = { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, crypto.Unaudited, stinger.http.Sockets.Unknown }
 
 /// What the code of an app may use, beside its own: who is calling, the key-value store, and lists that
-/// its jobs and tools are added to.
+/// its jobs and tools are added to. Blood 0.0.29 mixes up the order of layers in such a group when two of
+/// them wrap the same service, so none here may.
 pub layer Base = {
-    stinger.http.Current.Live, stinger.kv.Kv.Sql, stinger.jobs.LocalWake, stinger.jobs.SystemZones, stinger.jobs.NoHandlers,
+    stinger.http.Current.Live, stinger.log.Trail.Live, stinger.kv.Kv.Sql, stinger.jobs.LocalWake, stinger.jobs.SystemZones, stinger.jobs.NoHandlers,
     Chores.Live, Chores.Jobs.Handlers, stinger.mcp.Toolbox.Empty,
 }
 
@@ -52,7 +46,7 @@ priv fn start(c: Config, app_rules: Vec<stinger.http.Rule>)
     } {
     let known = checked(c)?
     stinger.db.ensure_current(c.migrations)?
-    stinger.auth.announce_setup()?
+    if stinger.auth.open_setup()? is .Some(path) { std.sys.Stdio.eprintln("No account exists yet. Make the first one here: http://localhost:${c.env.port}$path") }
     let rules = [r.clone() for r in app_rules]
     for r in part_rules() { rules.push(r.clone()) }
     // A layer stands to the right of those it needs and of the one it wraps, so the last is the

@@ -71,7 +71,7 @@ pub layer Pages.Live(brand: str, passkeys: str): Pages
         if !errors.is_empty() { return setup_form(422, brand, input, errors) }
         match set_up(input.code, input.email, input.password)? {
             .Done { account_id } => go("/").with_added_header("Set-Cookie", session_cookie(req, start_session(account_id, req.header("User-Agent") ?? "")?, SESSION_MS / 1000)),
-            .WrongCode => setup_form(422, brand, input, [.{ field: "code", message: "must be the code from the server's log" }]),
+            .WrongCode => setup_form(422, brand, input, [.{ field: "code", message: "must be the code that the server printed" }]),
             .Closed => go("/login"),
         }
     }
@@ -119,7 +119,7 @@ priv fn setup_form(status: u16, brand: str, input: Setup, errors: Vec<stinger.ht
         <button class="button large">Create account</button>
         </form>
         """
-    stinger.page.plain(status, "Set up", stinger.ui.focus(brand, "Create the first account", "It runs this app and may do everything. The server wrote the setup code to its log.", content))
+    stinger.page.plain(status, "Set up", stinger.ui.focus(brand, "Create the first account", "It runs this app and may do everything. The server printed the setup code when it started.", content))
 }
 
 /// The answer to a browser that signed in some other way, such as with a passkey.

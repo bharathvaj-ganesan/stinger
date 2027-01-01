@@ -10,10 +10,11 @@ A Stinger app in [Blood](https://blood-lang.org) 0.0.29. Blood is new: do not gu
 | `app/routes.blood` | Every resource and page, where it is mounted, and the access rules of all of them |
 | `app/browser.blood` | The pages that go on in the browser |
 | `app/migrations.blood` | The schema, in order |
-| `app/server.blood` | Settings, and everything around the routes |
+| `app/todo_jobs.blood`, `app/todo_tools.blood` | A background job, and what AI clients can do |
 | `app/name.blood` | The name of the app, as people see it |
 | `app/app.css` | Styles of this app, after those in `vendor/stinger/ui/stinger.css` |
 | `app/testing.blood` | What the app must do on any database |
+| `server/app.blood` | What the app stands on: its layers, the settings of the framework, features that are off |
 | `server/` | The program: opens the database. `database_tests.blood` runs the checks of the app on it |
 | `vendor/stinger` | The framework. Do not edit it |
 
@@ -44,5 +45,8 @@ stinger build                # bin/server, one program for a server
 - Never edit a migration that was applied anywhere. Add one with the next version. Show a person the plan of a destructive
   one before you approve it.
 - A new resource needs its file, its migration, a mount and its rules in `app/routes.blood`, and its layer in the `provide`
-  of `serve` and of `app/testing.blood`. A new page also needs a line in `app/browser.blood`.
+  of `server/app.blood` and of `app/testing.blood`. Jobs and AI tools need two layers there: their own and the derived one.
+- The framework has routes of its own, such as `/api/me`, `/api/files` and `/admin/api`. `vendor/stinger/start/README.md` lists them.
+  Migrations of the app start at version 8.
+- A new page also needs a line in `app/browser.blood`.
 - Nothing in the app needs Node or npm.

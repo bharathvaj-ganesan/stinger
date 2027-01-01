@@ -14,9 +14,14 @@ Settings come from the environment or `.env`, which is not committed:
 | Name | |
 | --- | --- |
 | `DATABASE_URL` | The database. Required |
-| `PORT` | 8080 by default |
+| `PORT`, `HOST` | 8080 and 127.0.0.1 by default. `HOST=0.0.0.0` accepts other machines |
+| `ORIGIN` | The public address, such as `https://app.example.com`. Set it on a server |
+| `TRUSTED_PROXIES` | The address of the proxy, so that limits count its clients and not the proxy |
+| `ADMIN_AUTH_KEY` | At least 32 characters. Lets programs make accounts at `/api/users` |
+| `FILES_DIR` | Where uploaded files go. `files` by default |
 
-The server logs a path with a code while there is no account. Open it to make the first one, which may do everything.
+The server prints an address with a code while there is no account. Open it to make the first one, which may do everything.
+`./server admin add EMAIL` makes another account a super admin.
 
 To deploy, copy `bin/server` and run `./server db migrate`, then `./server`. The proxy must pass the `Host` header on.
 
