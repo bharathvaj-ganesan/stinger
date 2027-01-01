@@ -131,3 +131,14 @@ test "processes that write the same errors lose none on postgres" {
         }
     }
 }
+
+test "what is stored has no secrets even when nothing redacts the log" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, std.Log.Null, Inbox.Live(10), Capture, sql.sqlite.MemoryWith(.{ migrations: migrations() }) } {
+        std.Log.log(.Error, "shop", "password=hunter2 refused", [.Str("api_key", "hunter2"), .Str("cause", "token=hunter2"), .Uint("otp", 482913)])
+        assert flush()
+        for (table, columns) in [("admin_errors", "message"), ("admin_logs", "message || fields"), ("admin_occurrences", "message || fields || steps")] {
+            assert rows(table)? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM $table WHERE $columns LIKE '%hunter2%' OR $columns LIKE '%482913%'", [])? == 0
+        }
+    } }
+}
