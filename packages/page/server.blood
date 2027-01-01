@@ -1,0 +1,134 @@
+/// Pages on the server: the first drawing, and the files the browser needs to go on.
+namespace stinger.page
+
+/// A file for the browser: `app.js`, `app.css` or `app.wasm`, already compressed.
+pub struct Asset { pub name: str, pub hash: str, pub brotli: Vec<u8>, pub gzip: Vec<u8> }
+
+/// Where the browser gets its files.
+pub service Assets {
+    /// The address of `name`. It contains a hash of the content, so browsers may keep it forever.
+    fn url(name: str) -> str
+    /// The asset with this file name, such as `app-1f2e3d4c5b6a7988.css`.
+    fn find(file: str) -> Option<Asset>
+    /// What `stinger dev` says about the latest build. Empty for a release.
+    fn build_news() -> str
+}
+
+/// For the source that `stinger build` writes: the compressed forms are base64.
+pub fn Asset.packed(name: str, hash: str, brotli: str, gzip: str) -> Asset {
+    Asset { name: name.clone(), hash: hash.clone(), brotli: std.enc.base64_decode_vec(brotli, .Standard) ?? [], gzip: std.enc.base64_decode_vec(gzip, .Standard) ?? [] }
+}
+
+/// Uses the files that `stinger build` put into the program. In a program without any they are read
+/// from `folder` each time, which is how `stinger dev` shows a change.
+pub layer Assets.Live(built: Vec<Asset>, folder: str): Assets needs { std.sys.Fs } {
+    fn url(name: str) -> str {
+        for a in built { if a.name == name { return a.url() } }
+        match try std.sys.Fs.read("$folder/$name") { .Ok(bytes) => "/assets/${file_name(name, hash_of(bytes))}", .Err(_) => "/assets/$name" }
+    }
+    fn find(file: str) -> Option<Asset> {
+        for a in built { if a.file() == file { return .Some(a.clone()) } }
+        if !built.is_empty() { return .None }
+        for name in ASSET_NAMES {
+            let .Ok(bytes) = try std.sys.Fs.read("$folder/$name") else { continue }
+            let hash = hash_of(bytes)
+            if file_name(name, hash) == file { return .Some(Asset { name: name.clone(), hash, brotli: [], gzip: std.compress.gzip.compress(bytes) }) }
+        }
+        .None
+    }
+    fn build_news() -> str { if built.is_empty() { std.sys.Fs.read_text("$folder/news.json") ?? "" } else { "" } }
+}
+
+/// For tests, which only look at the HTML.
+pub layer Assets.None: Assets {
+    fn url(name: str) -> str { "/assets/$name" }
+    fn find(_file: str) -> Option<Asset> { .None }
+    fn build_news() -> str { "" }
+}
+
+pub const ASSET_NAMES: [str; 3] = ["app.css", "app.js", "app.wasm"]
+
+priv fn hash_of(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes))[0..16].clone() }
+
+/// `app.css` with hash `1f2e` is the file `app-1f2e.css`.
+priv fn file_name(name: str, hash: str) -> str {
+    let parts = name.split(".")
+    "${parts[0]}-$hash.${parts[1]}"
+}
+
+pub fn Asset.file(a: Asset) -> str { file_name(a.name, a.hash) }
+
+pub fn Asset.url(a: Asset) -> str { "/assets/${a.file()}" }
+
+/// Serves the assets. Mount it at `/assets`.
+@derive(http.Api, stinger.http.Declared)
+pub service Files {
+    /// Polled by pages that `stinger dev` serves.
+    @http.get(path: "/news") @stinger.http.public
+    fn news() -> http.Response
+
+    @http.get(path: "/{file}") @stinger.http.public
+    @http.headers(accept: "Accept-Encoding")
+    fn file(file: str, accept: Option<str>) -> http.Response fails { http.Answered }
+}
+
+pub layer Files.Live: Files needs { Assets } {
+    fn news() -> http.Response { http.Response.text(200, Assets.build_news()).with_content_type("application/json") }
+
+    fn file(file: str, accept: Option<str>) -> http.Response fails { http.Answered } {
+        let .Some(a) = Assets.find(file) else { fail stinger.http.problem(404, "not_found", "") }
+        let kind = if a.name.ends_with(".css") { "text/css; charset=utf-8" } else if a.name.ends_with(".js") { "text/javascript; charset=utf-8" } else { "application/wasm" }
+        let accepts = accept ?? ""
+        let res = if accepts.contains("br") && !a.brotli.is_empty() { http.Response.bytes(200, a.brotli).with_header("Content-Encoding", "br") }
+            else if accepts.contains("gzip") { http.Response.bytes(200, a.gzip).with_header("Content-Encoding", "gzip") }
+            else { http.Response.bytes(200, std.compress.gzip.decompress(a.gzip, MOST_BYTES) ?? []) }
+        res.with_content_type(kind).with_header("Vary", "Accept-Encoding").with_header("Cache-Control", "public, max-age=31536000, immutable")
+    }
+}
+
+priv const MOST_BYTES: u64 = 67_108_864
+
+/// What a page may load and run: its own files and WebAssembly. Inline scripts and styles do not work.
+const POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+/// Answers with a page that goes on in the browser. It is complete HTML before any script runs.
+pub fn open<S: Page + std.Json>(state: S) -> http.Response needs { Assets } {
+    document(200, Page.title<S>(state), Page.draw<S>(state), Page.name<S>(), std.json.encode(state))
+}
+
+/// Answers with a page that is only HTML, such as a form that the browser sends itself.
+pub fn plain(status: u16, title: str, body: html.Html) -> http.Response needs { Assets } { document(status, title, body, "", "null") }
+
+priv fn document(status: u16, title: str, body: html.Html, page: str, state: str) -> http.Response needs { Assets } {
+    let wasm = if page == "" { "" } else { Assets.url("app.wasm") }
+    let dev = Assets.build_news() != ""
+    // Inside <script>, only "<" could end the element early, and JSON may write it as an escape.
+    let data = html.Html.raw_trusted("<script type=\"application/json\" id=\"state\">${state.replace("<", "\\u003c")}</script>")
+    let text = html"""
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="color-scheme" content="light dark">
+        <title>$title</title>
+        <link rel="icon" href="data:,">
+        <link rel="stylesheet" href="${Assets.url("app.css")}">
+        <script type="module" src="${Assets.url("app.js")}"></script>
+        $data
+        </head>
+        <body data-page="$page" data-wasm="$wasm" ${html.flag("data-dev", dev)}>$body</body>
+        </html>
+        """
+    http.Response { status, content_type: "text/html; charset=utf-8", headers: "", body: .Text(text.into_str()) }
+        .with_header("Content-Security-Policy", POLICY)
+}
+
+/// The limits of a field as attributes of its input: `name`, `required`, `minlength`, `maxlength`.
+pub fn limits(f: stinger.http.Field) -> html.Attrs {
+    let a = html.Attrs.new().set("name", f.name).flag("required", f.required)
+    if f.min > 0 { a = a.set("minlength", "${f.min}") }
+    if f.max > 0 { a = a.set("maxlength", "${f.max}") }
+    if f.email { a = a.set("type", "email") }
+    a
+}

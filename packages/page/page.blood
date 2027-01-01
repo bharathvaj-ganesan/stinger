@@ -1,0 +1,63 @@
+/// A page is a state, the messages that change it and a function that draws it. The server draws
+/// the first state, and the browser runs the same Blood from there.
+namespace stinger.page
+
+/// A page's state. Everything in it is sent to the browser, so it holds no secrets. A
+/// `std.Redacted` field arrives as `<REDACTED>`.
+///
+/// `on` goes with it as a plain function, `fn on(mut s: S, move msg: M, mut cmds: Commands<M>)`.
+pub trait Page {
+    /// Names the page for the browser. Every page of an app has its own.
+    fn name() -> str
+    fn title(s: Self) -> str
+    /// Everything inside `<body>`. The same state always gives the same page.
+    fn draw(s: Self) -> html.Html
+}
+
+/// What `on` asks the browser to do next.
+pub struct Commands<M> { priv calls: Vec<Sent>, priv visit: str, priv ticket: u64 }
+
+/// A call on its way. `message` is the message to deliver, with the place of the reply marked by
+/// `ticket`.
+@derive(std.Json)
+priv struct Sent { ticket: u64, method: str, url: str, body: str, message: str }
+
+pub fn Commands.none<M>() -> Commands<M> { Commands { calls: [], visit: "", ticket: TICKETS } }
+
+/// Sends `request` and delivers the reply as the message that `to` makes of it. `to` only puts the
+/// reply into a message and may add what it needs to know then:
+///
+///     cmds.call(api.complete(id), { reply => .Completed { id, reply } })
+pub fn Commands.call<M: std.Json, T: std.Json>(mut c: Commands<M>, move request: Request<T>, to: (move Reply<T>) -> M) {
+    // The ticket holds the place of the reply in the encoded message, so nothing has to be kept
+    // that Blood could not store, and the message stays as typed as `to` is.
+    c.ticket += 1
+    let ticket = c.ticket
+    let message = std.json.encode(to(Reply { ok: .None, problem: .None, ticket }))
+    let Request { method, path, query, body } = move request
+    c.calls.push(Sent { ticket, method, url: "$path$query", body, message })
+}
+
+/// Opens another page of the app, as if the person had followed a link.
+pub fn Commands.visit<M>(mut c: Commands<M>, path: str) { c.visit = path.clone() }
+
+/// Requests that a test can look at, as `POST /api/todos {"title":"Milk"}`.
+pub fn Commands.sent<M>(c: Commands<M>) -> Vec<str> {
+    [if x.body == "" { "${x.method} ${x.url}" } else { "${x.method} ${x.url} ${x.body}" } for x in c.calls]
+}
+
+/// Far above any count, so that a ticket cannot be mistaken for other numbers in a message.
+priv const TICKETS: u64 = 7_000_000_000_000
+
+priv fn place_of(ticket: u64) -> str { std.json.encode(Reply<Done> { ok: .None, problem: .None, ticket }) }
+
+/// The message for an answer that arrived with `status`, or that did not arrive when it is 0.
+priv fn fill(message: str, ticket: u64, status: u16, body: str) -> str {
+    let reply = if status >= 200 && status < 300 {
+        "{\"ok\":${if body == "" { "{}" } else { body }},\"problem\":null,\"ticket\":0}"
+    } else {
+        let problem = std.json.decode<stinger.http.Problem>(body) ?? no_answer("The server could not be reached.")
+        "{\"ok\":null,\"problem\":${std.json.encode(problem)},\"ticket\":0}"
+    }
+    message.replace(place_of(ticket), reply)
+}
