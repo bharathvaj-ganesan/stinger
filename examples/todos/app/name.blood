@@ -1,0 +1,4 @@
+namespace app
+
+/// What people see as the name of the app.
+pub const NAME: str = "Todos"

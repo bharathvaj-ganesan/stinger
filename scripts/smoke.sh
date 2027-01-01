@@ -159,6 +159,7 @@ if [ "$db" = sqlite ]; then
   ./server 2>server.log & server=$!
   answers 20
   call 200 GET "/setup"
+  has '<p class="brand">Release</p>' <answer.txt
   for file in $(grep -o '/assets/[^"]*' answer.txt); do
     curl -sS -o /dev/null -w "$file %{http_code}, %{size_download} bytes\n" -H 'Accept-Encoding: br, gzip' "http://localhost:$port$file" | tee file.txt
     has " 200," <file.txt

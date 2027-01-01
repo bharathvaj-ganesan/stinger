@@ -113,7 +113,7 @@ impl stinger.page.Page for TodosPage {
             ${html.when(s.problem != "") { html"<div class=\"notice row\" role=\"alert\"><span>${s.problem}</span><button type=\"button\" class=\"button quiet small\" ${stinger.page.click(TodosPage.Msg.Reload)}>Load again</button></div>" }}
             <section class="card" aria-label="Your todos">${list(s)}</section>
             """
-        stinger.ui.app("Todos", s.email, content)
+        stinger.ui.app(NAME, s.email, content)
     }
 }
 

@@ -11,6 +11,7 @@ A Stinger app in [Blood](https://blood-lang.org) 0.0.29. Blood is new: do not gu
 | `app/browser.blood` | The pages that go on in the browser |
 | `app/migrations.blood` | The schema, in order |
 | `app/server.blood` | Settings, and everything around the routes |
+| `app/name.blood` | The name of the app, as people see it |
 | `app/app.css` | Styles of this app, after those in `vendor/stinger/ui/stinger.css` |
 | `app/testing.blood` | What the app must do on any database |
 | `server/` | The program: opens the database. `database_tests.blood` runs the checks of the app on it |

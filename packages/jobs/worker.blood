@@ -186,7 +186,7 @@ pub struct Tick {
     pub completed: u64 = 0, pub retried: u64 = 0, pub failed: u64 = 0, pub deleted: u64 = 0,
 }
 
-/// One pass over everything a worker does, for tests and for a runtime that calls it on a timer
+/// One pass over everything a worker does, for tests and for a program that calls it on a timer
 /// instead of keeping a process. It attempts a job only when it can run it at once, so none loses time
 /// while it waits for the one before it.
 pub fn run_tick(options: TickOptions = TickOptions {}) -> Tick

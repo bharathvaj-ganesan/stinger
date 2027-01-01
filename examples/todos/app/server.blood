@@ -31,9 +31,9 @@ fn serve(settings: Settings)
     needs { std.sys.Host, std.Log, std.tasks.Tasks, sql.Db, crypto.Crypto } fails { std.sys.IoError, stinger.http.BadRoutes } {
     provide {
         stinger.page.Assets.Live(built_assets(), ".stinger/web"), stinger.page.Files.Live, stinger.http.Streams.None,
-        stinger.http.Current.Live, stinger.ui.ErrorPages("Todos", "/login"),
+        stinger.http.Current.Live, stinger.ui.ErrorPages(NAME, "/login"),
         // Two hashes at once keep memory and other requests safe when many people sign in.
-        stinger.auth.Passwords.Argon2(stinger.auth.STRONG, 2), stinger.auth.Sessions, stinger.auth.Pages.Live("Todos"),
+        stinger.auth.Passwords.Argon2(stinger.auth.STRONG, 2), stinger.auth.Sessions, stinger.auth.Pages.Live(NAME),
         Todos.Sql, Site.Live, Site.Http.App, stinger.http.Stack(access_rules(), .{ quiet: ["/assets/news"] }),
     } { stinger.http.serve(settings.port)? }
 }
