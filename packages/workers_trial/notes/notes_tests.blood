@@ -1,0 +1,52 @@
+/// What the notes resource must do on any database. `database_tests.blood` runs it.
+namespace app
+
+fn test_callers() -> Vec<(std.Redacted<str>, stinger.http.Caller)> {
+    [(std.Redacted.new("member"), .{ id: "ada" }), (std.Redacted.new("root"), .{ id: "root", admin: true })]
+}
+
+/// Sends one request as the caller with this token, or as a visitor.
+fn send(method: http.Method, path: str, token: str = "", body: str = "") -> http.Response needs { http.App } {
+    http.call(method, path, if token == "" { "" } else { "Authorization: Bearer $token" }, body)
+}
+
+fn text_of(res: http.Response) -> str { match res.body { .Text(t) => t.clone(), _ => "" } }
+
+fn code_of(res: http.Response) -> str fails { std.json.Bad } { std.json.decode<stinger.http.Problem>(text_of(res))?.code }
+
+fn notes_behave() needs { http.App } fails { std.json.Bad } {
+    let made = send(.Post, "/notes", "member", "{\"title\": \" First \", \"body\": \"Hello\"}")
+    assert made.status == 201
+    let first = std.json.decode<Note>(text_of(made))?
+    assert first.title == "First"
+    assert first.body == "Hello"
+    assert std.json.decode<Note>(text_of(send(.Get, "/notes/${first.id}")))? == first
+
+    let second = std.json.decode<Note>(text_of(send(.Post, "/notes", "member", "{\"title\": \"Second\"}")))?
+    let changed = send(.Put, "/notes/${first.id}", "member", "{\"title\": \"Changed\"}")
+    assert std.json.decode<Note>(text_of(changed))? == Note { title: "Changed", body: "", ..first.clone() }
+    // Notes made in the same millisecond come in any order.
+    let all = std.json.decode<Vec<Note>>(text_of(send(.Get, "/notes")))?
+    assert all.len() == 2
+    assert all.contains(second)
+    assert std.json.decode<Vec<Note>>(text_of(send(.Get, "/notes?limit=1")))?.len() == 1
+
+    assert send(.Delete, "/notes/${second.id}", "root").status == 204
+    assert send(.Get, "/notes/${second.id}").status == 404
+}
+
+fn notes_refuse() needs { http.App } fails { std.json.Bad } {
+    // A visitor may read, a member may write and only an administrator may delete.
+    assert code_of(send(.Post, "/notes", "", "{\"title\": \"No\"}"))? == "unauthenticated"
+    assert code_of(send(.Delete, "/notes/x", "member"))? == "forbidden"
+
+    let blank = send(.Post, "/notes", "member", "{\"title\": \" \"}")
+    assert blank.status == 422
+    assert code_of(blank)? == "validation_failed"
+    assert code_of(send(.Post, "/notes", "member", "{}"))? == "invalid_body"
+    assert code_of(send(.Get, "/notes?limit=0"))? == "validation_failed"
+
+    assert code_of(send(.Get, "/notes/unknown"))? == "not_found"
+    assert code_of(send(.Put, "/notes/unknown", "member", "{\"title\": \"x\"}"))? == "not_found"
+    assert code_of(send(.Delete, "/notes/unknown", "root"))? == "not_found"
+}

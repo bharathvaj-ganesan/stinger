@@ -10,7 +10,7 @@ project="$here/build/project"
 rm -rf "$project"
 mkdir -p "$project/vendor/stinger"
 cp "$here"/project/*.blood "$project/"
-cp -R "$home/examples/notes" "$project/app"
+cp -R "$here/notes" "$project/app"
 cp -R "$here/worker" "$project/worker"
 for package in db http jobs workers; do
   cp -R "$home/packages/$package" "$project/vendor/stinger/"

@@ -102,8 +102,8 @@ test "100 MB down and up through the server in bounded memory" {
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
         provide {
-            std.Log.Null, log.Ring(lines), std.sys.Signals.Test, stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()),
-            Files.Disk(dir.path().clone()), Sender.Streaming(.{}), Api.Live, Api.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(rules(), .{}),
+            stinger.http.ErrorPages.None, std.Log.Null, log.Ring(lines), std.sys.Signals.Test, stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()),
+            Files.Disk(dir.path().clone()), Sender.Streaming(.{}), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}),
         } {
             put_huge(key("stored")?)?
             let want = huge_check()

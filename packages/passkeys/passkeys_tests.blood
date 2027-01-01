@@ -280,7 +280,7 @@ test "a relying party is a site on its own domain" {
 test "the script has an address of its own and is not inline" {
     assert script_url("/api/passkeys/ceremony").starts_with("/api/passkeys/ceremony/script.js?v=")
     provide { std.sys.Clock.Test, App, sql.sqlite.Memory, crypto.Disabled, stinger.http.Auth.Nobody } {
-        provide { Ceremonies.Sql(RelyingParty { security_keys: true, ..site() }), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(test_rules(), .{}) } {
+        provide { stinger.http.ErrorPages.None, Ceremonies.Sql(RelyingParty { security_keys: true, ..site() }), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } {
             let res = http.call(.Get, script_url("/passkeys/ceremony"))
             assert res.status == 200 && res.content_type == "text/javascript; charset=utf-8" && text_of(res) == SCRIPT
             assert (res.header("Cache-Control") ?? "").contains("immutable")
@@ -292,14 +292,14 @@ layer NoRandom: std.sys.Random { fn bytes(_n: u64) -> Vec<u8> fails { std.os.Err
 
 test "without randomness or a database there is an error and no challenge" {
     provide { std.sys.Clock.Test, stinger.http.Current.Live, SignIn.Test, std.Log.Null, std.sys.Random.Live, sql.sqlite.Memory, crypto.Disabled, stinger.http.Auth.Nobody } {
-        provide { NoRandom, Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(test_rules(), .{}) } {
+        provide { stinger.http.ErrorPages.None, NoRandom, Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } {
             // It is asked for before the database, which has no tables here.
             assert said(send(.Post, "/ceremony/login/begin")) == "503 no_randomness"
         }
     }
     // No migration ran here.
     provide { std.sys.Clock.Test, App, sql.sqlite.Memory, crypto.Disabled, stinger.http.Auth.Nobody } {
-        provide { Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(test_rules(), .{}) } {
+        provide { stinger.http.ErrorPages.None, Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } {
             assert said(send(.Post, "/ceremony/login/begin")) == "500 internal_server_error"
         }
     }
@@ -309,7 +309,7 @@ fn tables() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "passkeys
 
 test "passkeys on sqlite" {
     provide { std.sys.Clock.Test, App, sql.sqlite.Memory, crypto.awslc.Sys, crypto.awslc.Live, stinger.db.TestDb(tables()), stinger.http.Auth.Tokens(callers()) } {
-        provide { Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(test_rules(), .{}) } { every_behavior()? }
+        provide { stinger.http.ErrorPages.None, Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } { every_behavior()? }
     }
 }
 
@@ -323,7 +323,7 @@ test "passkeys on postgres" {
         let pool = sql.pg.Pool.open_url(server_url())?
         defer pool.close()
         provide { std.sys.Clock.Test, App, sql.pg.Pooled(pool), stinger.db.TestDb(tables()), stinger.http.Auth.Tokens(callers()) } {
-            provide { Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(test_rules(), .{}) } { every_behavior()? }
+            provide { stinger.http.ErrorPages.None, Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } { every_behavior()? }
         }
     }
 }

@@ -42,8 +42,8 @@ test "an error carries the steps of its request, and can be kept" {
     let lines = log.Ring.Buffer.new(8)
     defer lines.close()
     provide {
-        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, log.Ring(lines), log.Ring(errors), Trail.Live, WithSteps, Redact,
-        stinger.http.Current.Live, stinger.http.Auth.Nobody, Shop.Live, Shop.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(rules(), .{}), Traced,
+        stinger.http.ErrorPages.None, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, log.Ring(lines), log.Ring(errors), Trail.Live, WithSteps, Redact,
+        stinger.http.Current.Live, stinger.http.Auth.Nobody, Shop.Live, Shop.Http.App, stinger.http.Stack(rules(), .{}), Traced,
     } {
         assert http.call(.Get, "/buy/1").status == 200
         assert http.call(.Get, "/buy/2", "X-Request-Id: r2").status == 502
@@ -81,8 +81,8 @@ test "an error carries the steps of its request, and can be kept" {
 
 test "a request inside a request has a trail of its own" {
     provide {
-        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trail.Live,
-        stinger.http.Current.Live, stinger.http.Auth.Nobody, Shop.Live, Shop.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(rules(), .{}), Traced,
+        stinger.http.ErrorPages.None, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trail.Live,
+        stinger.http.Current.Live, stinger.http.Auth.Nobody, Shop.Live, Shop.Http.App, stinger.http.Stack(rules(), .{}), Traced,
     } {
         let res = http.call(.Get, "/nested")
         assert match res.body { .Text(t) => t == "1", _ => false }

@@ -35,8 +35,8 @@ test "a database that is away fails ready, not health, and nobody is told why" {
     defer lines.close()
     provide { std.sys.Host } {
         provide {
-            sql.sqlite.Memory, Db.Away, std.Log.Null, log.Ring(lines), stinger.http.Current.Live,
-            stinger.http.Auth.Nobody, Shutdown.Live, Health.Live, Health.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(rules(), .{}),
+            stinger.http.ErrorPages.None, sql.sqlite.Memory, Db.Away, std.Log.Null, log.Ring(lines), stinger.http.Current.Live,
+            stinger.http.Auth.Nobody, Shutdown.Live, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}),
         } {
             assert body_of("/health") == "200 {\"status\":\"ok\"}"
             assert body_of("/ready") == "503 {\"status\":503,\"code\":\"not_ready\",\"title\":\"Service Unavailable\",\"request_id\":\"r\"}"
@@ -51,7 +51,7 @@ test "probes on postgres" {
         let url = std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), stinger.http.Auth.Nobody, Shutdown.Live, Health.Live, Health.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(rules(), .{}) } {
+        provide { stinger.http.ErrorPages.None, sql.pg.Pooled(pool), stinger.http.Auth.Nobody, Shutdown.Live, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}) } {
             answers_while_it_serves()
         }
     }
@@ -100,7 +100,7 @@ test "probes from outside see 503 before the server is gone" {
     let lines = log.Ring.Buffer.new(1000)
     defer lines.close()
     provide { std.sys.Host, std.tasks.PoolTasks } { provide {
-        std.Log.Null, log.Ring(lines), sql.sqlite.Memory, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup,
+        stinger.http.ErrorPages.None, std.Log.Null, log.Ring(lines), sql.sqlite.Memory, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup,
         http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
         stinger.http.Streams.None, stinger.http.Current.Live, stinger.http.Auth.Nobody, Shutdown.Live, Shutdown.OnSignal, Health.Live, Health.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(rules(), .{}),
     } {
