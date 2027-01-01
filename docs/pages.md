@@ -55,7 +55,7 @@ impl stinger.page.Page for NotesPage {
 }
 ```
 
-Connect it in two places. In `app/routes.blood`, declare it in `Screens`, next to the todos:
+Connect it in `app/routes.blood`. Declare it in `Screens`, next to the todos:
 
 ```blood
 @http.get(path: "/notes") @stinger.http.session
@@ -69,7 +69,7 @@ and open it in `Screens.Live`, whose `needs` gets `Notes` too:
 fn notes() -> http.Response fails { http.Answered } { stinger.shell.open("/notes", NotesPage { notes: Notes.list()? })? }
 ```
 
-In `app/browser.blood`, add a line so that it goes on in the browser:
+Add a line to `in_browser`, in the same file, so that it goes on in the browser:
 
 ```blood
 if t.is<NotesPage>() { return t.run<NotesPage, NotesPage.Msg>(NotesPage.on) }

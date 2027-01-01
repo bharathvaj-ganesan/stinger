@@ -28,11 +28,11 @@ pub layer Mail.Live: Mail needs { sql.Db, std.sys.Clock, std.Log } {
 }
 ```
 
-`examples/todos` has one in `app/todo_jobs.blood`. Add two layers for each such service to the list in `server/app.blood`: the work, and the
+`examples/todos` has one in `app/todo_jobs.blood`. Add two layers for each such service to `Resources` in `app/routes.blood`: the work, and the
 part that finds it by name.
 
 ```blood
-app.Mail.Live, app.Mail.Jobs.Handlers,
+Mail.Live, Mail.Jobs.Handlers,
 ```
 
 **A job may run twice.** A server can die after the work is done and before that is written down. So write jobs that do no harm

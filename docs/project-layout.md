@@ -2,13 +2,13 @@
 
 ```
 app/                     what your app is
-  routes.blood           every page and address, who may use it, and the menus
+  routes.blood           every page and address, who may use it, the menus and the layers
   migrations.blood       the tables, in order
   todos.blood            an example resource: its API and its queries
   todos_page.blood       its page
   todo_jobs.blood        its background job
   todo_tools.blood       what AI clients can do with it
-  browser.blood          the pages that run in the browser
+  browser.blood          the function that the browser calls
   testing.blood          what the app must do on any database
   name.blood, app.css    the name people see, and your styles
 server/                  the program around it

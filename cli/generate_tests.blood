@@ -48,8 +48,8 @@ fn planned(root: str, line: str) -> Vec<Change> needs { std.sys.Fs } fails { Fai
     plan_resource(root, "templates/resource", n, fields)?
 }
 
-fn refusal_in(root: str, line: str) -> str needs { std.sys.Fs } {
-    try { let _ = planned(root, line)?; "" } catch { Failure { message, .. } => message, _ => "failed" }
+fn refusal_in(root: str, line: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = planned(root, line)?; "" } catch { Failure { message, .. } => message, _ => ? }
 }
 
 fn text_in(all: [Change], path: str) -> str { for c in all { if c.path == path { return c.text.clone() } }; "" }
@@ -63,7 +63,7 @@ test "a resource is connected in every place" {
         for c in planned(root, "project name:text:unique state:choice(on,off) todo:ref(todo)?")? { std.sys.write_text("$root/${c.path}", c.text)? }
         let all = planned(root, "task title:text project:ref(project)")?
         for c in all { assert !c.text.contains("{{") }
-        assert text_in(all, "app/migrations.blood").contains("version: 10,") && text_in(all, "app/migrations.blood").contains("project_id TEXT NOT NULL REFERENCES projects (id),")
+        assert text_in(all, "app/migrations.blood").contains("version: 11,") && text_in(all, "app/migrations.blood").contains("project_id TEXT NOT NULL REFERENCES projects (id),")
         assert text_in(all, "app/migrations.blood").contains("todo_id TEXT REFERENCES todos (id) ON DELETE SET NULL,")
         for part in ["needs { Screens, Todos, Projects, Tasks } {", "    Tasks.Sql, TaskTools.Live, TaskTools.Mcp,", "t.is<TasksPage>()", "Tasks.access()", "project_options: task_project_options()?"] { assert text_in(all, "app/routes.blood").contains(part) }
         assert text_in(all, "app/testing.blood").contains("tasks_refuse()?")
@@ -76,15 +76,15 @@ test "what is taken or not recognized is named" {
         defer dir.close() ?? ()
         let root = dir.join("shop")?
         project_in(root)?
-        assert refusal_in(root, "project name:text") == ""
+        assert refusal_in(root, "project name:text")? == ""
         for (line, why) in [
             ("todo name:text", "app/todos.blood exists"), ("file name:text", "belongs to the framework"), ("site name:text --plural places", "has a \"Site\""), ("option name:text", "a name of Blood"), ("task name:text project:ref(project)", "no resource \"project\""),
-        ] { assert "$line: ${refusal_in(root, line).contains(why)}" == "$line: true" }
+        ] { assert "$line: ${refusal_in(root, line)?.contains(why)}" == "$line: true" }
 
         // A table that the framework made.
         std.sys.Fs.make_dir_all("$root/vendor/stinger/mail")?
         std.sys.write_text("$root/vendor/stinger/mail/mail.blood", "    CREATE TABLE letters (")?
-        assert refusal_in(root, "letter name:text").contains("vendor/stinger/mail/mail.blood makes a table \"letters\"")
+        assert refusal_in(root, "letter name:text")?.contains("vendor/stinger/mail/mail.blood makes a table \"letters\"")
 
         for (file, before, after) in [
             ("routes", "    t.unknown()", "    unknown(t)"), ("routes", "service Site {", "service Places {"), ("routes", "    all\n}", "    all.clone()\n}"), ("routes", "pub layer Resources = {", "pub layer Everything = {"),
@@ -93,11 +93,11 @@ test "what is taken or not recognized is named" {
             let was = read("$root/app/$file.blood")?
             assert was.contains(before)
             std.sys.write_text("$root/app/$file.blood", was.replace(before, after))?
-            let why = refusal_in(root, "project name:text")
+            let why = refusal_in(root, "project name:text")?
             assert "$before: ${why.contains("app/$file.blood has no") && why.contains("nothing was written")}" == "$before: true"
             std.sys.write_text("$root/app/$file.blood", was)?
         }
         std.sys.Fs.remove("$root/app/testing.blood")?
-        assert refusal_in(root, "project name:text").contains("There is no app/testing.blood")
+        assert refusal_in(root, "project name:text")?.contains("There is no app/testing.blood")
     }
 }

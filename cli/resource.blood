@@ -58,7 +58,9 @@ fn words_of(n: Names, fields: [Field], parents: [Parent]) -> Map<str, str> {
 
     // The tests.
     w.insert("plain_values", lines([plain_value(f) for f in fields if f.name != title.name]))
-    w.insert("parents", lines([parent_line(p) for p in parents]))
+    let numbered = fields.any({ f => f.unique }) || parents.any({ p => p.sample != "" })
+    let number = if numbered { "let n = 1_111_111 + std.sync.next_unique_id()" } else { "" }
+    w.insert("before_sample", lines([number.clone(), lines([parent_line(p) for p in parents])]))
     w.insert("sample", "{${std.text.join(["\\\"${column(f)}\\\":${sample(f)}" for f in fields], ",")}}")
     w.insert("foreign_status", if parents.is_empty() { "404" } else { "422" })
     let refused: Vec<str> = [refusal(n, f) for f in fields]
