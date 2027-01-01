@@ -1,0 +1,206 @@
+/// What goes to a model and what comes back, the same for every provider.
+namespace stinger.ai
+
+/// A piece of a user's message, or of a tool's result.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Part {
+    Text { text: str },
+    /// An image or a PDF, as base64.
+    File { media_type: str, data: str },
+}
+
+/// A part from the bytes of a file, such as `image/png` or `application/pdf`.
+pub fn Part.file(media_type: str, bytes: [u8]) -> Part {
+    .File { media_type: media_type.clone(), data: std.enc.base64_str(bytes, .Standard) }
+}
+
+/// A part from a `data:` URL with base64, as a browser makes it.
+pub fn Part.from_data_url(url: str) -> Part fails { std.Malformed } {
+    let comma = url.find(";base64,") catch { NotFound => fail std.Malformed { at: 0 } }
+    if !url.starts_with("data:") || comma <= 5 { fail std.Malformed { at: 0 } }
+    let data = url[comma + 8..url.len()].clone()
+    let _ = std.enc.base64_decoded_len(data, .Standard)?
+    .File { media_type: url[5..comma].clone(), data }
+}
+
+/// A call the model wants made.
+@derive(Eq, Show, std.Json)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    /// The JSON object the model wrote, as it wrote it. It may be cut off or wrong: read it with
+    /// `ToolCall.args`.
+    pub arguments: str,
+    /// What the provider wants back with the call in the next turn.
+    @std.Json(omit_empty) pub signature: str = "",
+}
+
+/// The arguments as a type, or an `InvalidOutput` whose reason can be sent back to the model.
+pub fn ToolCall.args<T: std.Json>(call: ToolCall) -> T fails { Failure } {
+    std.json.decode<T>(call.arguments) catch { bad => fail Failure.new(.InvalidOutput, bad.format_in(call.arguments)) }
+}
+
+/// What a tool answered to a call.
+@derive(Eq, Show, std.Json)
+pub struct ToolResult {
+    pub call_id: str,
+    pub name: str,
+    pub parts: Vec<Part>,
+    pub is_error: bool = false,
+}
+
+/// The result of `call` as text.
+pub fn ToolCall.result(call: ToolCall, text: str) -> ToolResult {
+    ToolResult { call_id: call.id.clone(), name: call.name.clone(), parts: [.Text { text: text.clone() }] }
+}
+
+/// A piece of a model's answer. Signatures are the provider's: they let the same model go on from
+/// its own thoughts in the next turn, and are left out for any other.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Block {
+    Text { text: str, signature: str = "" },
+    Thinking { text: str, signature: str = "", redacted: bool = false },
+    Call { call: ToolCall },
+}
+
+/// A turn of a conversation. Store these to go on later: they are plain JSON.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "role", rename_all: "snake_case")
+pub enum Message {
+    User { parts: Vec<Part> },
+    /// A `Reply.message()`.
+    Assistant { blocks: Vec<Block>, api: Api, model: str },
+    /// The results of every call in the turn before.
+    Tools { results: Vec<ToolResult> },
+}
+
+/// A user's message of text alone.
+pub fn user(text: str) -> Message { .User { parts: [.Text { text: text.clone() }] } }
+
+/// A function the model may call.
+@derive(Eq, Show)
+pub struct Tool {
+    /// Letters, digits, `_` and `-`, at most 64.
+    pub name: str,
+    pub description: str,
+    /// JSON Schema of the arguments, an object.
+    pub schema: std.json.Value,
+}
+
+/// A tool whose arguments are a Blood type. Documentation comments on its fields reach the model.
+pub fn Tool.new<T: std.JsonSchema>(name: str, description: str) -> Tool {
+    Tool { name: name.clone(), description: description.clone(), schema: std.JsonSchema.json_schema<T>() }
+}
+
+@derive(Eq, Show)
+pub enum ToolChoice { Auto, None, Required, Named { name: str } }
+
+/// How much a model should think before it answers. A model gets the nearest level it takes.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Effort { Minimal, Low, Medium, High, Xhigh, Max }
+
+/// Whether the provider may keep the start of the prompt for the next request. `Short` is its usual
+/// few minutes and `Long` its longest. Where caching is automatic, this changes nothing.
+@derive(Copy, Eq, Show)
+pub enum Cache { Off, Short, Long }
+
+/// How long to wait, and how often to try.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// The whole call, with its retries and the waits between them.
+    pub timeout_ms: u64 = 600_000,
+    /// The longest silence, before the answer and in the middle of it.
+    pub idle_ms: u64 = 180_000,
+    pub attempts: u64 = 3,
+    /// A provider that asks for a longer wait is not waited for: the call fails with `RateLimited`.
+    pub max_retry_after_ms: u64 = 60_000,
+}
+
+pub struct Request {
+    pub messages: Vec<Message>,
+    pub system: str = "",
+    pub tools: Vec<Tool> = [],
+    pub choice: ToolChoice = .Auto,
+    /// None leaves it to the model.
+    pub effort: Option<Effort> = .None,
+    pub max_tokens: Option<u64> = .None,
+    /// Left out for a model known to refuse it, and for Claude when it thinks.
+    pub temperature: Option<f64> = .None,
+    pub cache: Cache = .Short,
+    /// The same for requests that start alike, such as a conversation's id. OpenAI sends those to
+    /// the same cache.
+    pub cache_key: str = "",
+    pub limits: Limits = Limits {},
+}
+
+/// A request with one user message.
+pub fn Request.ask(text: str) -> Request { Request { messages: [user(text)] } }
+
+/// Why the model stopped.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Stop {
+    End,
+    /// It ran into `max_tokens` or the end of its context window. The answer is cut off.
+    Length,
+    /// It waits for the results of its calls.
+    Tools,
+    /// The callback of `stream` said to stop.
+    Cancelled,
+}
+
+/// Tokens as the provider counted them. The four parts do not overlap; `reasoning` is part of
+/// `output`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Usage {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
+    pub reasoning: u64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Reply {
+    pub blocks: Vec<Block>,
+    pub stop: Stop,
+    pub usage: Usage,
+    /// The API and the model that were asked.
+    pub api: Api,
+    pub model: str,
+    /// The model that answered, when the provider names one, such as a dated version.
+    @std.Json(omit_empty) pub answered_by: str = "",
+    /// The provider's name for this answer, for its support.
+    @std.Json(omit_empty) pub id: str = "",
+}
+
+/// The text of the answer, without the thoughts.
+pub fn Reply.text(reply: Reply) -> str {
+    let out = ""
+    for block in reply.blocks { if block is .Text { text, .. } { out.push(text) } }
+    out
+}
+
+pub fn Reply.calls(reply: Reply) -> Vec<ToolCall> {
+    let out: Vec<ToolCall> = []
+    for block in reply.blocks { if block is .Call { call } { out.push(call.clone()) } }
+    out
+}
+
+/// The answer as the next turn's history.
+pub fn Reply.message(reply: Reply) -> Message {
+    .Assistant { blocks: reply.blocks.clone(), api: reply.api, model: reply.model.clone() }
+}
+
+/// A piece of an answer while it is written.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Event {
+    Text { delta: str },
+    Thinking { delta: str },
+    /// A whole call.
+    Call { call: ToolCall },
+}

@@ -1,0 +1,203 @@
+/// Why a model gave no answer, in terms an app can act on.
+/// The kinds, and the words they are read from, are adapted from Groot's `packages/ai` by Ashik
+/// Nesin (MIT).
+namespace stinger.ai
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum FailureKind {
+    /// Out of credits, or over a spending limit.
+    Billing,
+    /// The key is wrong, or may not use the model.
+    Authentication,
+    /// The provider has no such model.
+    UnknownModel,
+    RateLimited,
+    /// The provider is down or has too much to do.
+    Overloaded,
+    /// No whole answer came back: a refused connection, a silence that took too long, a cut stream.
+    Network,
+    /// `Limits.timeout_ms` passed.
+    TimedOut,
+    /// The task was cancelled.
+    Cancelled,
+    /// The model cannot read a file in the request.
+    Unreadable,
+    /// The conversation does not fit the model.
+    TooLong,
+    /// The model or a filter would not answer.
+    Refused,
+    /// The answer is not what was asked for.
+    InvalidOutput,
+    /// The provider does not take the request as it is, or the account lacks a setting.
+    Rejected,
+}
+
+@derive(Eq)
+pub struct Failure {
+    pub kind: FailureKind,
+    /// The provider's own words, shortened, without the key. They are for the owner of the account
+    /// and not for a stranger: they may name models, limits and organizations.
+    pub reason: str,
+    /// The model asked, or "".
+    pub model: str = "",
+    /// The HTTP status, or 0 when none came.
+    pub status: u16 = 0,
+    /// How long the provider asked to wait.
+    pub retry_after_ms: Option<u64> = .None,
+}
+
+impl std.Show for Failure {
+    fn show(x: Self, mut s: str) {
+        if x.model != "" { s.push(x.model); s.push(": ") }
+        s.push("${x.kind.words()} (${x.reason})")
+    }
+}
+
+/// A failure of an app's own, such as `Unreadable` when it cannot turn a file into something a
+/// model reads.
+pub fn Failure.new(kind: FailureKind, reason: str) -> Failure { Failure { kind, reason: reason.clone() } }
+
+pub fn FailureKind.words(kind: FailureKind) -> str {
+    match kind {
+        .Billing => "out of credits",
+        .Authentication => "access refused",
+        .UnknownModel => "model not available",
+        .RateLimited => "rate limited",
+        .Overloaded => "provider error",
+        .Network => "no connection",
+        .TimedOut => "took too long",
+        .Cancelled => "cancelled",
+        .Unreadable => "cannot read this file",
+        .TooLong => "too long for the model",
+        .Refused => "refused",
+        .InvalidOutput => "unusable answer",
+        .Rejected => "request not accepted",
+    }
+}
+
+/// Whether it lasts until somebody pays, or changes a key or a model's name. Tell the owner of the
+/// account even when a fallback answered.
+pub fn FailureKind.needs_owner(kind: FailureKind) -> bool { kind is .Billing | .Authentication | .UnknownModel }
+
+/// A failed attempt, and whether the same request may work in a moment.
+priv struct Miss { failure: Failure, again: bool }
+
+priv fn miss(kind: FailureKind, reason: str) -> Miss {
+    Miss { failure: Failure.new(kind, reason), again: kind is .RateLimited | .Overloaded | .Network }
+}
+
+/// What a provider says about an error, wherever it says it: in the body of a refusal or in an event
+/// of a stream that began well.
+@derive(Eq, Show)
+priv struct Told { kind: str = "", message: str = "" }
+
+/// Reads `{"error": {...}}`, `{"error": "..."}`, `[{"error": ...}]` and a bare error object.
+priv fn read_error(value: std.json.Value) -> Told {
+    if value.at_view(0) is .Some(first) { return read_error(first) }
+    if value.get_view("error") is .Some(inner) && !inner.is_null() { return read_error(inner) }
+    if value.as_str_view() is .Some(text) { return Told { message: text.to_owned() } }
+    let kind = ""
+    // Anthropic's type, OpenAI's code before its type, and Gemini's status.
+    for key in ["status", "code", "type"] { if kind == "" { kind = str_at(value, key) } }
+    Told { kind, message: str_at(value, "message") }
+}
+
+priv const BILLING: [str; 14] = [
+    "credit balance", "out of credits", "insufficient_credit", "insufficient credit", "insufficient funds", "insufficient balance",
+    "insufficient_quota", "insufficient quota", "exceeded your current quota", "payment required", "billing",
+    "spend limit", "spending limit", "api usage limits",
+]
+
+priv const TOO_LONG: [str; 9] = [
+    "context_length_exceeded", "context length", "context window", "prompt is too long", "input is too long", "request_too_large",
+    "exceeds the maximum number of tokens", "too many input tokens", "reduce the length",
+]
+
+/// Out of credits comes as a 400, 402, 403, 412 or 429, and too long as a plain 400, so the words
+/// decide before the type, and the type before the status.
+priv fn classify(status: u16, told: Told) -> FailureKind {
+    let words = std.text.ascii_lower_str("${told.kind} ${told.message}")
+    for phrase in BILLING { if words.contains(phrase) { return .Billing } }
+    if status < 500 && status != 429 { for phrase in TOO_LONG { if words.contains(phrase) { return .TooLong } } }
+    match std.text.ascii_lower_str(told.kind) {
+        "authentication_error" | "permission_error" | "invalid_api_key" | "unauthenticated" | "permission_denied" => return .Authentication,
+        "not_found_error" | "model_not_found" | "not_found" => return .UnknownModel,
+        "rate_limit_error" | "rate_limit_exceeded" | "resource_exhausted" => return .RateLimited,
+        "overloaded_error" | "api_error" | "timeout_error" | "server_error" | "unavailable" | "internal" | "deadline_exceeded" => return .Overloaded,
+        _ => (),
+    }
+    match status {
+        402 => .Billing,
+        401 | 403 => .Authentication,
+        404 => .UnknownModel,
+        413 => .TooLong,
+        429 => .RateLimited,
+        408 | 409 => .Overloaded,
+        _ => if status >= 500 { .Overloaded } else if words.contains("api key not valid") { .Authentication } else { .Rejected },
+    }
+}
+
+/// The failure of an answer whose status is not 2xx.
+priv fn miss_of_status(status: u16, headers: http.ClientHeaders, body: [u8], wall: std.time.Timestamp) -> Miss {
+    let value: Option<std.json.Value> = try std.json.Value.parse_bytes(body)
+    let told = match value { .Some(v) => read_error(v), .None => Told {} }
+    if told.message == "" { told.message = "HTTP $status ${http.reason(status)}".trim() }
+    let out = miss(classify(status, told), told.message)
+    out.failure.status = status
+    out.failure.retry_after_ms = retry_after_ms(headers, wall)
+    if headers.get("x-should-retry") is .Some(v) { out.again = v == "true" && out.failure.kind != .Billing }
+    out
+}
+
+/// The failure in an event of a stream. The provider took the request, so an error it does not
+/// explain is its own.
+priv fn miss_of_event(value: std.json.Value) -> Miss {
+    let told = read_error(value)
+    if told.message == "" { told.message = if told.kind == "" { "The provider ended the answer with an error." } else { told.kind.clone() } }
+    let kind = classify(0, told)
+    miss(if kind is .Rejected && !told.kind.contains("invalid") { .Overloaded } else { kind }, told.message)
+}
+
+priv fn retry_after_ms(headers: http.ClientHeaders, wall: std.time.Timestamp) -> Option<u64> {
+    if headers.get("retry-after-ms") is .Some(text) && (try std.num.parse_f64(text)) is .Ok(ms) && ms >= 0.0 { return .Some(ms.to_u64()) }
+    let text = headers.get("retry-after")?
+    if (try std.num.parse_f64(text)) is .Ok(seconds) && seconds >= 0.0 { return .Some((seconds * 1000.0).to_u64()) }
+    let at = http.parse_date_at(text, wall)?
+    .Some(if at.ns > wall.ns { ((at.ns - wall.ns) / 1_000_000).to_u64() } else { 0 })
+}
+
+/// The failure of a request that got no answer. Nothing here repeats the address, which an owner may
+/// have put a secret in.
+priv fn miss_of_client(error: http.ClientError) -> Miss {
+    match error {
+        .Request { kind, .. } => match kind {
+            .Cancelled => miss(.Cancelled, "The task was cancelled."),
+            .InvalidUrl { .. } => lasting(.Rejected, "The account's address is not a URL."),
+            .InvalidHeader { .. } => lasting(.Authentication, "The key or a setting holds characters that a header cannot."),
+            .Insecure => lasting(.Network, "Plain HTTP is not allowed here."),
+            .PrivateAddress { .. } => lasting(.Network, "Private addresses are not allowed here."),
+            .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => lasting(.Network, "The endpoint redirects elsewhere."),
+            .Tls { detail, .. } => lasting(.Network, "TLS: $detail"),
+            .Connect { detail } => miss(.Network, "The connection failed: $detail"),
+            .Dns { host, detail } => miss(.Network, "$host was not found: $detail"),
+            .Timeout { phase } => if phase is .Total { miss(.TimedOut, "The time for the whole call was up.") } else { miss(.Network, "The provider did not answer in time.") },
+            .Transport { detail } | .BodyRead { detail } => miss(.Network, "The connection broke: $detail"),
+        },
+        .Response { .. } => miss(.Network, "The answer is not proper HTTP."),
+    }
+}
+
+priv fn lasting(kind: FailureKind, reason: str) -> Miss { Miss { failure: Failure.new(kind, reason), again: false } }
+
+/// Long enough for a provider's sentence, short enough for a notification.
+priv const MAX_REASON: u64 = 300
+
+/// The failure as an app may see it: with the model, without the key, and short. Some providers
+/// repeat the key they refuse.
+priv fn told(move failure: Failure, account: Account, model: str) -> Failure {
+    let reason = failure.reason.trim()
+    if account.key is .Some(key) && key.expose().trim() != "" { reason = reason.replace(key.expose().trim(), "[key]") }
+    if reason.len() > MAX_REASON { reason = "${reason[0..std.text.floor_char_boundary(reason, MAX_REASON)]}..." }
+    Failure { reason, model: model.clone(), ..failure }
+}
