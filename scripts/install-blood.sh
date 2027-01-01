@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the Blood release this repository is pinned to into the folder given, for CI.
+# Installs the Blood release this repository is pinned to into the folder given, as the gate does on Linux.
 # The checksums are kept here, so a replaced release is refused.
 set -eu
 

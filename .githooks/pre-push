@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Runs the gate on what is pushed: all of it for main, the quick one for other branches.
+# Switch it on once in each clone: git config core.hooksPath .githooks
+set -euo pipefail
+none='^0+$' main= branch=
+while read -r _ sha remote _; do
+  [[ $sha =~ $none ]] && continue
+  if [ "$sha" != "$(git rev-parse HEAD)" ] || [ -n "$(git status --porcelain)" ]; then
+    echo "pre-push: the gate checks the files that are here. Commit or stash them, and push the commit that is checked out." >&2
+    exit 1
+  fi
+  if [ "$remote" = refs/heads/main ]; then main=1; else branch=1; fi
+done
+# Git sets these for hooks, and they would confuse the Git of the gate.
+gate=$(git rev-parse --show-toplevel)/scripts/gate.sh
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+if [ -n "$main" ]; then "$gate"; elif [ -n "$branch" ]; then "$gate" quick; fi

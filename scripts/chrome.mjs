@@ -1,4 +1,4 @@
-// Drives headless Chrome over the DevTools protocol with nothing but Node's own modules. CI has both.
+// Drives headless Chrome over the DevTools protocol with nothing but Node's own modules.
 // Neither the framework nor an app needs them.
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'

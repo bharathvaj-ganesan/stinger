@@ -19,7 +19,7 @@ A full-stack framework in [Blood](https://blood-lang.org), pinned to Blood 0.0.2
 | `examples/todos` | The example app. `stinger new` copies its `app` and `server` into a project, so keep it exemplary |
 | `examples/gallery` | Every component in every state, on one page |
 | `templates` | Other files of a new project. `common` is for all, `sqlite` and `postgres` replace files of the example. `dot-x` becomes `.x` and `{{name}}` the project's name |
-| `scripts` | What CI runs |
+| `scripts` | `gate.sh` checks a change, and runs the others |
 
 ## Commands
 
@@ -34,8 +34,11 @@ DATABASE_URL=postgres://... scripts/smoke.sh postgres      # needs an empty data
 blood build stinger.cli.main -o bin/stinger
 ```
 
-CI runs on Linux x64 only. macOS arm64 is supported but not in CI: run these commands on a Mac by hand, above all after a
-change to files, processes, sockets or the build. Do not add a macOS job.
+`scripts/gate.sh` runs them for what you changed. There is no GitHub Actions:
+
+1. After every step, `scripts/gate.sh quick`. Once before a push to main, `scripts/gate.sh`.
+2. `git config core.hooksPath .githooks`, once in each clone, so that no push goes around it. Never use `--no-verify`.
+3. `scripts/gate.sh linux` after a change to files, processes, sockets, signals or timing: Linux shows bugs that macOS hides.
 
 The PostgreSQL tests use `STINGER_TEST_DATABASE_URL`, by default this disposable server:
 

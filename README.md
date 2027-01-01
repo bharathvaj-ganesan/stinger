@@ -33,7 +33,7 @@ connected too, mostly as an API whose pages are still to come:
 You need [Blood 0.0.29](https://blood-lang.org), on Linux x64 or macOS arm64, and an LLVM that can make WebAssembly:
 `brew install llvm lld` or `sudo apt install clang lld`.
 
-CI tests Linux x64. macOS arm64 is supported too, and tested by hand on a developer's Mac.
+`scripts/gate.sh` tests everything on a developer's Mac, and on Linux in a container.
 
 ```sh
 git clone https://github.com/bharathvaj-ganesan/stinger && cd stinger
