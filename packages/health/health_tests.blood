@@ -1,0 +1,73 @@
+namespace stinger.health
+
+/// A database that is away, as its error would look if it told more than it should.
+layer Db.Away: sql.Db needs { sql.Db } {
+    fn run(_scope: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail .Connection }
+    ..
+}
+
+fn rules() -> Vec<stinger.http.Rule> { stinger.http.rules("", Health.Http.contract(), Health.access()) }
+
+fn body_of(path: str) -> str needs { http.App } {
+    let res = http.call(.Get, path, "X-Request-Id: r")
+    match res.body { .Text(t) => "${res.status} $t", _ => "${res.status}" }
+}
+
+fn answers_while_it_serves() needs { http.App } {
+    assert body_of("/health") == "200 {\"status\":\"ok\"}"
+    assert body_of("/ready") == "200 {\"status\":\"ready\"}"
+}
+
+test "probes on sqlite" {
+    provide { stinger.http.TestHost, sql.sqlite.Memory } {
+        provide { stinger.http.Auth.Nobody, Shutdown.Live, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}) } {
+            answers_while_it_serves()
+            Shutdown.start()
+            let stopping = "503 {\"status\":503,\"code\":\"shutting_down\",\"title\":\"Service Unavailable\",\"request_id\":\"r\"}"
+            assert body_of("/health") == stopping
+            assert body_of("/ready") == stopping
+        }
+    }
+}
+
+test "a database that is away fails ready, not health, and nobody is told why" {
+    let lines = log.Ring.Buffer.new(8)
+    defer lines.close()
+    provide { std.sys.Host } {
+        provide {
+            sql.sqlite.Memory, Db.Away, std.Log.Null, log.Ring(lines), stinger.http.Current.Live,
+            stinger.http.Auth.Nobody, Shutdown.Live, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}),
+        } {
+            assert body_of("/health") == "200 {\"status\":\"ok\"}"
+            assert body_of("/ready") == "503 {\"status\":503,\"code\":\"not_ready\",\"title\":\"Service Unavailable\",\"request_id\":\"r\"}"
+            assert "${lines.snapshot()}".contains("database: Error.Connection")
+        }
+    }
+}
+
+@tag("postgres")
+test "probes on postgres" {
+    provide { std.sys.Host, std.Log.Null, stinger.http.Current.Live, crypto.Unaudited, tls.Disabled } {
+        let url = std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), stinger.http.Auth.Nobody, Shutdown.Live, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}) } {
+            answers_while_it_serves()
+        }
+    }
+}
+
+fn starts_on(sent: std.sys.Signal) -> bool needs { std.sys.Signals, std.sys.Signals.TestControl, Shutdown } fails { std.sys.IoError } {
+    let w = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer w.close() ?? ()
+    std.sys.Signals.Test.inject(sent)
+    let got = std.sys.Signals.try_recv(w)?
+    assert got == .Some(sent)
+    Shutdown.started()
+}
+
+test "a signal to stop starts the shutdown and another does not" {
+    provide { std.sys.Signals.Test, Shutdown.Live, Shutdown.OnSignal } { assert !starts_on(.Hup)? }
+    provide { std.sys.Signals.Test, Shutdown.Live, Shutdown.OnSignal } { assert starts_on(.Term)? }
+    provide { std.sys.Signals.Test, Shutdown.Live, Shutdown.OnSignal } { assert starts_on(.Int)? }
+}

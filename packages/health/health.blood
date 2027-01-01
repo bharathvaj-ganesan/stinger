@@ -1,0 +1,68 @@
+/// `/health` says whether this process should get requests and `/ready` whether it can answer them.
+/// Anyone may ask, so neither says what is wrong. The log does.
+///
+/// After Groot's probes, https://github.com/AshikNesin/groot, MIT, Ashik Nesin.
+namespace stinger.health
+
+@derive(std.Json, Eq, Show)
+pub struct Status { pub status: str }
+
+/// Mount it at "/" for `/health` and `/ready`.
+@derive(http.Api, stinger.http.Declared)
+pub service Health {
+    /// 200 while the process serves, and 503 once it is shutting down.
+    @http.get(path: "/health") @stinger.http.public
+    fn health() -> Status fails { http.Answered }
+
+    /// 200 when the database answers too.
+    @http.get(path: "/ready") @stinger.http.public
+    fn ready() -> Status fails { http.Answered }
+}
+
+pub layer Health.Live: Health needs { Shutdown, sql.Db, stinger.http.Current } {
+    fn health() -> Status fails { http.Answered } {
+        refuse_while_stopping()?
+        Status { status: "ok" }
+    }
+
+    fn ready() -> Status fails { http.Answered } {
+        refuse_while_stopping()?
+        if (try sql.scalar<i64>("SELECT 1", [])) is .Err(e) {
+            stinger.http.Current.explain("database: $e")
+            fail stinger.http.problem(503, "not_ready", "")
+        }
+        Status { status: "ready" }
+    }
+}
+
+priv fn refuse_while_stopping() needs { Shutdown } fails { http.Answered } {
+    if Shutdown.started() { fail stinger.http.problem(503, "shutting_down", "") }
+}
+
+/// Whether this process is about to end.
+pub service Shutdown {
+    fn started() -> bool
+    fn start()
+}
+
+pub layer Shutdown.Live: Shutdown {
+    let flag: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn started() -> bool { flag.load(.Acquire) }
+    fn start() { flag.store(true, .Release) }
+}
+
+/// Starts the shutdown when a signal arrives that the program watches. `stinger.http.serve` watches
+/// SIGINT and SIGTERM, so provide this around it.
+pub layer Shutdown.OnSignal: std.sys.Signals needs { std.sys.Signals, Shutdown } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let got = std.sys.Signals.try_recv(w)?
+        if got is .Some(s) { if s is .Int | .Term { Shutdown.start() } }
+        got
+    }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let got = std.sys.Signals.wait(w, timeout_ns)?
+        if got is .Some(s) { if s is .Int | .Term { Shutdown.start() } }
+        got
+    }
+    ..
+}
