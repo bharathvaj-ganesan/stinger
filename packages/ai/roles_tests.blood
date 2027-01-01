@@ -1,0 +1,93 @@
+/// The owner's accounts and models, their roles, an app's own kinds and typed prompts.
+namespace stinger.ai
+
+fn account_row(id: str, name: str, status: AccountStatus = .Ok) -> AccountRow { AccountRow { id: id.clone(), name: name.clone(), kind: "openai-chat", status } }
+fn model_row(id: str, account: str, name: str) -> ModelRow { ModelRow { id: id.clone(), account: account.clone(), upstream_id: "up-$id", name: name.clone() } }
+
+fn config() -> ModelConfig {
+    ModelConfig {
+        accounts: [account_row("a2", "beta"), account_row("a1", "Alpha"), account_row("down", "Down", .Unreachable), AccountRow { enabled: false, ..account_row("off", "Off") }],
+        models: [
+            model_row("m1", "a2", "One"), ModelRow { enabled: false, ..model_row("m2", "a1", "zeta") }, ModelRow { images: true, context: 9, ..model_row("m3", "a1", "Eta") },
+            model_row("m4", "down", "Four"), model_row("m5", "off", "Five"), ModelRow { missing: true, ..model_row("m6", "a1", "Alpha") }, ModelRow { kind: .Classifier, ..model_row("c1", "a2", "Judge") },
+            model_row("m7", "gone", "Seven"),
+        ],
+    }
+}
+
+fn specs() -> Vec<RoleSpec> {
+    [
+        RoleSpec { name: "assistant", fallback: [.First { need: .Chat }] },
+        RoleSpec { name: "title", fallback: [.Context { name: "bot" }, .Role { role: "assistant" }] },
+        RoleSpec { name: "vision", accepts: [.Vision], fallback: [.First { need: .Vision }] },
+        RoleSpec { name: "copy", fallback: [.Setting { role: "assistant" }] },
+        RoleSpec { name: "judge", accepts: [.Classifier, .Chat], fallback: [.First { need: .Classifier }] },
+        RoleSpec { name: "loop_a", fallback: [.Role { role: "loop_b" }] }, RoleSpec { name: "loop_b", fallback: [.Role { role: "loop_a" }] },
+    ]
+}
+
+fn picks(c: ModelCatalog, role: str, context: [(str, str)] = []) -> str { match c.for_role(role, context) { .Some(m) => m.model.id, .None => "" } }
+
+test "roles look where they are told to, in order" {
+    let c = ModelCatalog.new(config(), specs())
+    // By account and then by name, whatever their case. Only what is enabled and available is first.
+    assert [m.model.id.clone() for m in c.list()] == ["m6", "m3", "m2", "c1", "m1", "m4", "m7", "m5"]
+    assert picks(c, "assistant") == "m3" && picks(c, "vision") == "m3" && picks(c, "judge") == "c1"
+    assert picks(c, "title") == "m3" && picks(c, "title", [("bot", "m1")]) == "m1"
+    // A model that cannot be used, or is none for talking, is passed over.
+    assert picks(c, "title", [("bot", "m4")]) == "m3" && picks(c, "title", [("bot", "c1")]) == "m3"
+    assert picks(c, "copy") == "" && picks(c, "loop_a") == "" && picks(c, "nobody") == ""
+    assert c.can_answer() && !c.role_is_set("assistant")
+
+    let chosen = config()
+    // A model that is not offered can still be chosen.
+    for (role, id) in [("assistant", "m2"), ("vision", "m1"), ("judge", "m1"), ("title", "m5"), ("unknown", "m1")] { chosen.roles.insert(role.clone(), id.clone()) }
+    let d = ModelCatalog.new(chosen, specs())
+    assert picks(d, "assistant") == "m2" && picks(d, "copy") == "m2" && d.role_is_set("assistant")
+    // One without eyes does not do for the role that needs them.
+    assert picks(d, "vision") == "m3" && !d.role_is_set("vision")
+    assert picks(d, "judge") == "m1" && picks(d, "title") == "m2" && picks(d, "unknown") == ""
+
+    let reasons = [m.unavailable for m in c.list()]
+    assert reasons == [.Some(.Missing), .None, .None, .None, .None, .Some(.AccountFailing), .Some(.Disabled), .Some(.Disabled)]
+    assert std.json.decode<ModelConfig>(std.json.encode(chosen))? == chosen
+    assert !ModelCatalog.new(ModelConfig {}, specs()).can_answer()
+}
+
+fn key_for(id: str) -> Option<std.Redacted<str>> { if id == "keyless" { .None } else { .Some(std.Redacted.new("key of $id")) } }
+
+test "a model of the catalog can be asked" {
+    let own = KindSpec { name: "acme", label: "Acme", api: .Some(.AnthropicMessages), base_url: "https://llm.acme.test", unknown: .Some(Size { context: 77, max_output: 7 }) }
+    let c = config()
+    let gateway = AccountRow { kind: "cloudflare-ai-gateway", settings: Settings { account_id: "ac", gateway_id: "gw" }, ..account_row("cf", "Cloudflare") }
+    let behind = AccountRow { via: "cf", settings: Settings { upstream: "groq", base_path: "openai/v1" }, ..account_row("groq", "Groq") }
+    for a in [gateway, behind, AccountRow { kind: "acme", ..account_row("own", "Own") }, AccountRow { kind: "other", ..account_row("odd", "Odd") }, account_row("keyless", "Keyless"),
+        AccountRow { has_key: false, ..account_row("open", "Open") }, AccountRow { via: "a1", settings: Settings { upstream: "x" }, ..account_row("wrong", "Wrong") }] { c.accounts.push(a.clone()) }
+    for (id, account) in [("g", "groq"), ("o", "own"), ("x", "odd"), ("k", "keyless"), ("n", "open"), ("w", "wrong")] { c.models.push(model_row(id, account, id)) }
+    let catalog = ModelCatalog.new(c, specs(), [own.clone()])
+
+    let m3 = catalog.model("m3", |id| key_for(id)).get()?
+    assert url_of(m3) == "https://api.openai.com/v1/chat/completions up-m3" && m3.account.key.clone().get()?.eq_str("key of a1") && m3.facts().context == 9 && m3.facts().images
+    let g = catalog.model("g", |id| key_for(id)).get()?
+    assert url_of(g) == "https://gateway.ai.cloudflare.com/v1/ac/gw/groq/openai/v1/chat/completions up-g" && g.account.key.clone().get()?.eq_str("key of cf")
+    let o = catalog.model("o", |id| key_for(id)).get()?
+    assert url_of(o) == "https://llm.acme.test/v1/messages up-o" && o.facts().context == 77 && o.facts().max_output == 7
+    assert catalog.model("n", |id| key_for(id)).get()?.account.key is .None
+    // Without its key, with an unknown kind, behind something else than a gateway, or out of order.
+    for id in ["k", "x", "w", "m4", "m5", "m6", "none"] { assert catalog.model(id, |k| key_for(k)) is .None }
+
+    assert account_of_kind("gemini", []).get()?.kind == .Gemini && account_of_kind("acme", [own.clone()], "https://b.test").get()?.base_url == "https://b.test"
+    assert account_of_kind("acme", []) is .None && KindSpec { api: .None, ..own }.account() is .None && account_of_kind("gemini\"", []) is .None
+}
+
+/// A prompt with a type going in and one coming out is a function.
+fn extract_person(model: Model, about: str) -> Person needs { Models } fails { Failure } {
+    object<Person>(model, Request { system: "Extract the person.", ..Request.ask(about) }, name: "extract-person")?
+}
+
+test "a typed prompt" {
+    provide { Models.Scripted([Answered.object(john())]) } {
+        assert extract_person(claude(), "John is 30.")? == john()
+        assert Script.sent()[0].request.tools[0].name == "extract-person"
+    }
+}

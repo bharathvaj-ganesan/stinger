@@ -51,7 +51,13 @@ pub struct Account {
     /// None for an endpoint that wants no key. Then no authentication header is sent at all.
     pub key: Option<std.Redacted<str>> = .None,
     pub settings: Settings = Settings {},
+    /// How much a model holds that nothing is known of. None takes a careful guess.
+    pub unknown: Option<Size> = .None,
 }
+
+/// Tokens a model holds in all, and those of an answer.
+@derive(Copy, Eq, Show)
+pub struct Size { pub context: u64, pub max_output: u64 }
 
 /// An account with a key, and the kind's own address.
 pub fn Account.new(kind: Kind, key: str) -> Account {
