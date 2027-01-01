@@ -1,0 +1,93 @@
+/// `http.Client` over the `fetch` of a Worker.
+namespace stinger.workers
+
+/// Sends requests one hop at a time, so `http.Client.Redirects` can follow them as on a server.
+/// Response bodies are read as they arrive. Cloudflare checks certificates itself and has no way into
+/// private networks. `allow_http` permits plain `http://`.
+pub layer Fetch(allow_http: bool): http.Client needs { Host } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { fetch_open(cap, allow_http, req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { fail http.invalid_body_handle_error(.Get, "", "the body belongs to another client") }
+        fetch_read(slot, max_bytes) catch { Refusal { why } => fail fetch_error(.Get, "", why) }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.unpack(cap, move handle) else { fail http.invalid_body_handle_error(.Get, "", "the body belongs to another client") }
+        fetch_close(slot)
+    }
+    /// One after another: the app waits for each.
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        [try fetch_whole(cap, allow_http, r) for r in reqs]
+    }
+}
+
+priv fn fetch_open(cap: http.BodyMintCap, allow_http: bool, req: http.ClientRequest) -> http.OpenedResponse needs { Host } fails { http.ClientError } {
+    if !req.url.starts_with("https://") && !(allow_http && req.url.starts_with("http://")) {
+        fail .Request { method: req.method, url: req.url.clone(), kind: .Insecure }
+    }
+    let q: Vec<u8> = []
+    put_bytes(mut q, http.method_name(req.method))
+    put_bytes(mut q, req.url)
+    // Zero means no limit, here as there.
+    for ms in [req.timeout.headers_ms, req.timeout.idle_ms, req.timeout.total_ms] { q.push_u64_le(ms) }
+    let entries = req.headers.entries()
+    let usual = if req.headers.contains("Content-Type") { Option<str>.None } else { req.body.default_content_type() }
+    q.push_u32_le(entries.len().to_u32() + if usual is .Some { 1 } else { 0 })
+    for e in entries { put_bytes(mut q, e.name); put_bytes(mut q, e.value) }
+    if usual is .Some(t) { put_bytes(mut q, "Content-Type"); put_bytes(mut q, t) }
+    match req.body { .Empty => q.push_u32_le(0), .Bytes { data } => put_bytes(mut q, data), .Text { data } => put_bytes(mut q, data), .Json { data } => put_bytes(mut q, data) }
+    let a = ask(ASK_FETCH, q) catch { Refusal { why } => fail fetch_error(req.method, req.url, why) }
+    let slot = take_u32(mut a).to_u32()
+    let status = take_u32(mut a).to_u16()
+    let headers = http.ClientHeaders.new()
+    for _ in 0..take_u32(mut a) {
+        let name = take_str(mut a)
+        // What does not fit is left out, which cannot happen with headers that `fetch` accepted.
+        headers.append_bytes(name, take_bytes(mut a)) ?? ()
+    }
+    http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, slot, 1))
+}
+
+priv fn fetch_read(slot: u32, most: u64) -> http.ClientBodyChunk needs { Host } fails { Refusal } {
+    let q: Vec<u8> = []
+    q.push_u32_le(slot)
+    q.push_u32_le(std.num.clamp(most, 1, 1_048_576).to_u32())
+    let a = ask(ASK_FETCH_READ, q)?
+    let done = take_u8(mut a) == 1
+    http.ClientBodyChunk { data: take_bytes(mut a), done }
+}
+
+priv fn fetch_close(slot: u32) needs { Host } {
+    let q: Vec<u8> = []
+    q.push_u32_le(slot)
+    let _ = worked(ASK_FETCH_CLOSE, q)
+}
+
+priv fn fetch_whole(cap: http.BodyMintCap, allow_http: bool, req: http.ClientRequest) -> http.ClientResponse needs { Host } fails { http.ClientError } {
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move fetch_open(cap, allow_http, req)?)
+    let slot = match http.BodyHandle.unpack(cap, move handle) { .Some((s, _)) => s, .None => 0 }
+    defer fetch_close(slot)
+    let body: Vec<u8> = []
+    while true {
+        let chunk = fetch_read(slot, 65_536) catch { Refusal { why } => fail fetch_error(req.method, req.url, why) }
+        body.push_bytes(chunk.data)
+        if body.len() > req.max_response_bytes {
+            fail .Response { method: req.method, url: req.url.clone(), status, headers, body: [], kind: .BodyTooLarge { seen: body.len(), max: req.max_response_bytes } }
+        }
+        if chunk.done { break }
+    }
+    http.ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
+}
+
+/// The host says `headers`, `idle` or `total` for the limit that was reached, `read:` and the cause
+/// when the body broke off, and otherwise the cause.
+priv fn fetch_error(method: http.Method, url: str, why: str) -> http.ClientError {
+    let kind: http.RequestError = match why {
+        "headers" => .Timeout { phase: .Header },
+        "idle" => .Timeout { phase: .Idle },
+        "total" => .Timeout { phase: .Total },
+        _ => if why.starts_with("read:") { .BodyRead { detail: why[5..].clone() } } else { .Transport { detail: why.clone() } },
+    }
+    .Request { method, url: url.clone(), kind }
+}

@@ -1,0 +1,104 @@
+/// An R2 bucket, in the shape `stinger.files` needs. The README has the layer that joins the two.
+namespace stinger.workers
+
+@derive(Eq, Show)
+pub struct Stored {
+    pub key: str,
+    pub size: u64,
+    pub content_type: str,
+    pub modified: std.time.Timestamp,
+    /// Different for every write.
+    pub version: str,
+}
+
+@derive(Eq, Show)
+pub enum BucketFault {
+    Missing,
+    /// The object is not the version asked for any more.
+    Changed,
+    /// R2 takes keys of up to 1024 bytes.
+    TooLong,
+    /// For the log.
+    Unavailable { cause: str },
+}
+
+@derive(Eq, Show)
+pub struct Listing { pub objects: Vec<Stored>, pub folders: Vec<str>, pub cursor: Option<str> }
+
+pub shareable service Bucket {
+    fn head(key: str) -> Option<Stored> fails { BucketFault }
+    /// Up to `most` bytes of this version from `at`.
+    fn read(key: str, version: str, at: u64, most: u64) -> Vec<u8> fails { BucketFault }
+    /// Starts an object and gives the number of the upload. Nobody sees it before `finish`. One that
+    /// is not finished when the request ends is dropped.
+    fn begin(key: str, content_type: str) -> u64 fails { BucketFault }
+    fn append(upload: u64, bytes: [u8]) fails { BucketFault }
+    fn finish(upload: u64) -> Stored fails { BucketFault }
+    fn abort(upload: u64)
+    /// Writes the object under another key. R2 cannot rename: copy, then delete.
+    fn copy(r#from: str, to: str) fails { BucketFault }
+    fn delete(keys: [str]) fails { BucketFault }
+    /// `limit` is from 1 to 1000. With `by_folder`, what follows the next slash counts as a folder.
+    fn list(prefix: str, by_folder: bool, cursor: str, limit: u64) -> Listing fails { BucketFault }
+}
+
+/// The bucket bound to the Worker under this name.
+pub layer R2(binding: str): Bucket needs { Host } {
+    fn head(key: str) -> Option<Stored> fails { BucketFault } {
+        let a = bucket(ASK_BUCKET_HEAD, binding, [key.clone()])?
+        if take_u8(mut a) == 0 { .None } else { .Some(take_stored(mut a)) }
+    }
+    fn read(key: str, version: str, at: u64, most: u64) -> Vec<u8> fails { BucketFault } {
+        let q = bucket_question(binding, [key.clone(), version.clone()])
+        q.push_u64_le(at)
+        q.push_u64_le(most)
+        let a = bucket_ask(ASK_BUCKET_READ, q)?
+        take_bytes(mut a)
+    }
+    fn begin(key: str, content_type: str) -> u64 fails { BucketFault } { let a = bucket(ASK_BUCKET_BEGIN, binding, [key.clone(), content_type.clone()])?; take_u64(mut a) }
+    fn append(upload: u64, bytes: [u8]) fails { BucketFault } {
+        let q: Vec<u8> = []
+        q.push_u64_le(upload)
+        put_bytes(mut q, bytes)
+        let _ = bucket_ask(ASK_BUCKET_APPEND, q)?
+    }
+    fn finish(upload: u64) -> Stored fails { BucketFault } { let a = bucket_ask(ASK_BUCKET_FINISH, numbers(upload, 0, 0))?; take_stored(mut a) }
+    fn abort(upload: u64) { let _ = worked(ASK_BUCKET_ABORT, numbers(upload, 0, 0)) }
+    fn copy(r#from: str, to: str) fails { BucketFault } { let _ = bucket(ASK_BUCKET_COPY, binding, [r#from.clone(), to.clone()])? }
+    fn delete(keys: [str]) fails { BucketFault } {
+        let at = 0u64
+        while at < keys.len() {
+            let _ = bucket(ASK_BUCKET_DELETE, binding, keys[at..std.num.min(at + 1000, keys.len())])?
+            at += 1000
+        }
+    }
+    fn list(prefix: str, by_folder: bool, cursor: str, limit: u64) -> Listing fails { BucketFault } {
+        let q = bucket_question(binding, [prefix.clone(), if by_folder { "/" } else { "" }, cursor.clone()])
+        q.push_u32_le(std.num.clamp(limit, 1, 1000).to_u32())
+        let a = bucket_ask(ASK_BUCKET_LIST, q)?
+        let objects: Vec<Stored> = []
+        for _ in 0..take_u32(mut a) { objects.push(take_stored(mut a)) }
+        let folders: Vec<str> = []
+        for _ in 0..take_u32(mut a) { folders.push(take_str(mut a)) }
+        let next = take_str(mut a)
+        Listing { objects, folders, cursor: if next == "" { .None } else { .Some(next) } }
+    }
+}
+
+priv fn bucket_question(binding: str, texts: [str]) -> Vec<u8> {
+    let q: Vec<u8> = []
+    put_bytes(mut q, binding)
+    q.push_u32_le(texts.len().to_u32())
+    for t in texts { put_bytes(mut q, t) }
+    q
+}
+
+priv fn bucket(what: u32, binding: str, texts: [str]) -> Answer needs { Host } fails { BucketFault } { bucket_ask(what, bucket_question(binding, texts))? }
+
+priv fn bucket_ask(what: u32, q: [u8]) -> Answer needs { Host } fails { BucketFault } {
+    ask(what, q) catch { Refusal { why } => fail match why { "missing" => BucketFault.Missing, "changed" => .Changed, "too long" => .TooLong, _ => .Unavailable { cause: why } } }
+}
+
+priv fn take_stored(mut a: Answer) -> Stored {
+    Stored { key: take_str(mut a), size: take_u64(mut a), content_type: take_str(mut a), modified: std.time.Timestamp { ns: take_u64(mut a).to_i64() * 1_000_000 }, version: take_str(mut a) }
+}
