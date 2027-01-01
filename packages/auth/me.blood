@@ -1,0 +1,124 @@
+/// What a person does with their own account: see and end sessions, change the password, leave.
+namespace stinger.auth
+
+@derive(std.Json, Eq, Show)
+pub struct Me.Info { pub id: str, pub email: str, pub super_admin: bool, pub created_at: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Session {
+    pub id: str,
+    /// What the browser called itself when it signed in.
+    pub device: str,
+    pub created_at: str,
+    /// Exact to five minutes.
+    pub last_seen_at: str,
+    /// The one that asks.
+    pub current: bool,
+}
+
+@derive(std.Json, stinger.http.Input)
+pub struct NewPassword {
+    @stinger.http.Input(required: true, max: 200) pub current: str,
+    @stinger.http.Input(required: true, min: 8, max: 200) pub new: str,
+}
+
+@derive(std.Json, stinger.http.Input)
+pub struct Leave { @stinger.http.Input(required: true, max: 200) pub password: str }
+
+/// Mount it at `/api/me`.
+@derive(http.Api, stinger.http.Declared, stinger.page.Calls)
+pub service Me {
+    @http.get(path: "/") @stinger.http.session
+    fn info() -> Me.Info fails { http.Answered }
+
+    /// The newest first.
+    @http.get(path: "/sessions") @stinger.http.session
+    fn sessions() -> Vec<Session> fails { http.Answered }
+
+    @http.delete(path: "/sessions/{id}", status: 204) @stinger.http.session
+    fn end_session(id: str) fails { http.Answered }
+
+    /// Signs out everywhere, here as well.
+    @http.delete(path: "/sessions", status: 204) @stinger.http.session
+    fn end_sessions() fails { http.Answered }
+
+    /// Ends all other sessions.
+    @http.put(path: "/password", status: 204, max_body: 8192) @stinger.http.session
+    @http.body(input)
+    fn change_password(input: NewPassword) fails { http.Answered }
+
+    /// Deletes the account and everything that belongs to it.
+    @http.post(path: "/delete", status: 204, max_body: 8192) @stinger.http.session
+    @http.body(input)
+    fn delete(input: Leave) fails { http.Answered }
+}
+
+/// The session of the request that this job answers.
+pub service ThisSession {
+    /// The hash of its token, or "".
+    fn hash() -> str
+}
+
+/// For an app that knows its callers in another way.
+pub layer ThisSession.None: ThisSession { fn hash() -> str { "" } }
+
+@derive(sql.Row)
+priv struct Open { token_hash: str, device: str, created_at: i64, last_seen_at: i64 }
+
+pub layer Me.Live: Me
+    needs { sql.Db, Passwords, ThisSession, Leaving, stinger.http.Current, std.sys.Clock, std.sys.Random, std.Log } {
+    fn info() -> Me.Info fails { http.Answered } {
+        info_of(current_account()?)
+    }
+
+    fn sessions() -> Vec<Session> fails { http.Answered } {
+        let account = current_account()?
+        let open = stinger.http.db(try sql"SELECT token_hash, device, created_at, last_seen_at FROM sessions WHERE account_id = ${account.id} AND expires_at > ${now_ms()} ORDER BY created_at DESC, token_hash LIMIT 200".query_as<Open>())?
+        [Session { id: public_id(s.token_hash), device: s.device.clone(), created_at: as_text(s.created_at), last_seen_at: as_text(std.num.max(s.created_at, s.last_seen_at)), current: s.token_hash == ThisSession.hash() } for s in open]
+    }
+
+    fn end_session(id: str) fails { http.Answered } {
+        let account = current_account()?
+        if id.len() != PUBLIC_ID { fail stinger.http.problem(404, "not_found", "") }
+        let gone = stinger.http.db(try sql"DELETE FROM sessions WHERE account_id = ${account.id} AND substr(token_hash, 1, 32) = $id".exec())?
+        if gone == 0 { fail stinger.http.problem(404, "not_found", "") }
+    }
+
+    fn end_sessions() fails { http.Answered } {
+        let account = current_account()?
+        let _ = stinger.http.db(try sql"DELETE FROM sessions WHERE account_id = ${account.id}".exec())?
+    }
+
+    fn change_password(input: NewPassword) fails { http.Answered } {
+        stinger.http.valid(input)?
+        let account = current_account()?
+        if verify(account.email, input.current)? is .None { fail stinger.http.invalid([.{ field: "current", message: "is not your password" }]) }
+        let hash = Passwords.hash(input.new) catch { PasswordsBusy { .. } => fail busy() }
+        stinger.http.db(try set_password(account.id, hash, ThisSession.hash()))?
+        std.Log.log(.Info, "stinger.auth", "password changed", [.Str("account", account.id)])
+    }
+
+    fn delete(input: Leave) fails { http.Answered } {
+        stinger.http.valid(input)?
+        let account = current_account()?
+        if verify(account.email, input.password)? is .None { fail stinger.http.invalid([.{ field: "password", message: "is not your password" }]) }
+        remove_or_refuse(account.id)?
+    }
+}
+
+priv const PUBLIC_ID: u64 = 32
+
+/// Enough of the hash to name a session, and useless for opening one.
+priv fn public_id(token_hash: str) -> str { token_hash[..PUBLIC_ID].clone() }
+
+priv fn as_text(ms: i64) -> str { std.time.format_rfc3339(.{ ns: ms * 1_000_000 }) }
+
+priv fn short(text: str) -> str { std.text.from_utf8_lossy(text[..std.num.min(text.len(), 300)]) }
+
+/// The new password and the end of the other sessions come together or not at all.
+priv fn set_password(account_id: str, hash: str, keep: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        let _ = tx.exec(sql"UPDATE accounts SET password_hash = $hash WHERE id = $account_id")?
+        let _ = tx.exec(sql"DELETE FROM sessions WHERE account_id = $account_id AND token_hash <> $keep")?
+    })?
+}
