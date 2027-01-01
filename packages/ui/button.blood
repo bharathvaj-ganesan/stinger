@@ -1,0 +1,60 @@
+/// Buttons, and links that look like them.
+namespace stinger.ui
+
+/// How much a button asks for attention. A page has one `Solid` button, for what it is about.
+@derive(Copy, Eq)
+pub enum Look { Solid, Outline, Soft, Quiet, Danger, Text }
+
+@derive(Copy, Eq)
+pub enum Size { Tiny, Small, Medium, Large }
+
+pub struct Button {
+    pub look: Look = .Solid,
+    pub size: Size = .Medium,
+    pub icon: Icon = .None,
+    /// Shows the icon alone. The label stays its name, and appears when it is pointed at.
+    pub icon_only: bool = false,
+    /// Its work is under way: it keeps the focus and ignores clicks.
+    pub busy: bool = false,
+    pub disabled: bool = false,
+    /// Any other attributes, such as those of [[tip]].
+    pub more: html.Attrs = html.Attrs.new(),
+}
+
+/// A button that does `on`, such as `stinger.page.click(Msg.Retry)` or [[opens]]:
+///
+///     stinger.ui.button("Retry", stinger.page.click(Msg.Retry), look: .Outline, busy: s.retrying)
+pub fn button<A: html.Render>(label: str, on: A, o: Button = .{}) -> html.Html {
+    html"<button type=\"button\" $on ${o.attrs(label)} ${html.flag("disabled", o.disabled)}>${o.inside(label)}</button>"
+}
+
+/// The button that sends its form.
+pub fn submit(label: str, o: Button = .{}) -> html.Html {
+    html"<button type=\"submit\" ${o.attrs(label)} ${html.flag("disabled", o.disabled)}>${o.inside(label)}</button>"
+}
+
+/// A link to another page that looks like a button.
+pub fn link_button(label: str, href: str, o: Button = .{}) -> html.Html { html"<a href=\"$href\" ${o.attrs(label)}>${o.inside(label)}</a>" }
+
+/// Explains a control while it is pointed at or has the focus. Screen readers read it as the
+/// control's description. Give it to something that takes the focus, as `more: stinger.ui.tip("...")`.
+pub fn tip(text: str) -> html.Attrs { html.Attrs.new().set("data-tip", text).set("aria-description", text) }
+
+priv fn Button.attrs(o: Button, label: str) -> html.Attrs {
+    let a = html.Attrs.new().class("button").class(look_class(o.look)).class(size_class(o.size))
+        .class_if("icon-only", o.icon_only)
+    if o.icon_only { a = a.set("aria-label", label).set("data-tip", label) }
+    // A browser takes the focus away from a `disabled` button, so a busy one is only marked.
+    if o.busy { a = a.set("aria-disabled", "true").set("aria-busy", "true") }
+    a.merge(o.more)
+}
+
+priv fn Button.inside(o: Button, label: str) -> html.Html {
+    html"${if o.busy { spinner_ring() } else { icon(o.icon) }}${html.when(!o.icon_only) { html"<span>$label</span>" }}"
+}
+
+priv fn look_class(l: Look) -> str {
+    match l { .Solid => "", .Outline => "outline", .Soft => "soft", .Quiet => "quiet", .Danger => "danger", .Text => "text" }
+}
+
+priv fn size_class(s: Size) -> str { match s { .Tiny => "tiny", .Small => "small", .Medium => "", .Large => "large" } }

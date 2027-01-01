@@ -1,5 +1,5 @@
-/// The components that the first pages need. They only return HTML, so they run on the server and
-/// in the browser alike.
+/// The frames around pages. Like the rest of this package they only return HTML, so they run on the
+/// server and in the browser alike.
 namespace stinger.ui
 
 /// A page of the signed-in app: a bar with its name and who is signed in, and the content.
@@ -9,7 +9,7 @@ pub fn app(brand: str, email: str, content: html.Html) -> html.Html {
         <a class="brand" href="/">$brand</a>
         <form class="who" method="post" action="/logout"><span>$email</span><button class="button quiet small">Sign out</button></form>
         </header>
-        <main class="page" tabindex="-1">$content</main>
+        <main class="page narrow" tabindex="-1">$content</main>
         """
 }
 
@@ -23,39 +23,6 @@ pub fn focus(brand: str, title: str, lead: str, content: html.Html) -> html.Html
         $content
         </main>
         """
-}
-
-/// A labelled text field. `input` holds its name, limits, value and events. `error` may be empty.
-pub fn field(label: str, input: html.Attrs, error: str) -> html.Html {
-    let wrong = error != ""
-    html"""
-        <label class="field"><span>$label</span>
-        <input class="input" $input ${html.attr_if("aria-invalid", "true", wrong)}>
-        ${html.when(wrong) { html"<span class=\"error\" role=\"alert\">${sentence(error)}</span>" }}</label>
-        """
-}
-
-/// "must not be empty" becomes "Must not be empty."
-pub fn sentence(text: str) -> str {
-    if text.is_empty() || text.byte(0) >= 128 { return text.clone() }
-    "${std.text.upper(text[0..1])}${text[1..]}${if text.ends_with(".") { "" } else { "." }}"
-}
-
-/// Something went wrong. Screen readers say it at once.
-pub fn problem(text: str) -> html.Html { html.when(text != "") { html"<p class=\"notice\" role=\"alert\">$text</p>" } }
-
-/// What a list shows while it has nothing.
-pub fn empty(title: str, text: str) -> html.Html { html"<div class=\"empty\"><p class=\"title\">$title</p><p>$text</p></div>" }
-
-/// Stands for `rows` of a list that is on its way.
-pub fn loading(rows: u64) -> html.Html {
-    html"<ul class=\"list\" aria-busy=\"true\" aria-label=\"Loading\">${[html"<li><span class=\"skeleton\"></span></li>" for _ in 0..rows]}</ul>"
-}
-
-/// The message for the field `name`, or "".
-pub fn error_of(errors: [stinger.http.FieldError], name: str) -> str {
-    for e in errors { if e.field == name { return e.message.clone() } }
-    ""
 }
 
 /// Draws errors as pages. Somebody who is not signed in goes to `sign_in` and comes back after.

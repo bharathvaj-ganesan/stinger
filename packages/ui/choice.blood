@@ -1,0 +1,107 @@
+/// Choices that a page keeps in its state: each click is a message, and the page draws what is
+/// chosen. For a form that the browser sends by itself, see [[check_field]] and its siblings.
+namespace stinger.ui
+
+@derive(Copy)
+pub struct Choice {
+    /// Hides the label from sight. Screen readers still read it.
+    pub hide_label: bool = false,
+    pub disabled: bool = false,
+}
+
+/// A checkbox. `on` is the message of a click:
+///
+///     stinger.ui.checkbox(t.title, t.done, stinger.page.click(Msg.Toggle { id: t.id }))
+pub fn checkbox(label: str, checked: bool, on: html.Attr, o: Choice = .{}) -> html.Html { choice("checkbox", "check", label, checked, on, o) }
+
+/// A switch, for something that is on or off from now on.
+pub fn toggle(label: str, on: bool, click: html.Attr, o: Choice = .{}) -> html.Html { choice("switch", "switch", label, on, click, o) }
+
+// The browser flips its own checkbox before the page has answered, and the two could then differ.
+// A button only ever shows what the page says.
+priv fn choice(role: str, class: str, label: str, checked: bool, on: html.Attr, o: Choice) -> html.Html {
+    html"""
+        <label class="choice"><button type="button" role="$role" class="$class" aria-checked="$checked" $on ${html.flag("disabled", o.disabled)}></button><span class="${if o.hide_label { "unseen" } else { "" }}">$label</span></label>
+        """
+}
+
+/// One of a few options, each `(value, label)`. `on` makes the message for a value:
+///
+///     stinger.ui.radios("Send a summary", [("day", "Every day"), ("week", "Every week")], s.rhythm,
+///         { v => stinger.page.click(Msg.Rhythm { to: v.clone() }) })
+pub fn radios(label: str, options: [(str, str)], value: str, on: (str) -> html.Attr) -> html.Html {
+    html"""
+        <div class="field" role="radiogroup" aria-label="$label" data-rove><span class="label" aria-hidden="true">$label</span>
+        ${[html"<label class=\"choice\"><button type=\"button\" role=\"radio\" class=\"radio\" aria-checked=\"${v == value}\" tabindex=\"${stop(options, v, value)}\" ${on(v)}></button><span>$text</span></label>" for (v, text) in options]}</div>
+        """
+}
+
+/// The same choice as a row of buttons, for a filter or a view. Nobody sees its `label`.
+pub fn toggle_group(label: str, options: [(str, str)], value: str, on: (str) -> html.Attr) -> html.Html {
+    html"""
+        <div class="toggles" role="radiogroup" aria-label="$label" data-rove>
+        ${[html"<button type=\"button\" role=\"radio\" aria-checked=\"${v == value}\" tabindex=\"${stop(options, v, value)}\" ${on(v)}>$text</button>" for (v, text) in options]}</div>
+        """
+}
+
+/// Tabs, each `(value, label)`, over the `content` of the one that is open. `id` is unique on the page.
+///
+///     stinger.ui.tabs("job", "Job", [("runs", "Runs"), ("log", "Log")], s.tab,
+///         { v => stinger.page.click(Msg.Open { tab: v.clone() }) }, content)
+pub fn tabs(id: str, label: str, options: [(str, str)], value: str, on: (str) -> html.Attr, content: html.Html) -> html.Html {
+    html"""
+        <div class="tabs"><div class="tab-list" role="tablist" aria-label="$label" data-rove>
+        ${[html"<button type=\"button\" role=\"tab\" id=\"$id-$v\" aria-controls=\"$id-panel\" aria-selected=\"${v == value}\" tabindex=\"${stop(options, v, value)}\" ${on(v)}>$text</button>" for (v, text) in options]}</div>
+        <div class="tab-panel" role="tabpanel" id="$id-panel" aria-labelledby="$id-$value" tabindex="0">$content</div></div>
+        """
+}
+
+/// A group is one stop of the Tab key: what is chosen, or the first. `ui.js` adds the arrow keys.
+priv fn stop(options: [(str, str)], v: str, value: str) -> str {
+    let chosen = options.any({ o => o.0 == value })
+    if v == value || (!chosen && v == options[0].0) { "0" } else { "-1" }
+}
+
+/// One thing to find in a [[search_select]].
+pub struct Found {
+    pub value: str,
+    pub label: str,
+    pub about: str = "",
+    /// Options of one group stand together, under its name.
+    pub group: str = "",
+    /// More words that find it.
+    pub words: str = "",
+}
+
+pub struct SearchSelect {
+    /// What it says while nothing is chosen.
+    pub placeholder: str = "Choose…",
+    pub disabled: bool = false,
+}
+
+/// A select with a search field, for many options. It needs scripts: use [[select]] where a page must
+/// work without.
+pub fn search_select(id: str, label: str, options: [Found], value: str, on: (str) -> html.Attr, o: SearchSelect = .{}) -> html.Html {
+    let shown = o.placeholder.clone()
+    for f in options { if f.value == value { shown = f.label.clone() } }
+    let groups: Vec<str> = []
+    for f in options { if !groups.contains(f.group) { groups.push(f.group.clone()) } }
+    html"""
+        <div class="field"><span class="label" id="$id-label">$label</span>
+        <button type="button" class="input opener" id="$id" popovertarget="$id-find" aria-haspopup="dialog" aria-labelledby="$id-label $id" ${html.flag("disabled", o.disabled)}><span class="grow">$shown</span>${icon(.ChevronsUpDown)}</button>
+        <div class="float finder" popover id="$id-find" data-key="$id-find" role="dialog" aria-labelledby="$id-label" data-finder>
+        <div class="finder-search">${icon(.Search)}<input type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="$id-list" aria-labelledby="$id-label" autocomplete="off" spellcheck="false" placeholder="Search…"></div>
+        <div class="finder-list" role="listbox" id="$id-list" aria-labelledby="$id-label">${[group_of(id, g, options, value, on) for g in groups]}</div>
+        <p class="finder-none" role="status">Nothing found.</p></div></div>
+        """
+}
+
+priv fn group_of(id: str, group: str, options: [Found], value: str, on: (str) -> html.Attr) -> html.Html {
+    let rows = html.each_indexed(options) { f, i =>
+        html.when(f.group == group) { html"""
+            <div role="option" id="$id-$i" class="float-row" aria-selected="${f.value == value}" data-words="${f.words}" ${on(f.value)}><span class="grow">${f.label}${html.when(f.about != "") { html"<span class=\"meta\">${f.about}</span>" }}</span>${icon(.Check)}</div>
+            """ }
+    }
+    if group == "" { return rows }
+    html"<div role=\"group\" aria-label=\"$group\"><div class=\"float-heading\" aria-hidden=\"true\">$group</div>$rows</div>"
+}

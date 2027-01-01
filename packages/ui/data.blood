@@ -1,0 +1,30 @@
+/// Values to read: facts about one thing, and numbers that stand alone.
+namespace stinger.ui
+
+/// Names and values of one thing.
+///
+///     stinger.ui.facts([("Queue", html"${job.queue}"), ("Started", stinger.ui.meta(job.started))])
+pub fn facts(fields: [(str, html.Html)]) -> html.Html {
+    html"<dl class=\"facts\">${[html"<div><dt>$name</dt><dd>$value</dd></div>" for (name, value) in fields]}</dl>"
+}
+
+pub struct Stat {
+    pub icon: Icon = .None,
+    pub tone: Tone = .Neutral,
+    /// Under the number, such as a change.
+    pub text: str = "",
+}
+
+/// A number that stands alone. Put several into [[stats]].
+pub fn stat(label: str, value: str, o: Stat = .{}) -> html.Html { html"<div class=\"stat\">${o.inside(label, value)}</div>" }
+
+/// A number that filters what is below it while it is `chosen`.
+pub fn stat_filter(label: str, value: str, chosen: bool, on: html.Attr, o: Stat = .{}) -> html.Html {
+    html"<button type=\"button\" class=\"stat\" aria-pressed=\"$chosen\" $on>${o.inside(label, value)}</button>"
+}
+
+pub fn stats(tiles: [html.Html]) -> html.Html { html"<div class=\"stats\">$tiles</div>" }
+
+priv fn Stat.inside(o: Stat, label: str, value: str) -> html.Html {
+    html"<span class=\"caption\">${icon(o.icon)}$label</span><span class=\"number ${tone_class(o.tone)}\">$value</span>${html.when(o.text != "") { meta(o.text) }}"
+}

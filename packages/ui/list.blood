@@ -1,0 +1,103 @@
+/// Lists and tables.
+namespace stinger.ui
+
+/// Rows under each other, in a [[card]] with `flush` or on the page. `label` names the list.
+pub fn list(label: str, rows: [html.Html]) -> html.Html { html"<ul class=\"list\" aria-label=\"$label\">$rows</ul>" }
+
+pub struct ListRow {
+    /// It changes right now.
+    pub busy: bool = false,
+    pub more: html.Attrs = html.Attrs.new(),
+}
+
+/// A row with anything in it. `key` tells the rows apart, so that each keeps its place and focus
+/// when others come and go.
+pub fn list_row(key: str, content: html.Html, o: ListRow = .{}) -> html.Html {
+    html"<li data-key=\"$key\" ${html.attr_if("aria-busy", "true", o.busy)} ${o.more}>$content</li>"
+}
+
+pub struct Item {
+    pub text: str = "",
+    /// Before the text: an icon or a checkbox.
+    pub start: html.Html = html.Html.empty(),
+    /// At the end: a [[status]], a time or buttons.
+    pub end: html.Html = html.Html.empty(),
+    /// Makes the title a link.
+    pub href: str = "",
+}
+
+/// A title with a line of text, for a row, a card or a page.
+pub fn item(title: str, o: Item = .{}) -> html.Html {
+    html"""
+        <div class="item">${o.start}<div class="grow"><p class="strong">${if o.href != "" { html"<a href=\"${o.href}\">$title</a>" } else { html"$title" }}</p>${html.when(o.text != "") { html"<p class=\"meta\">${o.text}</p>" }}</div>
+        ${html.when(!o.end.is_empty()) { html"<div class=\"actions\">${o.end}</div>" }}</div>
+        """
+}
+
+pub struct Column {
+    pub label: str,
+    /// For numbers, so that their digits line up.
+    pub right: bool = false,
+    /// Keeps the label from sight, for a column of buttons.
+    pub hide_label: bool = false,
+}
+
+pub fn column(label: str, right: bool = false) -> Column { Column { label: label.clone(), right } }
+
+pub struct Row { priv key: str, priv cells: Vec<html.Html>, priv chosen: bool }
+
+/// A row of a [[table]]. The first cell names it. `key` tells the rows apart.
+pub fn row(key: str, move cells: Vec<html.Html>, chosen: bool = false) -> Row { Row { key: key.clone(), cells, chosen } }
+
+/// A table. On a narrow screen it scrolls by itself. `label` names it.
+///
+///     stinger.ui.table("Jobs", [stinger.ui.column("Name"), stinger.ui.column("Runs", right: true)],
+///         [stinger.ui.row(j.id, [html"${j.name}", html"${j.runs}"]) for j in s.jobs])
+pub fn table(label: str, columns: [Column], rows: [Row]) -> html.Html {
+    html"""
+        <div class="table" role="region" aria-label="$label" tabindex="0"><table aria-label="$label"><thead><tr>
+        ${[html"<th scope=\"col\" class=\"${side(c)}\">${if c.hide_label { unseen(c.label) } else { html"${c.label}" }}</th>" for c in columns]}</tr></thead>
+        <tbody>${[r.draw(columns) for r in rows]}</tbody></table></div>
+        """
+}
+
+priv fn Row.draw(r: Row, columns: [Column]) -> html.Html {
+    let cells = html.each_indexed(r.cells) { cell, i =>
+        let class = if i < columns.len() { side(columns[i]) } else { "" }
+        if i == 0 { html"<th scope=\"row\" class=\"$class\">$cell</th>" } else { html"<td class=\"$class\">$cell</td>" }
+    }
+    html"<tr data-key=\"${r.key}\" ${html.attr_if("aria-selected", "true", r.chosen)}>$cells</tr>"
+}
+
+priv fn side(c: Column) -> str { if c.right { "right" } else { "" } }
+
+/// Links to the pages of a long list. `to` makes the address of a page. It is empty for one page.
+///
+///     stinger.ui.pagination(s.page, s.pages, { n => "/jobs?page=$n" })
+pub fn pagination(page: u64, pages: u64, to: (u64) -> str) -> html.Html {
+    pages_of(page, pages) { label, n, o => html"<a class=\"button quiet\" href=\"${to(n)}\" $o>$label</a>" }
+}
+
+/// The same for a list that the page loads by itself: `on` makes the message for a page.
+pub fn pagination_here(page: u64, pages: u64, on: (u64) -> html.Attr) -> html.Html {
+    pages_of(page, pages) { label, n, o => html"<button type=\"button\" class=\"button quiet\" ${on(n)} $o>$label</button>" }
+}
+
+priv fn pages_of(page: u64, pages: u64, draw: (html.Html, u64, html.Attrs) -> html.Html) -> html.Html {
+    if pages < 2 { return html.Html.empty() }
+    let first = if page > 2 { page - 1 } else { 1 }
+    let last = std.num.min(page + 1, pages)
+    let shown: Vec<u64> = [n for n in 1..=pages if n == 1 || n == pages || (n >= first && n <= last)]
+    let parts: Vec<html.Html> = []
+    let before: u64 = 0
+    for n in shown {
+        if n > before + 1 { parts.push(html"<li class=\"gap\" aria-hidden=\"true\">…</li>") }
+        before = n
+        let a = html.Attrs.new().set("aria-label", "Page $n")
+        if n == page { a = a.set("aria-current", "page") }
+        parts.push(html"<li>${draw(html"$n", n, a)}</li>")
+    }
+    let back = html.when(page > 1) { html"<li>${draw(icon(.ChevronLeft), page - 1, html.Attrs.new().set("aria-label", "Previous page"))}</li>" }
+    let on = html.when(page < pages) { html"<li>${draw(icon(.ChevronRight), page + 1, html.Attrs.new().set("aria-label", "Next page"))}</li>" }
+    html"<nav class=\"pages\" aria-label=\"Pages\"><ul>$back$parts$on</ul></nav>"
+}
