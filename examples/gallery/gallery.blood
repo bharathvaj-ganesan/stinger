@@ -1,0 +1,102 @@
+/// The page: its state, its messages and what they change. `parts.blood` draws it.
+namespace gallery
+
+@derive(std.Json)
+struct Gallery {
+    title: str = "",
+    amount: str = "12",
+    due: str = "week",
+    note: str = "",
+    errors: Vec<stinger.http.FieldError> = [],
+    saving: bool = false,
+
+    done: bool = true,
+    alerts: bool = false,
+    rhythm: str = "day",
+    view: str = "list",
+    tab: str = "runs",
+    zone: str = "Europe/Berlin",
+
+    jobs: stinger.ui.Loaded<Vec<Job>> = stinger.ui.Loaded.ready<Vec<Job>>(first_jobs()),
+    page: u64 = 3,
+    filter: str = "all",
+
+    editing: bool = false,
+    draft: str = "",
+    last: str = "Nothing yet",
+    toasts: stinger.ui.Toasts = stinger.ui.Toasts.none(),
+}
+
+@derive(std.Json)
+struct Job { id: str, name: str, state: str, runs: u64 }
+
+@derive(std.Json)
+enum Msg {
+    Title { text: str }, Amount { text: str }, Due { to: str }, Note { text: str }, Save, Saved,
+    Done, Alerts, Rhythm { to: str }, View { to: str }, Tab { to: str }, Zone { to: str },
+    Show { what: str }, Reload, Page { n: u64 }, Filter { to: str },
+    Edit { open: bool }, Draft { text: str }, Rename,
+    Did { what: str }, Delete { id: str },
+    Say { tone: stinger.ui.Tone }, Heard { id: u64 },
+}
+
+fn first_jobs() -> Vec<Job> {
+    [
+        Job { id: "7", name: "Send the weekly summary", state: "completed", runs: 128 },
+        Job { id: "8", name: "Import customers from the old system", state: "running", runs: 3 },
+        Job { id: "9", name: "Charge subscriptions", state: "retry", runs: 41 },
+        Job { id: "10", name: "Clean up <temporary> files", state: "failed", runs: 9 },
+    ]
+}
+
+fn Gallery.on(mut s: Gallery, move msg: Msg, mut cmds: stinger.page.Commands<Msg>) {
+    match move msg {
+        .Title { text } => { s.title = text; s.errors = [] },
+        .Amount { text } => s.amount = text,
+        .Due { to } => s.due = to,
+        .Note { text } => s.note = text,
+        .Save => if s.title.trim() == "" { s.errors = [.{ field: "title", message: "must not be empty" }] } else { s.saving = true },
+        .Saved => s.saving = false,
+        .Done => s.done = !s.done,
+        .Alerts => s.alerts = !s.alerts,
+        .Rhythm { to } => s.rhythm = to,
+        .View { to } => s.view = to,
+        .Tab { to } => s.tab = to,
+        .Zone { to } => s.zone = to,
+        .Show { what } => s.jobs = sample(what),
+        .Reload => s.jobs.ask(),
+        .Page { n } => s.page = n,
+        .Filter { to } => s.filter = to,
+        .Edit { open } => { s.editing = open; s.draft = "Send the weekly summary" },
+        .Draft { text } => s.draft = text,
+        .Rename => { s.editing = false; s.toasts.say("Renamed", text: s.draft.clone()) },
+        .Did { what } => s.last = what,
+        .Delete { id } => {
+            s.jobs.change({ mut jobs => jobs.retain({ j => j.id != id }) })
+            s.toasts.say("Job deleted")
+        },
+        .Say { tone } => s.toasts.say(if tone is .Danger { "The import failed" } else { "Everything is saved" }, tone: tone, text: if tone is .Danger { "Row 17 has no address." } else { "" }),
+        .Heard { id } => s.toasts.drop(id),
+    }
+}
+
+fn sample(what: str) -> stinger.ui.Loaded<Vec<Job>> {
+    match what {
+        "loading" => .Loading,
+        "failed" => .Failed { problem: offline(), again: false },
+        "empty" => .Ready { value: [], problem: .None },
+        "old" => .Ready { value: first_jobs(), problem: .Some(offline()) },
+        _ => .Ready { value: first_jobs(), problem: .None },
+    }
+}
+
+fn offline() -> stinger.http.Problem { stinger.http.Problem { status: 0, code: "no_answer", title: "No answer" } }
+
+/// Every page that goes on in the browser.
+fn route(t: stinger.page.Turn) -> str {
+    if t.is<Gallery>() { return t.run<Gallery, Msg>(Gallery.on) }
+    t.unknown()
+}
+
+@export("stinger_turn")
+pub fn turn(input: [u8], mut out: [u8]) -> u32 { stinger.page.answer(input, mut out, route) }

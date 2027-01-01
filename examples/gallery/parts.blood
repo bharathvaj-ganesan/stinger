@@ -1,0 +1,220 @@
+namespace gallery
+
+impl stinger.page.Page for Gallery {
+    fn name() -> str { "gallery" }
+
+    fn title(s: Self) -> str { "Components" }
+
+    fn draw(s: Self) -> html.Html {
+        let content = html"${buttons()}${words()}${notes()}${fields(s)}${plain_form()}${choices(s)}${data(s)}${loads(s)}${waits()}${floats(s)}"
+        html"""
+            <main tabindex="-1">${stinger.ui.page("Components", content,
+                text: "Everything in stinger.ui, in each of its states.",
+                trail: stinger.ui.trail([("Stinger", "/"), ("Packages", "/")], "stinger.ui"),
+                beside: stinger.ui.badge("0.1", outline: true),
+                actions: stinger.ui.theme_choice())}</main>
+            ${stinger.ui.toasts(s.toasts, { id => click(.Heard { id }) })}
+            """
+    }
+}
+
+fn click(msg: Msg) -> html.Attr { stinger.page.click(msg) }
+
+fn did(what: str) -> html.Attr { click(.Did { what: what.clone() }) }
+
+fn rows(parts: [html.Html]) -> html.Html { html"<div class=\"stack\">${[html"<div class=\"actions\">$p</div>" for p in parts]}</div>" }
+
+fn buttons() -> html.Html {
+    let looks = html"""
+        ${stinger.ui.button("Solid", did("Solid"))} ${stinger.ui.button("Outline", did("Outline"), look: .Outline)}
+        ${stinger.ui.button("Soft", did("Soft"), look: .Soft)} ${stinger.ui.button("Quiet", did("Quiet"), look: .Quiet)}
+        ${stinger.ui.button("Danger", did("Danger"), look: .Danger)} ${stinger.ui.button("Text", did("Text"), look: .Text)}
+        """
+    let sizes = html"""
+        ${stinger.ui.button("Tiny", did("Tiny"), size: .Tiny, look: .Outline, icon: .Plus)} ${stinger.ui.button("Small", did("Small"), size: .Small, look: .Outline, icon: .Plus)}
+        ${stinger.ui.button("Medium", did("Medium"), look: .Outline, icon: .Plus)} ${stinger.ui.button("Large", did("Large"), size: .Large, look: .Outline, icon: .Plus)}
+        ${stinger.ui.button("Refresh", did("Refresh"), look: .Outline, icon: .Refresh, icon_only: true)}
+        ${stinger.ui.button("Archive", did("Archive"), look: .Quiet, size: .Small, icon: .Archive, icon_only: true)}
+        """
+    let states = html"""
+        ${stinger.ui.button("Saving", did("Busy"), busy: true)} ${stinger.ui.button("Disabled", did("Disabled"), disabled: true)}
+        ${stinger.ui.link_button("A link", "#fields", look: .Outline, icon: .ArrowRight)}
+        ${stinger.ui.button("With a tip", did("Tip"), look: .Soft, more: stinger.ui.tip("It runs every night at two."))}
+        """
+    stinger.ui.card(rows([looks, sizes, states]), title: "Buttons")
+}
+
+fn words() -> html.Html {
+    let states = [stinger.ui.status(w) for w in ["active", "completed", "retry", "failed", "pending"]]
+    let tags = html"""
+        ${stinger.ui.badge("Neutral")} ${stinger.ui.badge("Info", tone: .Info)} ${stinger.ui.badge("Success", tone: .Success, icon: .Check)}
+        ${stinger.ui.badge("Warning", tone: .Warning)} ${stinger.ui.badge("Danger", tone: .Danger)} ${stinger.ui.badge("Outline", outline: true)}
+        """
+    let text = html"<p>Run ${stinger.ui.code("stinger dev")} or press ${stinger.ui.keys(["⌘", "K"])}. ${stinger.ui.meta("3 minutes ago")}</p>"
+    let icons: Vec<stinger.ui.Icon> = [.Alert, .Archive, .ArrowLeft, .ArrowRight, .Bell, .Calendar, .Check, .ChevronDown, .ChevronLeft, .ChevronRight, .ChevronsUpDown, .Clock, .Copy, .Done,
+        .Download, .Edit, .External, .Eye, .File, .Filter, .Folder, .Home, .Inbox, .Info, .Key, .Link, .Lock, .Mail, .Menu, .Monitor, .Moon, .More, .Plus, .Refresh, .Search, .Settings, .Stop, .Sun,
+        .Trash, .Upload, .User, .Users, .Warning, .X, .Path("M4 12h16M12 4v16M6 6l12 12M18 6 6 18")]
+    let code = stinger.ui.code_block("Example", "stinger.ui.button(\"Retry\", stinger.page.click(Msg.Retry), look: .Outline)")
+    stinger.ui.card(html"${rows([html"$states", tags, text, html"${[stinger.ui.icon(i) for i in icons]}"])}<br>$code", title: "Words, badges and icons")
+}
+
+fn notes() -> html.Html {
+    let parts = html"""
+        ${stinger.ui.alert("A new version is ready", text: "It takes about a minute.", actions: stinger.ui.button("Update", did("Update"), look: .Outline, size: .Small))}
+        ${stinger.ui.alert("Maintenance tonight", tone: .Info)}
+        ${stinger.ui.alert("The import is done", tone: .Success, text: "1,204 customers were added.")}
+        ${stinger.ui.alert("The disk is almost full", tone: .Warning, text: "Uploads stop at 100 %.")}
+        ${stinger.ui.alert("The payment did not go through", tone: .Danger, text: "The bank refused the card.")}
+        """
+    stinger.ui.section("Alerts", html"<div class=\"stack\">$parts</div>", text: "A danger is read out at once.")
+}
+
+fn named(name: str) -> html.Attrs { html.Attrs.new().set("name", name) }
+
+fn fields(s: Gallery) -> html.Html {
+    let form = html"""
+        <form class="stack" id="fields" ${stinger.page.submit(Msg.Save)}>
+        ${stinger.ui.field("Title", named("title").set("value", s.title).set("placeholder", "Water the plants").set("autocomplete", "off"), stinger.ui.error_of(s.errors, "title"),
+            about: "What others see.", on: .Some(stinger.page.input({ text => Msg.Title { text: text.clone() } })))}
+        ${stinger.ui.field("Amount", named("amount").set("type", "number").set("min", "0").set("step", "0.5").set("value", s.amount), "",
+            before: html"€", after: html"each", on: .Some(stinger.page.input({ text => Msg.Amount { text: text.clone() } })))}
+        ${stinger.ui.select("Due", named("due"), [("day", "Today"), ("week", "This week"), ("month", "This month")], s.due, "", on: .Some(stinger.page.input({ text => Msg.Due { to: text.clone() } })))}
+        ${stinger.ui.search_select("zone", "Time zone", zones(), s.zone, { v => click(.Zone { to: v.clone() }) })}
+        ${stinger.ui.area("Note", named("note"), s.note, "", on: .Some(stinger.page.input({ text => Msg.Note { text: text.clone() } })))}
+        ${stinger.ui.field("Not for you", named("old").set("value", "Cannot be changed").flag("disabled"), "")}
+        <div class="actions">${stinger.ui.submit("Save", busy: s.saving)}${html.when(s.saving) { stinger.ui.button("Stop", click(.Saved), look: .Quiet) }}</div>
+        </form>
+        """
+    let wrong = stinger.http.Problem { status: 422, code: "validation_failed", title: "Unprocessable", detail: "Some fields are not valid.", errors: [.{ field: "owner", message: "must be a member of the team" }] }
+    let search = stinger.ui.field("Search jobs", named("search").set("type", "search").set("placeholder", "Search jobs"), "", hide_label: true, before: stinger.ui.icon(.Search), after: stinger.ui.keys(["/"]))
+    stinger.ui.card(html"<div class=\"stack\">$search${stinger.ui.form_problem(wrong, ["title"])}$form</div>", title: "Fields", text: "A form of the page: every key is a message.")
+}
+
+fn plain_form() -> html.Html {
+    let form = html"""
+        <form class="stack" method="post" action="/sent">
+        ${stinger.ui.field("Email", named("email").set("type", "email").set("autocomplete", "email").set("value", "ada@"), "must be an email address")}
+        ${stinger.ui.check_field("Stay signed in", named("stay"), true, "", about: "On this computer only.")}
+        ${stinger.ui.toggle_field("Send me news", named("news"), false, "")}
+        ${stinger.ui.radio_field("Plan", "plan", [("free", "Free"), ("team", "Team"), ("big", "Company")], "team", "")}
+        <div>${stinger.ui.submit("Send", look: .Outline)}</div>
+        </form>
+        """
+    stinger.ui.card(form, title: "A plain form", text: "The browser sends it by itself, also without scripts.")
+}
+
+fn choices(s: Gallery) -> html.Html {
+    let content = html"""
+        <div class="stack">
+        ${stinger.ui.checkbox("Water the plants", s.done, click(.Done))}
+        ${stinger.ui.checkbox("Nobody may change this", true, click(.Done), disabled: true)}
+        ${stinger.ui.toggle("Tell me when a job fails", s.alerts, click(.Alerts))}
+        ${stinger.ui.radios("Send a summary", [("day", "Every day"), ("week", "Every week"), ("never", "Never")], s.rhythm, { v => click(.Rhythm { to: v.clone() }) })}
+        ${stinger.ui.toggle_group("View", [("list", "List"), ("board", "Board"), ("calendar", "Calendar")], s.view, { v => click(.View { to: v.clone() }) })}
+        ${stinger.ui.tabs("job", "Job", [("runs", "Runs"), ("log", "Log"), ("settings", "Settings")], s.tab, { v => click(.Tab { to: v.clone() }) }, html"<p>This is the tab ${stinger.ui.code(s.tab)}.</p>")}
+        ${stinger.ui.collapsible("More about this", html"<p>It opens without scripts too.</p>")}
+        </div>
+        """
+    stinger.ui.card(content, title: "Choices")
+}
+
+fn data(s: Gallery) -> html.Html {
+    let tiles = stinger.ui.stats([
+        stinger.ui.stat("Jobs", "1,204", icon: .Clock, text: "12 more than yesterday"),
+        stinger.ui.stat_filter("Running", "18", s.filter == "running", click(.Filter { to: "running" }), tone: .Info),
+        stinger.ui.stat_filter("Failed", "3", s.filter == "failed", click(.Filter { to: "failed" }), tone: .Danger),
+        stinger.ui.stat("Success", "99.2 %", tone: .Success),
+    ])
+    let facts = stinger.ui.facts([("Queue", html"mail"), ("Owner", html"Ada Lovelace"), ("Started", stinger.ui.meta("Today, 14:02")), ("ID", stinger.ui.code("job_01HZX3"))])
+    let list = stinger.ui.list("People", [
+        stinger.ui.list_row("a", stinger.ui.item("Ada Lovelace", text: "ada@example.com", start: stinger.ui.icon(.User), end: stinger.ui.badge("Owner"))),
+        stinger.ui.list_row("g", stinger.ui.item("Grace Hopper", text: "grace@example.com", start: stinger.ui.icon(.User), end: stinger.ui.button("Remove", did("Remove"), look: .Quiet, size: .Small), href: "#fields")),
+        stinger.ui.list_row("b", stinger.ui.item("Being removed", start: stinger.ui.icon(.User)), busy: true),
+    ])
+    html"""
+        ${stinger.ui.card(tiles, title: "Numbers", flush: true)}
+        ${stinger.ui.card(facts, title: "Facts", footer: stinger.ui.meta("Read a moment ago"))}
+        ${stinger.ui.card(list, title: "List", flush: true, actions: stinger.ui.button("Invite", did("Invite"), size: .Small, look: .Outline, icon: .Plus))}
+        """
+}
+
+fn loads(s: Gallery) -> html.Html {
+    let states = html"${[stinger.ui.button(label, click(.Show { what: what.clone() }), look: .Outline, size: .Small) for (what, label) in [("loading", "Loading"), ("failed", "Failed"), ("empty", "Empty"), ("old", "Old"), ("ready", "Ready")]]}"
+    let content = stinger.ui.loaded_list(s.jobs, "the jobs", stinger.ui.empty("No jobs yet", "A job appears here when it is started.", actions: stinger.ui.button("Start one", click(.Show { what: "ready" }), size: .Small)),
+        loading: stinger.ui.skeleton_table(4, 4), retry: click(.Reload)) { jobs => table_of(jobs) }
+    html"""
+        ${stinger.ui.card(content, title: "Loaded data", flush: true, actions: states)}
+        ${stinger.ui.pagination_here(s.page, 9, { n => click(.Page { n }) })}
+        ${stinger.ui.pagination(1, 3, { n => "?page=$n" })}
+        ${[ask_delete(j) for j in first_jobs()]}
+        """
+}
+
+fn table_of(jobs: [Job]) -> html.Html {
+    stinger.ui.table("Jobs", [.{ label: "Name" }, .{ label: "State" }, .{ label: "Runs", right: true }, .{ label: "Actions", right: true, hide_label: true }],
+        [stinger.ui.row(j.id, [html"${j.name}", stinger.ui.status(j.state), html"${j.runs}", actions(j)]) for j in jobs])
+}
+
+fn actions(j: Job) -> html.Html {
+    stinger.ui.menu("job-${j.id}", "Actions for ${j.name}", [
+        stinger.ui.menu_item("Retry", did("Retry ${j.name}"), icon: .Refresh, keys: "⌘R"),
+        stinger.ui.menu_item("Rename", click(.Edit { open: true }), icon: .Edit),
+        stinger.ui.menu_item("Stop", did("Stop"), icon: .Stop, disabled: true),
+        stinger.ui.menu_line(),
+        stinger.ui.menu_heading("Alerts"),
+        stinger.ui.menu_item("When it fails", did("When it fails"), checked: .Some(true)),
+        stinger.ui.menu_item("When it is slow", did("When it is slow"), checked: .Some(false)),
+        stinger.ui.menu_line(),
+        stinger.ui.menu_link("Open the queue", "#fields", icon: .External),
+        stinger.ui.menu_item("Delete…", stinger.ui.opens("delete-${j.id}"), icon: .Trash, danger: true),
+    ], look: .Quiet, size: .Small, icon: .More, icon_only: true)
+}
+
+fn ask_delete(j: Job) -> html.Html {
+    stinger.ui.confirm("delete-${j.id}", "Delete this job?", "Delete job", click(.Delete { id: j.id.clone() }), danger: true, text: "“${j.name}” and its ${j.runs} runs are gone for good.")
+}
+
+fn waits() -> html.Html {
+    let parts = html"""
+        <div class="stack">${stinger.ui.spinner("Counting…")}
+        ${stinger.ui.progress("Uploading", .Some(62))}
+        ${stinger.ui.progress("Preparing", .None)}
+        ${stinger.ui.skeleton_list(2)}
+        ${stinger.ui.skeleton_card(3)}</div>
+        """
+    stinger.ui.card(parts, title: "Waiting")
+}
+
+fn floats(s: Gallery) -> html.Html {
+    let rename = stinger.ui.dialog("rename", "Rename the job", html"""
+        <form class="stack" id="rename-form" ${stinger.page.submit(Msg.Rename)}>${stinger.ui.field("Name", named("name").set("value", s.draft), "", on: .Some(stinger.page.input({ text => Msg.Draft { text: text.clone() } })))}</form>
+        """, open: s.editing, close: .Some(click(.Edit { open: false })), keep: true,
+        footer: html"${stinger.ui.button("Cancel", click(.Edit { open: false }), look: .Outline)}${stinger.ui.submit("Rename", more: html.Attrs.new().set("form", "rename-form"))}")
+    let about = stinger.ui.dialog("about", "About this job", html"${[html"<p>Line $n of a text that is long enough to scroll on a small screen.</p>" for n in 1..=20]}", text: "It opens and closes without the page.", footer: stinger.ui.button("Close", stinger.ui.closes("about")))
+    let area = stinger.ui.context_menu("area", "Actions for the area", [
+        stinger.ui.menu_item("Copy", did("Copy"), icon: .Copy), stinger.ui.menu_item("Archive", did("Archive"), icon: .Archive),
+    ], html"<button type=\"button\" class=\"button soft\">Right click, or Shift+F10</button>")
+    let parts = rows([
+        html"""
+            ${stinger.ui.button("About", stinger.ui.opens("about"), look: .Outline)} ${stinger.ui.button("Rename", click(.Edit { open: true }), look: .Outline)}
+            ${stinger.ui.button("Delete", stinger.ui.opens("delete-7"), look: .Danger)} $area
+            """,
+        html"""
+            ${stinger.ui.button("Good news", click(.Say { tone: .Success }), look: .Outline)} ${stinger.ui.button("Bad news", click(.Say { tone: .Danger }), look: .Outline)}
+            """,
+        html"<p role=\"status\">Last action: <span id=\"last\">${s.last}</span></p>",
+    ])
+    html"${stinger.ui.card(parts, title: "Over the page")}$rename$about"
+}
+
+fn zones() -> Vec<stinger.ui.Found> {
+    [
+        .{ value: "Europe/Berlin", label: "Berlin", about: "UTC+1", group: "Europe", words: "germany" },
+        .{ value: "Europe/London", label: "London", about: "UTC", group: "Europe", words: "uk england" },
+        .{ value: "Europe/Athens", label: "Athens", about: "UTC+2", group: "Europe", words: "greece" },
+        .{ value: "Asia/Kolkata", label: "Kolkata", about: "UTC+5:30", group: "Asia", words: "india" },
+        .{ value: "Asia/Tokyo", label: "Tokyo", about: "UTC+9", group: "Asia", words: "japan" },
+        .{ value: "America/New_York", label: "New York", about: "UTC-5", group: "America", words: "usa" },
+        .{ value: "America/Sao_Paulo", label: "São Paulo", about: "UTC-3", group: "America", words: "brazil" },
+    ]
+}
