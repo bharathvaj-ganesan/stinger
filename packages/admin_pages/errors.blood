@@ -13,6 +13,8 @@ pub struct ErrorsPage {
     filters: ErrorFilters = .{},
     search: str = "",
     asked: u64 = 0, answered: u64 = 0,
+    /// The filters have changed since the last list.
+    changed: bool = false,
 }
 
 @derive(std.Json)
@@ -22,6 +24,7 @@ pub enum ErrorsPage.Msg {
 }
 
 fn ErrorsPage.on(mut s: ErrorsPage, move msg: ErrorsPage.Msg, mut cmds: stinger.page.Commands<ErrorsPage.Msg>) {
+    let before = s.filters.clone()
     match move msg {
         .Search { text } => { s.search = text; return },
         .Find => { s.filters.q = s.search.trim(); s.filters.after = "" },
@@ -29,12 +32,13 @@ fn ErrorsPage.on(mut s: ErrorsPage, move msg: ErrorsPage.Msg, mut cmds: stinger.
         .After { mark } => s.filters.after = mark,
         .Clear => { s.search = ""; s.filters = .{} },
         .Reload => {},
-        .Listed { asked, reply } => { if asked == s.asked { s.answered = asked; s.errors.take(reply.result()) }; return },
+        .Listed { asked, reply } => { if asked == s.asked { s.answered = asked; take_list(mut s.errors, mut s.changed, reply.result()) }; return },
     }
     s.asked += 1
     s.errors.ask()
     let asked = s.asked
     let f = s.filters.clone()
+    if before != f { s.changed = true }
     cmds.address(stinger.page.address("$BASE/errors", f))
     cmds.call(ADMIN.errors(some(f.state), some(f.q), some(f.after)), { move reply => ErrorsPage.Msg.Listed { asked, reply } })
 }

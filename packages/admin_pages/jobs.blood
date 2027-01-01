@@ -31,6 +31,8 @@ pub struct JobsPage {
     chosen: Vec<str> = [],
     /// Tells the answer to the last question from those to earlier ones.
     asked: u64 = 0, answered: u64 = 0,
+    /// The filters have changed since the last list.
+    changed: bool = false,
     sure: Option<Sure> = .None,
     order: OrderForm = .{},
     doing: stinger.shell.Doing = stinger.shell.Doing.none(),
@@ -76,7 +78,7 @@ fn JobsPage.on(mut s: JobsPage, move msg: JobsPage.Msg, mut cmds: stinger.page.C
         // Only the answer to the last question counts: an earlier one may come later.
         .Listed { asked, reply } => if asked == s.asked {
             s.answered = asked
-            s.jobs.take(reply.result())
+            take_list(mut s.jobs, mut s.changed, reply.result())
             let shown: Vec<str> = [j.id.clone() for j in jobs_of(s)]
             s.chosen.retain({ id => shown.contains(id) })
         },
@@ -127,6 +129,7 @@ priv fn filter(mut s: JobsPage, move to: JobFilters, mut cmds: stinger.page.Comm
 
 priv fn go(mut s: JobsPage, mut cmds: stinger.page.Commands<JobsPage.Msg>) {
     s.chosen = []
+    s.changed = true
     cmds.address(stinger.page.address("$BASE/jobs", s.filters))
     load(mut s, mut cmds)
 }

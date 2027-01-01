@@ -63,6 +63,10 @@ test "a failed load is no empty list, and a failed reload keeps what was there" 
     s = jobs_page([job("1", .Failed)])
     JobsPage.on(mut s, .Listed { asked: 0, reply: stinger.page.Reply.failed(offline()) }, mut cmds)
     assert html_of(s).contains("Could not refresh the jobs") && html_of(s).contains("href=\"/admin/jobs/1\"")
+    // Under another filter the old list would be wrong.
+    JobsPage.on(mut s, .From { to: "20270101" }, mut cmds)
+    JobsPage.on(mut s, .Listed { asked: 1, reply: stinger.page.Reply.failed(invalid("from", "must be a time")) }, mut cmds)
+    assert html_of(s).contains("Could not load the jobs") && html_of(s).contains("From must be a time.") && !html_of(s).contains("href=\"/admin/jobs/1\"")
 }
 
 test "only jobs whose state allows it run again, and the answer says for each" {

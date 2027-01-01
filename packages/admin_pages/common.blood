@@ -56,3 +56,17 @@ fn pairs(all: [stinger.log.Pair]) -> html.Html {
 
 /// JSON to read.
 fn json_block(label: str, value: std.json.Value) -> html.Html { stinger.ui.code_block(label, std.json.encode_pretty(value)) }
+
+/// Takes the answer to a list. What was there stays after a failure only while the filters are the same:
+/// under others it would be wrong.
+fn take_list<T: std.Storable>(mut list: stinger.ui.Loaded<T>, mut changed: bool, move answer: Result<T, stinger.http.Problem>) {
+    match move answer {
+        .Ok(value) => { changed = false; list = stinger.ui.Loaded.ready(move value) },
+        .Err(p) => {
+            if changed { list = .Loading }
+            // A filter that the server does not take is best explained in its words.
+            if !p.errors.is_empty() { p.detail = stinger.ui.sentence("${p.errors[0].field} ${p.errors[0].message}") }
+            list.take(.Err(p))
+        },
+    }
+}

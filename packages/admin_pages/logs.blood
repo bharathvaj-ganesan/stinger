@@ -10,6 +10,8 @@ pub struct LogsPage {
     filters: LogFilters = .{},
     search: str = "", request: str = "",
     asked: u64 = 0, answered: u64 = 0,
+    /// The filters have changed since the last list.
+    changed: bool = false,
 }
 
 @derive(std.Json)
@@ -19,6 +21,7 @@ pub enum LogsPage.Msg {
 }
 
 fn LogsPage.on(mut s: LogsPage, move msg: LogsPage.Msg, mut cmds: stinger.page.Commands<LogsPage.Msg>) {
+    let before = s.filters.clone()
     match move msg {
         .Search { text } => { s.search = text; return },
         .Request { text } => { s.request = text; return },
@@ -27,12 +30,13 @@ fn LogsPage.on(mut s: LogsPage, move msg: LogsPage.Msg, mut cmds: stinger.page.C
         .After { mark } => s.filters.after = mark,
         .Clear => { s.search = ""; s.request = ""; s.filters = .{} },
         .Reload => {},
-        .Listed { asked, reply } => { if asked == s.asked { s.answered = asked; s.lines.take(reply.result()) }; return },
+        .Listed { asked, reply } => { if asked == s.asked { s.answered = asked; take_list(mut s.lines, mut s.changed, reply.result()) }; return },
     }
     s.asked += 1
     s.lines.ask()
     let asked = s.asked
     let f = s.filters.clone()
+    if before != f { s.changed = true }
     cmds.address(stinger.page.address("$BASE/logs", f))
     cmds.call(ADMIN.logs(some(f.level), some(f.q), some(f.request_id), some(f.after)), { move reply => LogsPage.Msg.Listed { asked, reply } })
 }
