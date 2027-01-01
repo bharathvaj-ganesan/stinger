@@ -165,7 +165,7 @@ fn authorization_refuses() needs { http.App } fails { std.json.Bad, mcp.oauth.Er
         "/oauth/authorize?client_id=$client", "/oauth/authorize?client_id=$client&client_id=$client",
     ] { assert open_page(target).starts_with("/connect?error=") }
 
-    // Other errors go back to the client, with its state and the issuer.
+    // Nor for any other error, as anybody can register any address. The browser stays here.
     let good = ask_url(client, "https://site.example/back", challenge)?
     for (from, to, error) in [
         ("response_type=code", "response_type=token", "unsupported_response_type"),
@@ -177,11 +177,7 @@ fn authorization_refuses() needs { http.App } fails { std.json.Bad, mcp.oauth.Er
         ("resource=", "resource=https%3A%2F%2Fevil.example&x=", "invalid_target"),
     ] {
         assert good.contains(from)
-        let back = open_page(good.replace(from, to))
-        assert back.starts_with("https://site.example/back?")
-        assert param_of(back, "error") == error
-        assert param_of(back, "state") == "s t&a=te"
-        assert param_of(back, "iss") == ORIGIN
+        assert open_page(good.replace(from, to)).starts_with("/connect?error=$error&")
     }
 }
 

@@ -91,14 +91,15 @@ priv fn is_secret_word(word: str) -> bool {
 }
 
 /// How tokens of well-known services begin.
-priv const PREFIXES: [str; 23] = [
+priv const PREFIXES: [str; 28] = [
+    "stinger_sk_", "stinger_at_", "stinger_rt_", "stinger_ac_", "stinger_cs_",
     "sk-", "sk_live_", "sk_test_", "rk_live_", "rk_test_", "whsec_", "re_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
     "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "AKIA", "ASIA", "AIza", "npm_",
 ]
 
 /// `text` without the secrets that can be told by their shape: bearer and basic credentials, JSON web
 /// tokens, keys of well-known services, private keys, the password in a URL, and what follows a
-/// secret's name as `name=value` or `"name": "value"`. Any other secret stays, so log it under a name
+/// secret's name as `name=value`, `name: value` or `"name": "value"`. Any other secret stays, so log it under a name
 /// that says what it is.
 pub fn redact(text: str) -> str {
     let b: [u8] = text
@@ -144,6 +145,11 @@ priv fn secret_at(b: [u8], at: u64) -> (u64, u64) {
         for i in at..stop { if b[i] == '.' { dots += 1 } }
         if dots >= 2 { return (at, stop) }
     }
+    // A refresh token of Stinger has a dot in the middle.
+    if starts(b, at, "stinger_rt_") {
+        let stop = run(b, at, is_jwt)
+        if looks_random(b, at + 11, stop, 16) { return (at, stop) }
+    }
     for p in PREFIXES {
         if starts(b, at, p) && looks_random(b, at + p.len(), end, 16) { return (at, end) }
     }
@@ -151,8 +157,43 @@ priv fn secret_at(b: [u8], at: u64) -> (u64, u64) {
     if is_secret_name(name) {
         let (from, to) = assigned(b, end)
         if to > from { return (from, to) }
+        let (begin, stop) = labelled(b, end, name)
+        if stop > begin { return (begin, stop) }
+    }
+    // What signs somebody in or sets an app up, under names that mostly mean something else.
+    if end < b.len() && b[end] == '=' && !starts(b, end + 1, REDACTED) {
+        let in_query = at > 0 && (b[at - 1] == '?' || b[at - 1] == '&') && (name == "code" || name == "code_verifier")
+        let is_session = std.text.lower(name).ends_with("session")
+        let seen = glimpse(b, end + 1)
+        if in_query && looks_random(b, end + 1, seen, 8) || is_session && looks_random(b, end + 1, seen, 16) { return (end + 1, run(b, end + 1, is_unquoted)) }
     }
     (at, at)
+}
+
+/// The value in `name: value`, as people and HTTP write it. A credential may have spaces in it, so
+/// all of its line goes. Words such as `token` also stand before a colon in ordinary sentences, so
+/// what follows them has to look like a secret.
+priv fn labelled(b: [u8], end: u64, name: str) -> (u64, u64) {
+    let none = (end, end)
+    if end >= b.len() || b[end] != ':' { return none }
+    let at = run(b, end + 1, { c => c == ' ' })
+    if at >= b.len() || starts(b, at, REDACTED) { return none }
+    let lower = std.text.lower(name)
+    if lower.contains("cookie") || lower.contains("authorization") {
+        // `Bearer` and `Basic` stay readable, and what follows them goes by itself.
+        if after_scheme(b, at, run(b, at, is_word)) > 0 { return none }
+        return (at, run(b, at, { c => c != '\r' && c != '\n' && c != '"' }))
+    }
+    let surely = for part in SECRET_PARTS { if lower.replace("_", "").replace("-", "").contains(part) { break true } } else { false }
+    if surely || looks_random(b, at, glimpse(b, at), 4) { (at, run(b, at, is_unquoted)) } else { none }
+}
+
+/// Where the value from `at` ends, as far as it takes to judge it. A search to its end that leads to
+/// nothing could be repeated for every word in it.
+priv fn glimpse(b: [u8], at: u64) -> u64 {
+    let end = at
+    while end < b.len() && end < at + 256 && is_unquoted(b[end]) { end += 1 }
+    end
 }
 
 priv fn starts(b: [u8], at: u64, what: str) -> bool {
