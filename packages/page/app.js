@@ -95,7 +95,7 @@ function ask(part, turn) {
   show(part, answer)
   for (const call of answer.calls) request(part, call)
   for (const news of answer.news) tell(news)
-  if (answer.address) history.replaceState(history.state, '', answer.address)
+  if (answer.address) { history.replaceState(history.state, '', answer.address); shown = here() }
   if (answer.leave) location.assign(answer.leave)
   else if (answer.visit) visit(answer.visit, true)
 }
@@ -181,10 +181,10 @@ function children(parent, source) {
   while (at) { const rest = at.nextSibling; at.remove(); at = rest }
 }
 
-/** Writes moments in the language and the time zone of the person. */
+/** Writes the moments that ask for it in the language and the time zone of the person. */
 const moment = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 function localize() {
-  for (const time of document.querySelectorAll('time[datetime]')) {
+  for (const time of document.querySelectorAll('time[data-local]')) {
     const date = new Date(time.dateTime)
     if (!isNaN(date)) time.textContent = moment.format(date)
   }
@@ -296,6 +296,8 @@ function listen() {
 
 history.scrollRestoration = 'manual'
 let visits = 0
+const here = () => location.pathname + location.search
+let shown = here()
 
 async function visit(url, forward) {
   const mine = ++visits
@@ -314,6 +316,7 @@ async function visit(url, forward) {
     history.replaceState({ scroll: scrollY }, '')
     history.pushState(null, '', response.url + new URL(url, location).hash)
   }
+  shown = here()
   document.title = next.title
   document.body.replaceWith(next.body)
   scrollTo(0, forward ? 0 : history.state?.scroll ?? 0)
@@ -324,7 +327,8 @@ async function visit(url, forward) {
 // A part for later is likely wanted soon when somebody points at what opens it.
 for (const type of ['pointerover', 'focusin']) addEventListener(type, event => { const to = closest(event, 'data-to'); if (to) program(partNamed(to.dataset.to)?.element.dataset.wasm) })
 
-addEventListener('popstate', () => visit(location.href, false))
+// A link to a part of the page, such as the one that skips to its content, comes here too.
+addEventListener('popstate', () => { if (here() !== shown) visit(location.href, false) })
 
 /* Rebuilds of `stinger dev` */
 

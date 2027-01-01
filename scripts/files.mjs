@@ -70,6 +70,7 @@ try {
     for (const n of ['budget-2027.csv', 'notes.txt', 'A very long name that goes on and on until it does not fit on one line of a phone.pdf']) assert.equal(await put('', n, `'x'.repeat(${n.length * 977})`, n.endsWith('txt') ? 'text/plain' : ''), 200)
     await t.open('/files'); await t.ready()
     await shot('list-light')
+    assert.ok(await t.run(`(e => e.textContent.includes(e.dateTime.slice(11, 16)))(document.querySelector('tbody time'))`), 'the column says UTC')
     await t.look(1200, 'dark'); await shot('list-dark')
     await t.look(390, 'dark'); await shot('phone-dark')
     await t.look(390, 'light'); await shot('phone-light')

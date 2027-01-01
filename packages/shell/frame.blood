@@ -76,5 +76,5 @@ priv fn person() -> Person needs { sql.Db, stinger.http.Current } fails { http.A
 
 /// A moment in the words and the time zone of the person, which `app.js` knows. Without scripts it is
 /// the day.
-pub fn time(text: str) -> html.Html { html"<time datetime=\"$text\">${if text.len() > 10 { text[0..10].clone() } else { text.clone() }}</time>" }
+pub fn time(text: str) -> html.Html { html"<time datetime=\"$text\" data-local>${if text.len() > 10 { text[0..10].clone() } else { text.clone() }}</time>" }
 

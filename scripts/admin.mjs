@@ -19,9 +19,8 @@ try {
   /** Presses a button by its name, with a real click. */
   const press = async name => {
     await t.until(`!!${button(name)}`, `the button ${name}`)
-    await t.run(`${button(name)}.setAttribute('data-press-me', '')`)
-    await t.click('[data-press-me]')
-    await t.run(`document.querySelector('[data-press-me]')?.removeAttribute('data-press-me')`)
+    // In one turn: the page may draw itself again at any time.
+    await t.clickOn(button(name))
   }
   const fill = async (selector, value) => { await t.click(selector); await t.run(`document.activeElement.select()`); value ? await t.type(value) : await t.press('Backspace', 'Backspace', 8) }
   const choose = (selector, value) => t.run(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input', { bubbles: true })) })()`)
@@ -275,7 +274,7 @@ try {
     await bob.shot('refused')
     for (const path of [...PAGES, failed, '/admin/errors/x']) assert.equal(await bob.run(`fetch(${JSON.stringify(path)}).then(r => r.status)`), 404, path)
     for (const path of ['overview', 'system', 'errors', 'logs', 'jobs', 'jobs/stats', 'jobs/schedules', 'settings']) assert.equal(await bob.run(`fetch('/admin/api/${path}').then(r => r.status)`), 403, path)
-    for (const [method, path] of [['DELETE', 'jobs/state/failed'], ['PUT', 'settings/mail.works'], ['POST', 'jobs/rerun']]) assert.equal(await bob.run(`fetch('/admin/api/${path}', { method: '${method}', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.status)`), 403, path)
+    for (const [method, path] of [['DELETE', 'jobs/state/failed'], ['PUT', 'settings/mail.works'], ['POST', 'jobs/rerun']]) assert.equal(await bob.run(`fetch('/admin/api/${path}', { method: '${method}', headers: { 'Content-Type': 'application/json' }, ${method === 'DELETE' ? '' : "body: '{}'"} }).then(r => r.status)`), 403, path)
   })
 
   await step('only /admin loads its program', async () => {
