@@ -1,0 +1,255 @@
+/// Things that only a real workerd can answer. Each tries something and says what came out.
+namespace stinger.workers_trial
+
+@derive(http.Api, stinger.http.Declared)
+service Probe {
+    @http.get(path: "/values") @stinger.http.public
+    fn values() -> str fails { http.Answered }
+    @http.get(path: "/transactions") @stinger.http.public
+    fn transactions() -> str fails { http.Answered }
+    @http.post(path: "/trap") @stinger.http.public
+    fn trap() -> str fails { http.Answered }
+    @http.get(path: "/count") @stinger.http.public
+    fn count() -> i64 fails { http.Answered }
+    /// Keeps a transaction open while it waits.
+    @http.post(path: "/hold") @stinger.http.public
+    @http.query_params(ms, id)
+    fn hold(ms: u64, id: i64) -> str fails { http.Answered }
+    @http.get(path: "/wait") @stinger.http.public
+    @http.query_params(ms)
+    fn wait(ms: u64) -> u64
+    @http.get(path: "/crypto") @stinger.http.public
+    fn crypto() -> str
+    @http.post(path: "/argon2") @stinger.http.public
+    fn argon2() -> str
+    @http.get(path: "/fetch") @stinger.http.public
+    @http.query_params(url)
+    fn fetch(url: str) -> str
+    @http.get(path: "/bucket") @stinger.http.public
+    fn bucket() -> str
+    @http.get(path: "/limit") @stinger.http.public
+    fn limit() -> str
+    @http.get(path: "/big") @stinger.http.public
+    @http.query_params(bytes)
+    fn big(bytes: u64) -> str
+    @http.post(path: "/echo", max_body: 3_000_000) @stinger.http.public
+    @http.raw_body(body)
+    fn echo(body: Vec<u8>) -> u64
+    @http.post(path: "/chore", status: 202) @stinger.http.public
+    @http.query_params(text)
+    fn chore(text: str) -> str fails { http.Answered }
+    @http.get(path: "/env") @stinger.http.public
+    fn env() -> str
+}
+
+layer Probe.Live: Probe
+    needs { stinger.http.Current, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.Log, crypto.Crypto, http.Client, stinger.workers.Bucket, stinger.workers.Limiter, stinger.jobs.Wake } {
+    fn values() -> str fails { http.Answered } { stinger.http.db(try values_probe())? }
+    fn transactions() -> str fails { http.Answered } { stinger.http.db(try transactions_probe())? }
+    fn trap() -> str fails { http.Answered } {
+        let _ = stinger.http.db(try sql.Db.begin(.Immediate))?
+        let none: Vec<u64> = []
+        "${none[std.sys.Clock.now()]}"
+    }
+    fn count() -> i64 fails { http.Answered } { stinger.http.db(try sql.scalar<i64>("SELECT count(*) FROM probes", []))? }
+    fn hold(ms: u64, id: i64) -> str fails { http.Answered } {
+        stinger.http.db(try hold_open(ms, id))?
+        "held"
+    }
+    fn wait(ms: u64) -> u64 {
+        let from = std.sys.Clock.now()
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        (std.sys.Clock.now() - from) / 1_000_000
+    }
+    fn crypto() -> str { match try crypto_probe() { .Ok(t) => t, .Err(e) => "$e" } }
+    fn argon2() -> str {
+        match try crypto.argon2.hash("correct horse", b"0123456789abcdef", .{ mem_kib: 19456, iterations: 2, parallelism: 1 }, 32) { .Ok(h) => std.enc.hex_str(h), .Err(e) => "$e" }
+    }
+    fn fetch(url: str) -> str { fetch_probe(url) }
+    fn bucket() -> str { match try bucket_probe() { .Ok(t) => t, .Err(e) => "$e" } }
+    fn limit() -> str { "${stinger.workers.Limiter.hit("LIMIT", "a")} ${stinger.workers.Limiter.hit("LIMIT", "a")} ${stinger.workers.Limiter.hit("LIMIT", "a")} ${stinger.workers.Limiter.hit("NONE", "a")}" }
+    fn big(bytes: u64) -> str { "x".repeat(bytes) }
+    fn echo(body: Vec<u8>) -> u64 { let sum = 0u64; for b in body { sum += b.to_u64() }; sum }
+    fn chore(text: str) -> str fails { http.Answered } { stinger.http.db(try Chores.Jobs.remember(Chore { text: text.clone() }, .{}))? }
+    fn env() -> str { "${std.sys.Env.var("GREETING") ?? "unset"} ${std.sys.Env.var("BUCKET") ?? "unset"} ${std.sys.Env.var("toString") ?? "unset"}" }
+}
+
+fn hold_open(ms: u64, id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        let _ = tx.exec(sql"INSERT INTO probes (id) VALUES ($id)")?
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    })?
+}
+
+@derive(sql.Row, Eq, Show)
+struct Value { id: i64, n: Option<i64>, t: Option<str>, r: Option<f64>, b: Option<Vec<u8>> }
+
+@derive(Copy, sql.Row)
+struct More { more: i64 }
+
+/// Writes and reads what a JavaScript number cannot hold.
+fn values_probe() -> str needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM probes", [])?
+    let bytes: Vec<u8> = [0, 255, 7]
+    let wrong: Vec<str> = []
+    for n in [0i64, -1, 5, 9_007_199_254_740_993, -9_007_199_254_740_993, std.i64.MAX, std.i64.MIN] {
+        let v = sql"INSERT INTO probes (id, n, t, r, b) VALUES ($n, $n, $n, ${3.0f64}, $bytes) RETURNING id, n, t, r, b".returning_one<Value>()?
+        if v != (Value { id: n, n: .Some(n), t: .Some("$n"), r: .Some(3.0), b: .Some(bytes.clone()) }) { wrong.push("$v") }
+        if sql"SELECT id, n, t, r, b FROM probes WHERE n = $n AND t = ${"$n"}".query_one<Value>()? != v { wrong.push("read $n") }
+    }
+    let ids = sql.column<i64>(sql"SELECT id FROM probes ORDER BY id DESC LIMIT ${3i64}")?
+    if ids != [std.i64.MAX, 9_007_199_254_740_993, 5] { wrong.push("order $ids") }
+    let changed = sql.exec("UPDATE probes SET t = 'i5', b = NULL, r = 0.1 WHERE n > 0", [])?
+    if changed != 3 { wrong.push("changed $changed") }
+    let v = sql"SELECT id, n, t, r, b FROM probes WHERE id = ${5i64}".query_one<Value>()?
+    if v != (Value { id: 5, n: .Some(5), t: .Some("i5"), r: .Some(0.1), b: .None }) { wrong.push("$v") }
+    if sql.query_opt<Value>("SELECT id, n, t, r, b FROM probes WHERE id = 17", [])? is .Some { wrong.push("17") }
+    let odd = "tab\té\0🙂'\""
+    if sql"SELECT $odd".scalar<str>()? != odd { wrong.push("text") }
+    if sql"WITH a (x) AS (SELECT ${7i64}) SELECT x + ${1i64} FROM a; -- done".scalar<i64>()? != 8 { wrong.push("with") }
+    if sql"UPDATE probes SET n = n WHERE id = ${5i64} RETURNING n + ${2i64} AS more".returning_one<More>()?.more != 7 { wrong.push("a parameter in RETURNING") }
+    sql.exec_script("CREATE TRIGGER IF NOT EXISTS twice AFTER INSERT ON probes WHEN new.id = 77 BEGIN UPDATE probes SET t = 'a;b' WHERE id = 77; UPDATE probes SET n = 1 WHERE id = 77; END;")?
+    let _ = sql.exec("DROP TRIGGER twice", [])?
+    let _ = sql.exec("CREATE TRIGGER twice AFTER INSERT ON probes WHEN new.id = 77 BEGIN UPDATE probes SET t = 'a;b' WHERE id = 77; UPDATE probes SET n = 1 WHERE id = 77; END", [])?
+    add(77)?
+    if sql.scalar<str>("SELECT t FROM probes WHERE id = 77", [])? != "a;b" { wrong.push("trigger") }
+    let _ = sql.exec("DROP TRIGGER twice", [])?
+    for (s, e) in [
+        ("INSERT INTO probes (id) VALUES (5)", sql.Error.UniqueViolation), ("INSERT INTO children VALUES (1, 999)", .ForeignKeyViolation), ("INSERT INTO children VALUES (1, NULL)", .Constraint),
+        ("SELEC 1", .Syntax { at: 0 }), ("SELECT * FROM nowhere", .Usage), ("UPDATE nowhere SET a = 1", .Usage),
+    ] {
+        let got = if s.starts_with("SELECT") { match try sql.query_as<Value>(s, []) { .Ok(_) => "fine", .Err(g) => "$g" } } else { match try sql.exec(s, []) { .Ok(_) => "fine", .Err(g) => "$g" } }
+        if got != "$e" { wrong.push("$s: $got") }
+    }
+    if wrong.is_empty() { "exact" } else { std.text.join(wrong, "; ") }
+}
+
+fn add(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO probes (id) VALUES ($id)".exec()? }
+
+fn nested() needs { sql.Db } fails { sql.Error } {
+    add(2)?
+    let _ = try sql.savepoint() { add(3)?; fail sql.Error.Usage }
+    sql.savepoint() { add(4)? }?
+    // A statement that fails undoes only itself.
+    let _ = try add(2)
+    let _ = try sql.savepoint() {
+        sql.savepoint() { add(5)? }?
+        add(6)?
+        fail sql.Error.Usage
+    }
+}
+
+fn whole(fails: bool) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        let _ = tx.exec(sql"INSERT INTO probes (id) VALUES (1)")?
+        provide { sql.InTx(tx.id()) } { nested()? }
+        if fails { fail sql.Error.Usage }
+    })?
+}
+
+fn transactions_probe() -> str needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM probes", [])?
+    let _ = try whole(true)
+    let after_failure = sql.scalar<i64>("SELECT count(*) FROM probes", [])?
+    whole(false)?
+    let ids = sql.column<i64>(sql"SELECT id FROM probes ORDER BY id")?
+    // Inside its own transaction, a statement outside of it would wait for ever.
+    let outside = try sql.tx_write(|mut tx: sql.Tx| -> i64 { sql.exec("DELETE FROM probes", [])? })
+    "$after_failure $ids $outside"
+}
+
+fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+/// Vectors of RFC 4231, RFC 7914, RFC 8032 and RFC 6979, and an RSA key made for this test.
+fn crypto_probe() -> str needs { crypto.Crypto } fails { crypto.Error } {
+    let out: Vec<str> = []
+    let tag = crypto.Crypto.hmac_sha256(b"Jefe", b"what do ya want for nothing?")?
+    if std.enc.hex_str(tag) != "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" { out.push("hmac") }
+    if crypto.Crypto.hmac_sha256(b"", b"")? != std.crypto.hmac_sha256(b"", b"") { out.push("hmac without a key") }
+    if crypto.Crypto.hmac_sha384(b"k", b"d")? != std.crypto.hmac_sha384(b"k", b"d") { out.push("hmac 384") }
+    if crypto.Crypto.hmac_sha512(b"k", b"d")? != std.crypto.hmac_sha512(b"k", b"d") { out.push("hmac 512") }
+    if std.enc.hex_str(std.crypto.sha256(b"abc")) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" { out.push("sha256") }
+    let derived = crypto.pbkdf2.sha256(b"passwd", b"salt", 1, 32)?
+    if std.enc.hex_str(derived) != "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc" { out.push("pbkdf2") }
+    if crypto.pbkdf2.sha256(b"passwd", b"salt", stinger.workers.MAX_PBKDF2, 32)?.len() != 32 { out.push("pbkdf2 at the limit") }
+    if (try crypto.pbkdf2.sha256(b"passwd", b"salt", stinger.workers.MAX_PBKDF2 + 1, 32)) is .Ok(_) { out.push("pbkdf2 over the limit") }
+
+    let ed_key: [u8; 32] = [0; 32]
+    copy(hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"), mut ed_key)
+    let ed_signature: [u8; 64] = [0; 64]
+    copy(hex("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"), mut ed_signature)
+    if !crypto.Crypto.ed25519_verify(ed_key, b"\x72", ed_signature) { out.push("ed25519") }
+    if crypto.Crypto.ed25519_verify(ed_key, b"\x73", ed_signature) { out.push("ed25519 took a wrong message") }
+
+    let p256_key: [u8; 64] = [0; 64]
+    copy(hex("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"), mut p256_key)
+    let p256_signature: [u8; 64] = [0; 64]
+    copy(hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"), mut p256_signature)
+    if !crypto.Crypto.p256_verify(p256_key, b"sample", p256_signature)? { out.push("p256") }
+    if crypto.Crypto.p256_verify(p256_key, b"simple", p256_signature)? { out.push("p256 took a wrong message") }
+    p256_key[5] = 0
+    if (try crypto.Crypto.p256_verify(p256_key, b"sample", p256_signature)) != .Err(crypto.Error.InvalidKey) { out.push("p256 took a point that is not on the curve") }
+
+    let n = hex("ac2243a74f8f102dea9b294f3470452dfa640031747d764cd6503d5d281b1371adf32307adfe473875b169a939a832a796cd4f4d9dcd931511b698e7a4d48e36ffbd4f1eea1b1c0267f9e355db206d06b1491a0f1805eedf54c1e73adf5f71f721a2b76bfd8456ec4683ce5dfd521b98771dc94311c06be5d58b1609f35b9af48f55f0882999125751710ac612c507009be7c4184acb385b2917bcc548b9327ccfcd81df3bfeee96898f9fc3ee589115c723489d90f32c03665c3be8c701358031019184a2529c928878b8f2872170b9b14ed07392a96cfc3cff36b7becd71b4f936cbd8c14f3587106530a57433cc9b8b47ae9a954f1455e61e5fd78ed1aef9")
+    let e = hex("010001")
+    let pkcs = hex("211ca2862b7f4c03121884c43fa6fbd745924d0e807f1bd57e8b241566c8366df8f5390127f03ebbb7e1e04925bbe36fb7da6dacf75afece6301bc701fea9f63b342977203e0d4964e72e2cc9c1ac479df68299ab50c7afc034d40863473f63feee8aff663499c1a01fec4a35b3b9b1ac8e0b078c8dd022a96ff27ec8c40b5c0515b0388ba007c04e68c69491a6a78c2613ab496e543fdabd24ecf8fb3f4f215acaaa22081123624439158759e0dc2812485fb5513a3252238ebe9f0fd7ca91e812cdb7c96850e9225a5cd9c413b078835ff854827844396942da82650fb21cb888f82c3850e2ec0d9a3f056dbf96ad008cb17f64fdcb3198e4ea2df081c4582")
+    let pss = hex("210160737c087aadd04f259a344917f3627281bbe7b821b2a59ee80e493257a82eec5ecfa4a1b6e30dbbb7d9228af216048330572957b58c455fe8fe3c165e7ae949dece47ae7155fad49ad6f50575b235d4b397068e509d587d911596d012826516b681a444bec31df1f928352411f608f036d8a2dac788cf2ee9cb8ed4503cef735c1c9b3d5967be90a086e5f43cf3c95118d2145f2d7416315e78966b331b96d35b8074ae4bfa115bab626d02e4aa1b4f563bf2f4d038f04ab79292294c8c2b047149da8a32af1e41d55844744c2f11ea4cf9a909bacc139f10557649e3db4de36f67f91fff3c8bb517e6cc28c98095ff205dcf8bf04df3c193eab9a9b500")
+    if !crypto.Crypto.rsa_verify(n, e, .Pkcs1v15, .Sha256, b"sample", pkcs)? { out.push("rsa") }
+    if crypto.Crypto.rsa_verify(n, e, .Pkcs1v15, .Sha256, b"simple", pkcs)? { out.push("rsa took a wrong message") }
+    if !crypto.Crypto.rsa_verify(n, e, .Pss, .Sha512, b"sample", pss)? { out.push("rsa pss") }
+    if out.is_empty() { "right" } else { std.text.join(out, "; ") }
+}
+
+fn copy(bytes: [u8], mut out: [u8]) { for i in 0..out.len() { out[i] = bytes[i] } }
+
+/// Status, a header, the bytes of the body, and how reading ended.
+fn fetch_probe(url: str) -> str needs { http.Client } {
+    let req = http.ClientRequest.post(url).with_json_body("{\"a\":1}").with_timeout(http.ClientTimeout { headers_ms: 300, idle_ms: 300, total_ms: 2000 })
+    match try http.Client.execute(req) {
+        .Ok(res) => "${res.status} ${res.header("x-test") ?? "none"} ${std.text.from_utf8_lossy(res.body)}",
+        .Err(e) => e.describe(),
+    }
+}
+
+fn bucket_probe() -> str needs { stinger.workers.Bucket } fails { stinger.workers.BucketFault } {
+    let out: Vec<str> = []
+    let small = stinger.workers.Bucket.begin("a/small.txt", "text/plain")?
+    stinger.workers.Bucket.append(small, b"hello ")?
+    stinger.workers.Bucket.append(small, b"world")?
+    if stinger.workers.Bucket.head("a/small.txt")? is .Some { out.push("seen before it was finished") }
+    let first = stinger.workers.Bucket.finish(small)?
+    if (first.size, first.content_type == "text/plain") != (11, true) { out.push("$first") }
+    if stinger.workers.Bucket.head("a/small.txt")? != .Some(first.clone()) { out.push("head") }
+    if stinger.workers.Bucket.read("a/small.txt", first.version, 6, 100)? != std.bytes.of_str("world") { out.push("read") }
+    if !stinger.workers.Bucket.read("a/small.txt", first.version, 11, 100)?.is_empty() { out.push("read behind the end") }
+
+    // Larger than one part, in pieces that do not fit the parts.
+    let large = stinger.workers.Bucket.begin("a/b/large.bin", "application/octet-stream")?
+    let piece = Vec.filled<u8>(3_000_000, 7u8)
+    for i in 0..5 { piece[0] = i.to_u8(); stinger.workers.Bucket.append(large, piece)? }
+    let whole = stinger.workers.Bucket.finish(large)?
+    if whole.size != 15_000_000 { out.push("size ${whole.size}") }
+    for i in 0..5 { if stinger.workers.Bucket.read("a/b/large.bin", whole.version, i * 3_000_000, 2)? != [i.to_u8(), 7u8] { out.push("piece $i") } }
+
+    let gone = stinger.workers.Bucket.begin("a/gone", "text/plain")?
+    stinger.workers.Bucket.append(gone, piece)?
+    stinger.workers.Bucket.abort(gone)
+    if (try stinger.workers.Bucket.finish(gone)) is .Ok(_) { out.push("finished after abort") }
+    if stinger.workers.Bucket.head("a/gone")? is .Some { out.push("aborted but there") }
+
+    stinger.workers.Bucket.copy("a/small.txt", "c.txt")?
+    if (try stinger.workers.Bucket.copy("nothing", "c.txt")) != .Err(stinger.workers.BucketFault.Missing) { out.push("copied nothing") }
+    let root = stinger.workers.Bucket.list("", true, "", 1000)?
+    if ([o.key.clone() for o in root.objects], root.folders.clone()) != (["c.txt"], ["a/"]) { out.push("$root") }
+    let page = stinger.workers.Bucket.list("", false, "", 2)?
+    let rest = stinger.workers.Bucket.list("", false, page.cursor ?? "", 2)?
+    if (page.objects.len(), rest.objects.len(), rest.cursor is .None) != (2, 1, true) { out.push("pages") }
+
+    let second = stinger.workers.Bucket.begin("a/small.txt", "text/plain")?
+    let _ = stinger.workers.Bucket.finish(second)?
+    if (try stinger.workers.Bucket.read("a/small.txt", first.version, 0, 5)) != .Err(stinger.workers.BucketFault.Changed) { out.push("read a version that is gone") }
+    if (try stinger.workers.Bucket.head("k".repeat(1025))) != .Err(stinger.workers.BucketFault.TooLong) { out.push("took a long key") }
+    stinger.workers.Bucket.delete(["a/small.txt", "a/b/large.bin", "c.txt", "nothing"])?
+    if !stinger.workers.Bucket.list("", false, "", 10)?.objects.is_empty() { out.push("not deleted") }
+    if out.is_empty() { "stored" } else { std.text.join(out, "; ") }
+}
