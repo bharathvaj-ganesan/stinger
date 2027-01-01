@@ -1,11 +1,11 @@
 namespace app
 
 /// The schema, oldest first. Never edit a migration that was applied anywhere: add another one.
+/// The server puts the tables of the framework, versions 1 to 7, before these.
 pub fn migrations() -> Vec<sql.Migration> {
     [
-        sql.Migration { version: 1, name: "accounts", up: stinger.auth.schema_1() },
         sql.Migration {
-            version: 2,
+            version: 8,
             name: "todos",
             up: """
                 CREATE TABLE todos (

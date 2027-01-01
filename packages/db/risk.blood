@@ -135,11 +135,13 @@ priv fn judge_table(ts: [Token], dialect: sql.Dialect, mut created: Vec<str>) ->
     .Some((.Safe, "adds a table"))
 }
 
-/// `CREATE [UNIQUE] INDEX name ON table (column [ASC | DESC], ...)`.
+/// `CREATE [UNIQUE] INDEX name ON table (column [ASC | DESC], ...)`, with `WHERE ...` on a new table.
 priv fn judge_index(ts: [Token], at: u64, unique: bool, created: Vec<str>) -> Option<(Risk, str)> {
     if ts.len() < at + 6 || !ts[at].is_name() || !ts[at + 1].is("ON") || !ts[at + 2].is_name() { return .None }
-    if after_group(ts, at + 3)? != ts.len() { return .None }
-    for i in at + 4..ts.len() - 1 { if !ts[i].is_name() && !ts[i].is(",") { return .None } }
+    let end = after_group(ts, at + 3)?
+    // A condition is looked at for each row, and a new table has none.
+    if end != ts.len() && !(ts[end].is("WHERE") && created.contains(ts[at + 2].text)) { return .None }
+    for i in at + 4..end - 1 { if !ts[i].is_name() && !ts[i].is(",") { return .None } }
     if created.contains(ts[at + 2].text) { return .Some((.Safe, "indexes a new table")) }
     .Some((.Caution, if unique { "blocks writes while it builds and fails on duplicate rows" } else { "blocks writes while it builds" }))
 }

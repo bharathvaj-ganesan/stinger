@@ -1,0 +1,62 @@
+/// What the packages ask of each other.
+namespace stinger.start
+
+@derive(sql.Row)
+priv struct Person { id: str, email: str, role: str }
+
+priv fn person(id: str) -> Option<Person> needs { sql.Db } fails { sql.Error } { sql"SELECT id, email, role FROM accounts WHERE id = $id".query_opt<Person>()? }
+
+/// AI clients act as an account.
+pub layer Members: stinger.mcp.Accounts needs { sql.Db } {
+    fn find(id: str) -> Option<stinger.http.Caller> fails { stinger.http.AuthUnavailable } {
+        match try person(id) {
+            .Ok(.Some(p)) => .Some(.{ id: p.id.clone(), admin: p.role == stinger.auth.SUPER_ADMIN }),
+            .Ok(.None) => .None,
+            .Err(_) => fail stinger.http.AuthUnavailable {},
+        }
+    }
+}
+
+/// A passkey opens the same sessions as a password.
+pub layer PasskeySignIn: stinger.passkeys.SignIn needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } {
+    fn account_name(account_id: str) -> Option<str> fails { http.Answered } {
+        match stinger.http.db(try person(account_id))? { .Some(p) => .Some(p.email.clone()), .None => .None }
+    }
+    fn start(account_id: str, req: http.Request) -> Option<http.Response> fails { http.Answered } {
+        if stinger.http.db(try person(account_id))? is .None { return .None }
+        .Some(stinger.auth.signed_in(account_id, req)?)
+    }
+}
+
+/// What goes with an account, in the transaction that deletes it. Tables of the app refer to the
+/// account with `ON DELETE CASCADE`.
+pub layer Leaving: stinger.auth.Leaving needs { sql.Db } {
+    fn leave(tx: u64, account_id: str) fails { sql.Error } {
+        provide { sql.InTx(tx) } {
+            stinger.passkeys.remove_account(account_id)?
+            stinger.mcp.forget(account_id)?
+        }
+    }
+}
+
+/// The OAuth endpoints are open to everyone. They share one limit for each address.
+pub layer OauthLimits: stinger.mcp.Limits needs { stinger.limits.Store, stinger.limits.Client } {
+    fn wait(req: http.Request) -> Option<u64> {
+        let limit = stinger.limits.Limit { name: "oauth", routes: [], max: 60, window_s: 900 }
+        let verdict = stinger.limits.Store.hit(limit, stinger.limits.Client.address(req) ?? "")
+        if verdict.allowed { .None } else { .Some(verdict.retry_s ?? 60) }
+    }
+}
+
+/// Jobs on the front page of the internal area.
+pub layer JobNumbers: stinger.admin.Extras needs { stinger.admin.Extras, sql.Db } {
+    fn entries() -> Vec<stinger.admin.Entry> {
+        let all = stinger.admin.Extras.entries()
+        for (state, label, alarm) in [("failed", "Failed jobs", true), ("created", "Waiting jobs", false)] {
+            let .Ok(n) = try sql"SELECT count(*) FROM jobs_queue WHERE state = $state".scalar<i64>() else { continue }
+            all.push(.{ key: "jobs.$state", label: label.clone(), value: n, alarm: alarm && n > 0, path: "/jobs?state=$state" })
+        }
+        all
+    }
+    ..
+}

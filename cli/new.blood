@@ -52,13 +52,18 @@ fn framework_home() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fa
     home
 }
 
+/// The packages that `stinger.start` joins. `stinger.ai` and `stinger.report` are added by hand.
+const FRAMEWORK: [str; 18] = [
+    "admin", "auth", "db", "files", "health", "http", "jobs", "kv", "limits", "log", "mcp", "page", "passkeys", "peer", "settings", "shell", "start", "ui",
+]
+
 /// Writes the files of project `name` into the folder of that name.
 fn write_project(home: str, name: str, db: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     copy_folder(std.path.join(home, "examples/todos"), name, name, true)?
     copy_folder(std.path.join(home, "templates/common"), name, name, true)?
     // Files of the database replace those of the example.
     copy_folder(std.path.join(home, "templates/$db"), name, name, true)?
-    for package in ["auth", "db", "http", "mcp", "page", "passkeys", "settings", "shell", "ui"] {
+    for package in FRAMEWORK {
         copy_folder(std.path.join(home, "packages/$package"), std.path.join(name, "vendor/stinger/$package"), name, false)?
     }
     for file in ["LICENSE", "NOTICE"] { std.sys.write_text(std.path.join(name, "vendor/stinger/$file"), read(std.path.join(home, file))?)? }

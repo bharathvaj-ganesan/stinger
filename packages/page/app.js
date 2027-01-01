@@ -40,11 +40,11 @@ function program(url) {
 }
 
 /* The parts that are on screen, by their element. `turn` is null until the WebAssembly is ready, and
-   messages wait in `early`. The first part is the page itself. */
+   messages wait in `early`. The first that is not for later is the page itself. */
 const parts = new Map()
 const partOf = node => parts.get(node.closest('[data-page]'))
 const partNamed = name => [...parts.values()].find(part => part.name === name)
-const main = () => parts.values().next().value
+const main = () => [...parts.values()].find(part => !('later' in part.element.dataset))
 
 /** Finds the parts of a new document. Those for later start with their first message. */
 function begin(kept) {

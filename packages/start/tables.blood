@@ -1,0 +1,15 @@
+namespace stinger.start
+
+/// The tables of the framework, for the start of an app's list of migrations. This never changes: when
+/// a later version of Stinger needs more, its notes say which `schema_N()` to add to the end.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        .{ version: 1, name: "accounts", up: stinger.auth.schema_1() },
+        .{ version: 2, name: "sessions", up: stinger.auth.schema_2() },
+        .{ version: 3, name: "key_value_store", up: stinger.kv.schema_1() },
+        .{ version: 4, name: "jobs", up: stinger.jobs.schema_1() },
+        .{ version: 5, name: "passkeys", up: stinger.passkeys.schema_1() },
+        .{ version: 6, name: "ai_clients", up: stinger.mcp.schema_1() },
+        .{ version: 7, name: "errors_and_logs", up: stinger.admin.schema_1() },
+    ]
+}

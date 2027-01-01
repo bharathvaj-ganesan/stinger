@@ -28,7 +28,7 @@ try {
     expect('ERR_CONNECTION_REFUSED')
     await t.click('.add input'); await t.type('half a thought')
     edit('app/todos_page.blood', 'page("Todos"', 'page("Plans"')
-    await rebuilt(t, `document.querySelector('h1').textContent === 'Plans' && 'ready' in document.querySelector('[data-page]').dataset`)
+    await rebuilt(t, `document.querySelector('h1').textContent === 'Plans' && 'ready' in document.querySelector('[data-page]:not([data-later])').dataset`)
     assert.equal(await t.run(`document.querySelector('.add input').value`), 'half a thought')
   })
   await step('a broken build is shown, and the last good server goes on', async () => {
@@ -43,7 +43,7 @@ try {
     edit('app/todos_page.blood', 'page(s.nothing', 'page("Again"')
     edit('app/todos_page.blood', '    todos: stinger.ui.Loaded<Vec<Todo>>,', '    todos: stinger.ui.Loaded<Vec<Todo>>,\n    /// New.\n    greeting: str,')
     edit('app/routes.blood', 'TodosPage { todos:', 'TodosPage { greeting: "hi", todos:')
-    await rebuilt(t, `document.querySelector('h1').textContent === 'Again' && !document.querySelector('.build-error') && 'ready' in document.querySelector('[data-page]').dataset`)
+    await rebuilt(t, `document.querySelector('h1').textContent === 'Again' && !document.querySelector('.build-error') && 'ready' in document.querySelector('[data-page]:not([data-later])').dataset`)
     assert.equal(await t.run(`document.querySelector('.add input').value`), '')
   })
   await step('a migration that loses data is not applied by saving a file', async expect => {

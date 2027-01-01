@@ -1,0 +1,25 @@
+/// The one job of the framework.
+namespace stinger.start
+
+@derive(stinger.jobs.Jobs)
+pub service Chores {
+    /// Deletes what has expired in every package: sessions, entries of the key-value store, passkey
+    /// challenges, leftovers of AI clients, old errors and logs. Jobs delete their own.
+    @stinger.jobs.job(name: "stinger.cleanup", cron: "17 * * * *", retries: 0)
+    fn cleanup(run: stinger.jobs.Run) -> Cleaned fails { sql.Error }
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Cleaned { pub sessions: i64, pub entries: i64, pub challenges: i64, pub errors: i64, pub logs: i64 }
+
+pub layer Chores.Live: Chores needs { sql.Db, stinger.kv.Kv, std.sys.Clock } {
+    fn cleanup(_run: stinger.jobs.Run) -> Cleaned fails { sql.Error } {
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let sessions = sql"DELETE FROM sessions WHERE expires_at <= $now".exec()?
+        let entries = stinger.kv.Kv.purge()?
+        let challenges = stinger.passkeys.cleanup()?
+        stinger.mcp.cleanup()
+        let old = stinger.admin.cleanup()?
+        Cleaned { sessions, entries, challenges, errors: old.errors, logs: old.logs }
+    }
+}

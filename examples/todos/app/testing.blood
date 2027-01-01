@@ -9,12 +9,11 @@ layer TestAuth: stinger.http.Auth {
 }
 
 /// Runs the checks of the whole app. Expects an empty database with the migrations applied.
-pub fn checks() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log, crypto.Crypto } fails { sql.Error, std.json.Bad, stinger.http.BadRoutes } {
+pub fn checks() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, std.json.Bad, stinger.http.BadRoutes } {
     for id in ["ada", "bob"] { let _ = sql"INSERT INTO accounts (id, email, password_hash, role, created_at) VALUES ($id, ${"$id@example.com"}, ${""}, ${"member"}, ${""})".exec()? }
     provide { stinger.page.Assets.None, stinger.http.Current.Live } {
         provide {
-            stinger.ui.ErrorPages("Todos", "/login"), TestAuth, stinger.auth.Passwords.Argon2(stinger.auth.CHEAP, 1), stinger.auth.Pages.Live("Todos", ""),
-            stinger.page.Files.Live, Todos.Sql, stinger.shell.Shell.Of(shell()), Screens.Live, Site.Live, Site.Http.App, stinger.http.Stack(access_rules(), .{}),
+            stinger.ui.ErrorPages("Todos", "/login"), TestAuth, Todos.Sql, stinger.shell.Shell.Of(shell()), Screens.Live, Site.Live, Site.Http.App, stinger.http.Stack(access_rules(), .{}),
         } {
             todos_work()?
             todos_refuse()?
@@ -23,8 +22,8 @@ pub fn checks() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log, crypto.C
 }
 
 /// Sends one request as the person with this token, or as a visitor.
-fn send(method: http.Method, path: str, token: str = "", body: str = "", accept: str = "application/json") -> http.Response needs { http.App } {
-    http.call(method, path, "Accept: $accept${if token == "" { "" } else { "\r\nAuthorization: Bearer $token" }}", body)
+fn send(method: http.Method, path: str, token: str = "", body: str = "", as_page: bool = false) -> http.Response needs { http.App } {
+    http.call(method, path, "Accept: ${if as_page { "text/html" } else { "application/json" }}${if token == "" { "" } else { "\r\nAuthorization: Bearer $token" }}", body)
 }
 
 fn text_of(res: http.Response) -> str { match res.body { .Text(t) => t.clone(), _ => "" } }
@@ -42,7 +41,7 @@ fn todos_work() needs { http.App } fails { std.json.Bad } {
     assert std.json.decode<Todo>(text_of(done))?.done
     assert std.json.decode<Vec<Todo>>(text_of(send(.Get, "/api/todos", "ada")))?.len() == 1
     // The page is complete before any script runs.
-    let page = text_of(send(.Get, "/", "ada", "", "text/html"))
+    let page = text_of(send(.Get, "/", "ada", "", true))
     for part in ["ada@example.com", "<span class=\"\">Milk</span>", "aria-checked=\"true\""] { assert page.contains(part) }
 
     // Nobody sees or changes what belongs to somebody else.
@@ -56,7 +55,7 @@ fn todos_work() needs { http.App } fails { std.json.Bad } {
 
 fn todos_refuse() needs { http.App } fails { std.json.Bad } {
     assert code_of(send(.Get, "/api/todos"))? == "unauthenticated"
-    assert send(.Get, "/", "", "", "text/html").header("Location") == .Some("/login")
+    assert send(.Get, "/", "", "", true).header("Location") == .Some("/login")
     assert code_of(send(.Post, "/api/todos", "ada", "{\"title\": \" \"}"))? == "validation_failed"
     assert code_of(send(.Post, "/api/todos", "ada", "{}"))? == "invalid_body"
     assert code_of(send(.Get, "/api/todos/unknown", "ada"))? == "not_found"

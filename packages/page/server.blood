@@ -97,7 +97,7 @@ pub fn open<S: Page + std.Json>(state: S, program: str = "app.wasm") -> http.Res
 }
 
 /// Makes the element around what `state` draws go on in the browser. A document may have several such
-/// parts, each with a state of its own, and the first one gives the document its title. They know
+/// parts, each with a state of its own, and the first one that is not for later gives the document its title. They know
 /// nothing of each other.
 ///
 ///     html"<main ${stinger.page.part(state)}>${stinger.page.Page.draw(state)}</main>"

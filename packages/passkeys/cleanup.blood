@@ -1,0 +1,6 @@
+namespace stinger.passkeys
+
+/// Deletes challenges that nobody answered in time. Call it now and then. Returns how many.
+pub fn cleanup() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql"DELETE FROM passkeys_challenges WHERE expires_at <= ${now_ms()}".exec()?
+}
