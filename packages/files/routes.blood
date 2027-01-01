@@ -54,7 +54,8 @@ pub service Api {
     @http.post(path: "/files/upload", max_body: 104_857_600) @stinger.http.session
     @http.headers(content_type: "Content-Type")
     @http.raw_body(form)
-    fn upload(content_type: str, form: [u8]) -> Uploaded fails { http.Answered }
+    @http.request(req)
+    fn upload(content_type: str, form: [u8], req: http.Request) -> Uploaded fails { http.Answered }
 
     /// The bytes of a file. `inline` lets a browser show pictures, sound, film and plain text itself.
     @http.get(path: "/files/download") @stinger.http.session
@@ -74,7 +75,8 @@ pub service Api {
 
     @http.post(path: "/folders", status: 201) @stinger.http.session
     @http.body(folder)
-    fn create_folder(folder: NewFolder) -> FolderInfo fails { http.Answered }
+    @http.request(req)
+    fn create_folder(folder: NewFolder, req: http.Request) -> FolderInfo fails { http.Answered }
 
     /// A ZIP archive of a folder, or of everything.
     @http.get(path: "/folders/download") @stinger.http.session
@@ -102,7 +104,8 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
         }
     }
 
-    fn upload(content_type: str, form: [u8]) -> Uploaded fails { http.Answered } {
+    fn upload(content_type: str, form: [u8], req: http.Request) -> Uploaded fails { http.Answered } {
+        refuse_other_sites(req)?
         let parts = parse_form(content_type, form) catch { e => fail stinger.http.problem(400, "bad_form", "The form ${e.reason}.") }
         let folder = ""
         for part in parts {
@@ -190,7 +193,8 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
         file_info(object)
     }
 
-    fn create_folder(folder: NewFolder) -> FolderInfo fails { http.Answered } {
+    fn create_folder(folder: NewFolder, req: http.Request) -> FolderInfo fails { http.Answered } {
+        refuse_other_sites(req)?
         let prefix = named_folder(folder.path)?
         let _ = stored(try Files.put(key_at("path", "$prefix$FOLDER_MARK")?, "", "text/plain"))?
         folder_info(prefix)
@@ -227,6 +231,19 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
         }
         Deleted { count }
     }
+}
+
+/// Refuses a form on another site that is sent with the cookie of someone signed in here. Only `POST`
+/// needs this, as browsers ask first before they send anything else across sites. A bearer token is
+/// never sent by itself. Scripts can set neither header, and a browser without the first has the second.
+priv fn refuse_other_sites(req: http.Request) fails { http.Answered } {
+    if req.header("Cookie") is .None || req.bearer().is_some() { return }
+    let host = req.header("Host") ?? ""
+    let same = match req.header("Sec-Fetch-Site") {
+        .Some(site) => site == "same-origin",
+        .None => { let origin = req.header("Origin") ?? ""; host != "" && (origin == "https://$host" || origin == "http://$host") },
+    }
+    if !same { fail stinger.http.problem(403, "cross_site_request", "This request came from another site.") }
 }
 
 // ── Input and errors ────────────────────────────────────────────────────────────────────────────

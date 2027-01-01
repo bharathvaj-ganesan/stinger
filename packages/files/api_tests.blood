@@ -118,6 +118,39 @@ test "bad paths and forms are refused before anything is stored" {
     }
 }
 
+/// Knows someone by a cookie, as the sessions of an app do.
+layer Auth.Cookie: stinger.http.Auth {
+    fn identify(req: http.Request) -> Option<stinger.http.Caller> fails { stinger.http.AuthUnavailable } {
+        if (req.header("Cookie") ?? "").contains("session=ada") || req.bearer() == .Some("member") { .Some(.{ id: "ada" }) } else { .None }
+    }
+}
+
+test "another site cannot upload or make folders with someone's cookie" {
+    provide { stinger.http.TestHost, Auth.Cookie, Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+        let text = form("", [("a", "text/plain", "x")])
+        for (headers, want) in [
+            ("Cookie: session=ada\r\nSec-Fetch-Site: cross-site\r\nOrigin: https://evil.example", 403u16),
+            ("Cookie: session=ada\r\nSec-Fetch-Site: cross-site\r\nOrigin: https://app.example", 403),
+            ("Cookie: session=ada\r\nSec-Fetch-Site: same-site\r\nOrigin: https://blog.app.example", 403),
+            ("Cookie: session=ada\r\nOrigin: https://evil.example", 403),
+            ("Cookie: session=ada\r\nOrigin: null", 403),
+            ("Cookie: session=ada", 403),
+            ("Cookie: session=ada\r\nSec-Fetch-Site: same-origin\r\nOrigin: https://app.example", 200),
+            ("Cookie: session=ada\r\nOrigin: https://app.example", 200),
+            ("Cookie: session=ada\r\nAuthorization: Bearer member", 200),
+            ("Authorization: Bearer member", 200),
+        ] {
+            let sent = http.call(.Post, "/files/upload", "Host: app.example\r\nContent-Type: multipart/form-data; boundary=XyZ\r\n$headers", text)
+            assert "$headers: ${sent.status}" == "$headers: $want"
+            assert (Files.head(key("a")?)? is .Some(_)) == (want == 200)
+            // A form can send this as text/plain.
+            let made = http.call(.Post, "/folders", "Host: app.example\r\nContent-Type: text/plain\r\n$headers", "{\"path\": \"new\"}")
+            assert made.status == if want == 200 { 201 } else { 403 }
+            Files.delete([key("a")?])?
+        }
+    }
+}
+
 test "a stored page, picture with scripts or program cannot run in this origin" {
     provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
         for kind in ["text/html", "TEXT/HTML; charset=utf-8", "image/svg+xml", "application/xhtml+xml", "text/xml", "text/javascript", "text/css", "application/pdf", "nonsense"] {

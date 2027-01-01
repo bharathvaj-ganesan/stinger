@@ -59,8 +59,8 @@ priv fn answer(e: Fault) -> http.Answered needs { stinger.http.Current } {
 /// The most that fits into a response Blood's server takes from a worker, with room for the headers.
 pub const MAX_BUFFERED: u64 = 16_711_680
 
-/// Builds the whole body in memory, up to `most` bytes, and refuses what is larger. For tests and for
-/// servers that do not use `Streams`.
+/// Builds the whole body in memory, up to `most` bytes, and refuses what is larger. For tests that
+/// call handlers without a server.
 pub layer Sender.Buffered(most: u64): Sender needs { Files, stinger.http.Current } {
     fn send(res: http.Response, move source: Source) -> http.Response fails { http.Answered } {
         let (sending, size) = start(move source)?
@@ -88,8 +88,8 @@ priv struct Flight { sending: Sending, used: u64 }
 /// `started` is by the job of the handler, `claimed` by the name the server gave.
 priv struct Flights { started: Map<u64, Flight>, claimed: Map<u64, Flight> }
 
-/// Sends through a server that uses `Streams`. See `seam.blood`.
-pub layer Sender.Streaming(limits: SendLimits): Sender, Streams needs { Files, std.Log, std.sys.Clock } {
+/// Sends piece by piece. This is the one to use with `stinger.http.serve`.
+pub layer Sender.Streaming(limits: SendLimits): Sender, stinger.http.Streams needs { Files, std.Log, std.sys.Clock } {
     let flights: std.sync.Mutex<Flights> = std.sync.Mutex.new(Flights { started: Map.new<u64, Flight>(), claimed: Map.new<u64, Flight>() })
     defer close_flights(move flights)
 

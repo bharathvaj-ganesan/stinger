@@ -2,11 +2,11 @@
 namespace stinger.files
 
 /// What `stinger.http.serve` has to do for `Streams`, without its workers.
-layer Streamed: http.Exchange needs { http.App, Streams } {
+layer Streamed: http.Exchange needs { http.App, stinger.http.Streams } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
-    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { outcome(http.App.handle(mut req), meta.request_id) }
-    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { Streams.pull(flight.raw(), mut out) }
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { Streams.close(meta.request_id) }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { stinger.http.outcome(http.App.handle(mut req), meta.request_id) }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { stinger.http.Streams.pull(flight.raw(), mut out) }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { stinger.http.Streams.close(meta.request_id) }
 }
 
 fn get(server: http.TestServer, path: str, headers: [(str, str)] = []) -> http.TestRes needs { http.Exchange } {
@@ -43,14 +43,14 @@ test "a stream gives the same bytes and headers" {
         assert head.status == 200
         assert head.header("Content-Length") == .Some("200000")
         assert head.body.len() == 0
-        assert !Streams.claim(1)
+        assert !stinger.http.Streams.claim(1)
     }
 }
 
 /// Starts a download as a handler does, and claims it for request 1.
-fn start_one(object: Object) -> bool needs { Sender, Streams } {
+fn start_one(object: Object) -> bool needs { Sender, stinger.http.Streams } {
     let res = http.Response { status: 200, content_type: "", headers: "", body: .Empty }
-    (try Sender.send(res, .File { object: object.clone(), r#from: 0, to: object.size })).is_ok() && Streams.claim(1)
+    (try Sender.send(res, .File { object: object.clone(), r#from: 0, to: object.size })).is_ok() && stinger.http.Streams.claim(1)
 }
 
 test "a file that is replaced while it is sent ends the download" {
@@ -58,16 +58,16 @@ test "a file that is replaced while it is sent ends the download" {
         let object = Files.put(key("a")?, numbers())?
         assert start_one(object)
         let out = std.bytes.Bytes.new()
-        assert Streams.pull(1, mut out) is .More
+        assert stinger.http.Streams.pull(1, mut out) is .More
         assert out.len() == CHUNK
         let _ = Files.put(key("a")?, "new".repeat(100_000))?
-        assert Streams.pull(1, mut out) is .Abort
+        assert stinger.http.Streams.pull(1, mut out) is .Abort
         assert out.len() == CHUNK
         // It is forgotten, and so is one that the client left.
-        assert Streams.pull(1, mut out) is .Abort
+        assert stinger.http.Streams.pull(1, mut out) is .Abort
         assert start_one(Files.put(key("a")?, numbers())?)
-        Streams.close(1)
-        assert Streams.pull(1, mut out) is .Abort
+        stinger.http.Streams.close(1)
+        assert stinger.http.Streams.pull(1, mut out) is .Abort
     }
 }
 
@@ -90,39 +90,23 @@ test "downloads are limited, and abandoned ones make room" {
         let res = http.Response { status: 200, content_type: "", headers: "", body: .Empty }
         assert start_one(object)
         let _ = Sender.send(res, folder_of(object))?
-        assert Streams.claim(2)
+        assert stinger.http.Streams.claim(2)
         // A second archive is one too many, a second file is not.
         assert (try Sender.send(res, folder_of(object))) is .Err(_)
         let _ = Sender.send(res, .File { object: object.clone(), r#from: 0, to: 5 })?
-        assert Streams.claim(3)
+        assert stinger.http.Streams.claim(3)
         assert (try Sender.send(res, .File { object: object.clone(), r#from: 0, to: 5 })) is .Err(_)
-        assert !Streams.claim(4)
+        assert !stinger.http.Streams.claim(4)
 
         // The client of 1 goes on reading, those of 2 and 3 are gone.
         Hand.forward(50)
         let out = std.bytes.Bytes.new()
-        assert Streams.pull(1, mut out) is .More
+        assert stinger.http.Streams.pull(1, mut out) is .More
         Hand.forward(50)
         let _ = Sender.send(res, folder_of(object))?
-        assert Streams.claim(5)
-        assert Streams.pull(2, mut out) is .Abort
-        assert Streams.pull(1, mut out) is .More
-    }
-}
-
-test "bodies in memory are bounded, and lost ones stop counting" {
-    provide { Clock.ByHand, Intake.Bounded(100, 60) } {
-        assert !Intake.admit(1, 101)
-        assert Intake.admit(1, 60)
-        assert !Intake.admit(2, 41)
-        assert Intake.admit(2, 40)
-        Intake.arrived(1)
-        Hand.forward(61)
-        // The client of 2 left. The body of 1 is complete and still in use.
-        assert !Intake.admit(3, 41)
-        assert Intake.admit(3, 40)
-        Intake.release(1)
-        assert Intake.admit(4, 60)
+        assert stinger.http.Streams.claim(5)
+        assert stinger.http.Streams.pull(2, mut out) is .Abort
+        assert stinger.http.Streams.pull(1, mut out) is .More
     }
 }
 
@@ -169,11 +153,11 @@ test "many files stay within one chunk at a time" {
         let cursor: Option<str> = .Some("")
         while cursor is .Some(after) { let page = Files.list(.{ cursor: after.clone() })?; cursor = page.cursor; objects.append_move(page.objects) }
         let res = Sender.send(http.Response { status: 200, content_type: "", headers: "", body: .Empty }, .Folder { objects, strip: 0 })?
-        assert Streams.claim(1)
+        assert stinger.http.Streams.claim(1)
         let (whole, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
         while true {
             out.clear()
-            let step = Streams.pull(1, mut out)
+            let step = stinger.http.Streams.pull(1, mut out)
             assert out.len() <= 2 * CHUNK + 1024
             whole.push_bytes(out.view_of())
             if !(step is .More) { assert step is .Done; break }

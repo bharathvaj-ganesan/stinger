@@ -34,8 +34,9 @@ An object has a `version` that is new with every write. `read` fails with `Chang
   with users who must not do that needs routes of its own.
 - Downloads are attachments. `inline=true` shows pictures, sound, film and plain text. Any other type, such as HTML, SVG,
   PDF, scripts and styles, is sent as `application/octet-stream`, so nothing stored can run in the app's origin.
-- The upload is a request that a form on another site can send too. The session cookie has to be `SameSite`, or the
-  origin has to be checked.
+- **Other sites.** A form on another site can send an upload or make a folder, and the browser may add the session cookie.
+  Such a request is refused with 403 unless `Sec-Fetch-Site` or `Origin` says that it comes from this app. Requests with
+  a bearer token are not affected. Give the session cookie `SameSite=Lax` all the same.
 - There are no rate limits here, and no limit on how much is stored.
 
 ## On disk
@@ -50,34 +51,32 @@ folders are checked just before they are used, since Blood has no `openat`. Losi
 The system limits the whole path, to 1023 bytes on macOS and 4095 on Linux, and a capital letter or a byte outside ASCII
 takes three. Linux has room for the longest key, and macOS refuses long ones with `TooLong`.
 
-## What the server has to do
+## Large files and the server
 
-Blood 0.0.29 has three limits that shape this package:
+```blood
+provide {
+    stinger.files.Files.Disk("data/files"), stinger.files.Sender.Streaming(.{}), stinger.files.Api.Live, ...
+} { stinger.http.serve(8080)? }
+```
 
-- **It reads a whole body before a handler runs**, so an upload cannot be streamed to storage. The upload itself copies
-  nothing: one of 99 MB took the process to 230 MB, because the server's buffer grows by doubling.
-- **A response from a worker may have 16 MiB**, unless it is `http.Outcome.Pull`, which `stinger.http.serve` does not use yet.
-  Such a response is chunked, without `Content-Length`.
-- **`http.Form` does not read multipart forms**, so `multipart.blood` does.
+`Sender.Streaming` is the one to use with `stinger.http.serve`: it reads 64 KB at a time, so a download takes no memory to
+speak of. An app without it provides `stinger.http.Streams.None`. `Sender.Buffered` builds the whole body in memory and is
+for tests without a server.
 
-`Sender` is how the API sends files. `Sender.Buffered(MAX_BUFFERED)` works with the server as it is and answers 501 to
-downloads over 16 MB. `Sender.Streaming(.{})` has no limit and needs the server to use `seam.blood`:
+- **A stream has no `Content-Length`**, so browsers cannot show how much is left.
+- **Streams are read on the one thread that serves all connections.** That is quick on a local disk. On a slow network disk it
+  holds up everyone.
+- **An upload is in memory as a whole** before the handler sees it, since Blood 0.0.29 reads bodies that way. One of
+  100 MB takes about 230 MB for a moment. `stinger.http` keeps that in bounds, and `packages/http/bodies.blood` says how:
+  - All bodies over the default limit share `max_body_memory`, 256 MB. Only bytes that have arrived count.
+  - When it is full, the address with the most in it loses its slowest upload. The client sees the connection end.
+  - Who uploads too much at once from one address gets 503.
+  - They must declare their size. Without `Content-Length` the answer is 411.
+  - They may take as long as they need, unless they stay below 16 KB a second for 30 seconds. All other requests have
+    60 seconds to arrive.
 
-1. Move `seam.blood` to `packages/http` and its namespace to `stinger.http`. In `sender.blood`, name the service
-   `stinger.http.Streams`. Apps without files provide `stinger.http.Streams.None`.
-2. A worker calls `outcome(http.dispatch(router, mut req), request)` in place of `http.Outcome.Reply(...)`, with
-   `meta.request_id` from `try_submit`, and `Streams.close(request)` if the job can no longer be completed.
-3. The `http.Exchange` gets `pull`, which calls `Streams.pull(flight.raw(), mut out)`, and `on_close`, which calls
-   `Streams.close(meta.request_id)`.
-4. `serve` provides `Intake.Bounded(bytes, seconds)`, with a few seconds more than `http.Config.idle_ms`. `check_head`
-   asks `Intake.admit` for each body over 1 MB, and for each chunked one with the largest limit of any route, and answers
-   503 when it refuses. `try_submit` calls `arrived`, and the worker calls `release` once it has dropped the request.
-   **Without this, each of 1024 connections can have 100 MB in memory, signed in or not.**
-5. `pull` runs on the one thread that serves all connections, and reads 64 KB from disk each time. That is quick on a local
-   disk. On a slow network disk it holds up everyone.
-6. `http.Config.idle_ms` is how long a whole request may take. Its 60 seconds are too few for 100 MB over a slow line.
-
-`streaming_tests.blood` has the steps 2 and 3 as a layer, `Streamed`.
+  The server knows addresses only with `serve_with_peers`. With `serve`, or behind a proxy, everyone shares one address, and
+  someone who really sends a lot can slow the uploads of others. Let the proxy limit that.
 
 ## Adding a layer
 
