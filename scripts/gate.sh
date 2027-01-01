@@ -91,13 +91,11 @@ if [ -n "$targets" ]; then
 fi
 if [ "$mode" = quick ]; then echo "gate: quick passed in $((SECONDS - started)) s"; exit; fi
 
-# A new project with its own cache, which goes with it. Downloaded packages are shared.
-apart() {
-  local home=$work/home
-  mkdir -p "$home/.cache/blood/v1"
-  ln -sfn "${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs" "$home/.cache/blood/v1/pkgs"
-  env -u XDG_CACHE_HOME HOME="$home" "$@"
-}
+# What builds a new project has a cache of its own, which goes with it. Downloaded packages are copied: Blood refuses a link.
+mkdir -p "$work/home/.cache/blood/v1"
+packages=${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs
+cp -cR "$packages" "$work/home/.cache/blood/v1/" 2>/dev/null || cp -R "$packages" "$work/home/.cache/blood/v1/"
+apart=(env -u XDG_CACHE_HOME HOME="$work/home")
 free_port() { local p; while p=$((20000 + RANDOM)); nc -z 127.0.0.1 "$p" 2>/dev/null; do :; done; echo "$p"; }
 # start_database: PostgreSQL on a free port. `url NAME` is an empty database in it.
 start_database() {
@@ -116,19 +114,19 @@ if [ -n "$targets" ]; then
 fi
 project='^(cli|templates|examples/todos|scripts|packages/(page|ui|auth|http|start|shell|settings|files_page))/'
 if touches "$project"; then
-  part 2400 "a new project in Chrome, on SQLite" apart env BROWSER=1 PORT="$(free_port)" scripts/smoke.sh sqlite
+  part 2400 "a new project in Chrome, on SQLite" "${apart[@]}" BROWSER=1 PORT="$(free_port)" scripts/smoke.sh sqlite
 fi
 if touches '^(examples/gallery|packages/(page|ui))/|^scripts/(gallery|chrome)'; then
   part 900 "every component in Chrome" env CHECK=1 scripts/gallery.sh "$(free_port)"
 fi
 if touches '^packages/(admin|admin_pages|admin_trial|shell|page|ui)/|^scripts/(admin|chrome)'; then
-  part 1200 "the internal area in Chrome" apart env CHECK=1 scripts/admin.sh "$(free_port)"
+  part 1200 "the internal area in Chrome" "${apart[@]}" CHECK=1 scripts/admin.sh "$(free_port)"
 fi
 if touches '^packages/(jobs|jobs_trial|start)/'; then
   part 900 "a worker that is killed" packages/jobs_trial/run.sh
 fi
 if [ "$mode" = all ]; then
-  part 2400 "a new project on PostgreSQL" apart env DATABASE_URL="$(url shop)" PORT="$(free_port)" scripts/smoke.sh postgres
+  part 2400 "a new project on PostgreSQL" "${apart[@]}" DATABASE_URL="$(url shop)" PORT="$(free_port)" scripts/smoke.sh postgres
   part 900 "a worker that is killed, on PostgreSQL" env DATABASE_URL="$(url trial)" packages/jobs_trial/run.sh
 fi
 echo "gate: passed in $((SECONDS - started)) s"
