@@ -1,0 +1,66 @@
+namespace stinger.mcp
+
+/// The tables of this package, for a migration of the app. Released text never changes: a later
+/// version adds `schema_2`. Times are seconds since 1970 in UTC.
+pub fn schema_1() -> str {
+    """
+    CREATE TABLE mcp_keys (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        prefix TEXT NOT NULL,
+        key_hash TEXT NOT NULL UNIQUE,
+        created_at BIGINT NOT NULL,
+        expires_at BIGINT,
+        last_used_at BIGINT
+    );
+    CREATE INDEX mcp_keys_account ON mcp_keys (account_id);
+    CREATE TABLE mcp_clients (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        redirect_uris TEXT NOT NULL,
+        auth_method TEXT NOT NULL,
+        secret_hash TEXT,
+        client_uri TEXT,
+        logo_uri TEXT,
+        created_at BIGINT NOT NULL,
+        unused BIGINT NOT NULL,
+        review_at BIGINT NOT NULL
+    );
+    CREATE INDEX mcp_clients_unused ON mcp_clients (unused);
+    CREATE INDEX mcp_clients_review ON mcp_clients (review_at);
+    CREATE TABLE mcp_requests (
+        id TEXT PRIMARY KEY,
+        details TEXT NOT NULL,
+        expires_at BIGINT NOT NULL
+    );
+    CREATE INDEX mcp_requests_expiry ON mcp_requests (expires_at);
+    CREATE TABLE mcp_codes (
+        code_hash TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        details TEXT NOT NULL,
+        expires_at BIGINT NOT NULL
+    );
+    CREATE INDEX mcp_codes_account ON mcp_codes (account_id);
+    CREATE INDEX mcp_codes_expiry ON mcp_codes (expires_at);
+    CREATE TABLE mcp_grants (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        client_id TEXT NOT NULL,
+        client_name TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        code_hash TEXT NOT NULL UNIQUE,
+        family_hash TEXT NOT NULL UNIQUE,
+        access_hash TEXT NOT NULL UNIQUE,
+        access_expires_at BIGINT NOT NULL,
+        refresh_hash TEXT NOT NULL,
+        refresh_expires_at BIGINT NOT NULL,
+        created_at BIGINT NOT NULL,
+        last_used_at BIGINT
+    );
+    CREATE INDEX mcp_grants_account ON mcp_grants (account_id);
+    CREATE INDEX mcp_grants_client ON mcp_grants (client_id);
+    CREATE INDEX mcp_grants_expiry ON mcp_grants (refresh_expires_at);
+    """
+}
