@@ -1,0 +1,61 @@
+/// `stinger`: makes projects, and checks, tests and migrates them.
+namespace stinger.cli
+
+const USAGE: str = """
+    Usage:
+      stinger new <name> [--db sqlite|postgres]   make a project
+      stinger check [--json]                      check and lint the project
+      stinger test [arguments of blood test]      run its tests
+      stinger db status [--json]                  compare the database with the migrations
+      stinger db plan [--json]                    show pending SQL and its risk
+      stinger db migrate [--approve HASH] [--json]
+
+    Exit status: 0 success, 1 a problem was found or the command was refused, 2 wrong usage.
+
+    """
+
+/// Why a command could not do its work. `code` is stable.
+struct Failure { code: str, message: str, usage: bool = false }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try { run(args)? } catch {
+            Failure { code, message, usage } => {
+                report(args, Reply { ok: false, code, message }) ?? ()
+                if usage { 2 } else { 1 }
+            },
+            std.sys.IoError { path, kind } => {
+                report(args, Reply { ok: false, code: "io", message: "$kind $path" }) ?? ()
+                1
+            },
+        }
+    }
+}
+
+fn run(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { Failure, std.sys.IoError } {
+    let rest = args.slice(std.num.min(1, args.len()), args.len())
+    match if args.is_empty() { "help" } else { args[0] } {
+        "new" => new_project(rest)?,
+        "check" => check_project(rest)?,
+        "test" => test_project(rest)?,
+        "db" => run_db(rest)?,
+        "help" | "--help" | "-h" => { std.sys.Stdio.write_out(USAGE)?; 0 },
+        other => fail wrong_usage("There is no command \"$other\"."),
+    }
+}
+
+fn wrong_usage(message: str) -> Failure { Failure { code: "usage", message: "$message Run `stinger help`.", usage: true } }
+
+/// The result of a command. With `--json` it is one line on standard output, in the same form that
+/// the `db` commands of an app print.
+struct Reply { ok: bool, code: str, message: str, data: str = "null" }
+
+fn report(args: [str], r: Reply) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let json = for a in args { if a == "--json" { break true } } else { false }
+    if json { std.sys.Stdio.write_out("{\"ok\":${r.ok},\"code\":${std.json.encode(r.code)},\"message\":${std.json.encode(r.message)},\"data\":${r.data}}\n")? }
+    else if r.ok { std.sys.Stdio.write_out("${r.message}\n")? }
+    else { std.sys.Stdio.eprintln("stinger: ${r.message}") }
+}

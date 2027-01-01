@@ -1,0 +1,12 @@
+namespace app
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{ format: .Json }), crypto.Unaudited, tls.Unaudited } {
+        let settings = load_settings() catch { config.Error { issues } => return stop("${config.Error { issues }}") }
+        try {
+            let pool = sql.pg.Pool.open_url(settings.database_url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { run(std.os.args(), settings)? }
+        } catch { e => stop("The database cannot be used: ${stinger.db.reason(e)}.") }
+    }
+}

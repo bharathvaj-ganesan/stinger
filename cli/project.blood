@@ -1,0 +1,63 @@
+/// Commands that work on the project around the current directory.
+namespace stinger.cli
+
+/// The nearest folder with `workspace.blood` and `app/package.blood`, from here upwards.
+fn project_root() -> str needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let dir = "."
+    for _ in 0..32 {
+        if std.sys.Fs.exists("$dir/workspace.blood")? && std.sys.Fs.exists("$dir/app/package.blood")? { return dir }
+        dir = "$dir/.."
+    }
+    fail Failure { code: "no_project", message: "This is not a Stinger project. Go to one, or make one with `stinger new <name>`.", usage: true }
+}
+
+/// Runs `program` in `dir`. It shares this terminal unless `capture`.
+fn start(program: str, args: Vec<str>, dir: str, capture: bool) -> std.sys.Output needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    if !capture { cmd.stdout = .Inherit; cmd.stderr = .Inherit }
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Failure { code: "no_blood", message: "`$program` was not found. Install Blood 0.0.29 from https://blood-lang.org and put it on PATH.", usage: true },
+        e => fail e,
+    }
+}
+
+fn status_of(out: std.sys.Output) -> u8 { match out.status { .Code(n) => n, _ => 1 } }
+
+fn check_project(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let json = args.len() == 1 && args[0] == "--json"
+    if !args.is_empty() && !json { fail wrong_usage("`stinger check` only takes --json.") }
+    let root = project_root()?
+    if !json {
+        if status_of(start("blood", ["check"], root, false)?) != 0 { return 1 }
+        return if status_of(start("blood", ["lint"], root, false)?) == 0 { 0 } else { 1 }
+    }
+    let checked = start("blood", ["--json", "check"], root, true)?
+    let linted = start("blood", ["--json", "lint"], root, true)?
+    let ok = status_of(checked) == 0 && status_of(linted) == 0
+    report(args, Reply {
+        ok, code: if ok { "checked" } else { "check_failed" }, message: if ok { "No problems." } else { "Problems were found." },
+        data: "{\"check\":${json_or_null(checked.stdout)},\"lint\":${json_or_null(linted.stdout)}}",
+    })?
+    if ok { 0 } else { 1 }
+}
+
+/// What a tool printed, if it is JSON, so that one odd tool cannot spoil the whole reply.
+fn json_or_null(text: str) -> str { if (try std.json.decode<std.json.Value>(text)) is .Ok(_) { text.trim() } else { "null" } }
+
+fn test_project(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let all: Vec<str> = ["test"]
+    for a in args { all.push(a.clone()) }
+    status_of(start("blood", all, project_root()?, false)?)
+}
+
+/// The app itself knows its migrations and its database, so this builds it and asks it.
+fn run_db(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let root = project_root()?
+    let built = start("blood", ["build", "app.main", "--dev", "-o", "bin/app"], root, true)?
+    if status_of(built) != 0 { fail Failure { code: "build_failed", message: "The app does not build.\n${built.stdout}${built.stderr}" } }
+    let all: Vec<str> = ["db"]
+    for a in args { all.push(a.clone()) }
+    status_of(start("./bin/app", all, root, false)?)
+}

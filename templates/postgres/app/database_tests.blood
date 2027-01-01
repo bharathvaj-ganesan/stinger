@@ -1,0 +1,20 @@
+namespace app
+
+/// Uses `DATABASE_URL` from the environment or `.env`. Everything happens in a schema of its own
+/// inside a transaction that is rolled back, so the data of that database stays as it is.
+@tag("postgres")
+test "notes" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let pool = sql.pg.Pool.open_url(load_settings()?.database_url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), stinger.db.TestDb(migrations()) } {
+            provide {
+                std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Tokens(test_callers()), Notes.Sql, Api.Live, Api.Http.App,
+                stinger.http.Stack(access_rules(), .{}),
+            } {
+                notes_refuse()?
+                notes_behave()?
+            }
+        }
+    }
+}

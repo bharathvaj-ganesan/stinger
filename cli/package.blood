@@ -1,0 +1,7 @@
+/// The `stinger` command.
+Package {
+    name: "stinger.cli"
+    entry: "stinger.cli.main"
+    caps: [.Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Clock]
+}
