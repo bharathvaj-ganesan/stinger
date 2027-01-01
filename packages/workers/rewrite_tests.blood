@@ -1,0 +1,45 @@
+namespace stinger.workers
+
+fn cast(s: str, params: Vec<sql.Val>) -> str { match try cast_integers(s, params) { .Ok(t) => t, .Err(e) => "$e" } }
+fn returning(s: str) -> str { match try mark_returning(s) { .Ok(t) => t, .Err(e) => "$e" } }
+fn m(e: str, name: str) -> str { "${marked("($e)")} AS \"$name\"" }
+
+test "integers are bound as text, and only they" {
+    assert cast("SELECT ? , ?, ?", [.Int(5), .Text("a"), .Bool(true)]) == "SELECT (+CAST(?1 AS INTEGER)) , ?2, (+CAST(?3 AS INTEGER))"
+    assert cast("SELECT '?', \"?\", `?`, [?] -- ?\n/* ? */ WHERE a = ?", [.Int(1)]) == "SELECT '?', \"?\", `?`, [?] -- ?\n/* ? */ WHERE a = (+CAST(?1 AS INTEGER))"
+    assert cast("SELECT ?2, ?1", [.Int(1), .Real(0.5)]) == "SELECT ?2, (+CAST(?1 AS INTEGER))"
+    assert cast("SELECT ?1, ?1", [.Int(1)]) == "SELECT (+CAST(?1 AS INTEGER)), (+CAST(?1 AS INTEGER))"
+    assert cast("SELECT ?", []) == "Error.Usage"
+    assert cast("SELECT 1", [.Null]) == "Error.Usage"
+    assert cast("SELECT '", []).starts_with("Error.Syntax")
+}
+
+test "returned columns keep their names" {
+    assert returning("INSERT INTO t VALUES (1) RETURNING id, t.\"my name\", a + 1 AS next, coalesce(a, 'RETURNING ,') ;")
+        == "INSERT INTO t VALUES (1) RETURNING ${m("id", "id")}, ${m("t.\"my name\"", "my name")}, ${m("a + 1", "next")}, ${m("coalesce(a, 'RETURNING ,')", "coalesce(a, 'RETURNING ,')")}"
+    assert returning("DELETE FROM t WHERE a = 'RETURNING' returning [odd \"name]") == "DELETE FROM t WHERE a = 'RETURNING' returning ${m("[odd \"name]", "odd \"\"name")}"
+    assert returning("UPDATE t SET a = 1 RETURNING CAST(a AS TEXT)") == "UPDATE t SET a = 1 RETURNING ${m("CAST(a AS TEXT)", "CAST(a AS TEXT)")}"
+    for s in ["DELETE FROM t RETURNING *", "DELETE FROM t RETURNING t.*", "DELETE FROM t RETURNING", "DELETE FROM t", "DELETE FROM t RETURNING a, , b"] { assert returning(s) == "Error.Usage" }
+}
+
+fn sort(s: str) -> str { match try sort_of(s) { .Ok(t) => "$t", .Err(e) => "$e" } }
+
+test "statements are told apart" {
+    assert sort(" -- INSERT\n select 1") == "Sort.Select"
+    assert sort("WITH a AS (DELETE) SELECT 1") == "Sort.Select"
+    assert sort("WITH a(b) AS (SELECT 1) INSERT INTO t SELECT b FROM a") == "Sort.Write"
+    assert sort("VALUES (1)") == "Sort.Select"
+    assert sort("CREATE TABLE t AS SELECT 1") == "Sort.Other"
+    assert sort("PRAGMA x") == "Sort.Other"
+    assert sort(" ; ").starts_with("Sort.Other")
+    assert sort("") == "Error.Usage"
+}
+
+fn bared(s: str) -> str { match try bare(s) { .Ok(t) => t, .Err(e) => "$e" } }
+
+test "one statement stands in parentheses" {
+    assert bared("SELECT ';' ; ; -- end") == "SELECT ';'"
+    assert bared("SELECT 1 -- end") == "SELECT 1"
+    assert bared("SELECT 1; SELECT 2") == "Error.Usage"
+    assert bared(";") == "Error.Usage"
+}

@@ -1,0 +1,142 @@
+/// Durable Objects hand integers to SQL and back as JavaScript numbers, which are exact only up to
+/// 2^53 and do not say whether they were an integer. So integers cross as text, and the SQL is
+/// changed to fit. This is pure text work: nothing here talks to a database.
+namespace stinger.workers
+
+/// Where a token that matters is, outside of quotes and comments.
+@derive(Copy)
+priv struct Word { from: u64, until: u64, depth: u64 }
+
+/// The words, punctuation and parameters of a statement with their depth in parentheses.
+priv fn words(s: str) -> Vec<Word> fails { sql.Error } {
+    let out: Vec<Word> = []
+    let depth = 0u64
+    let at = 0u64
+    while at < s.len() {
+        let past = sql.internal.skip_sql_span(s, at, .Sqlite)?
+        if past > at {
+            // A quoted name is a word of its own. A comment is nothing.
+            if s.byte(at) != '-' && s.byte(at) != '/' { out.push(Word { from: at, until: past, depth }) }
+            at = past
+            continue
+        }
+        let b = s.byte(at)
+        let end = at + 1
+        if is_name_byte(b) { while end < s.len() && is_name_byte(s.byte(end)) { end += 1 } }
+        else if b == '?' { while end < s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 } }
+        else if b == ')' { depth = std.u64.saturating_sub(depth, 1) }
+        if b > ' ' { out.push(Word { from: at, until: end, depth }) }
+        if b == '(' { depth += 1 }
+        at = end
+    }
+    out
+}
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 128 }
+
+priv fn is(s: str, w: Word, keyword: str) -> bool { std.text.eq_ignore_ascii_case(s[w.from..w.until], keyword) }
+
+/// Makes every `?` that stands for an integer `+CAST(?1 AS INTEGER)`, which is that integer when its
+/// decimal text is bound. The `+` keeps the cast from changing how the value compares with a column.
+/// All parameters get their numbers, so that an expression can be written twice.
+priv fn cast_integers(s: str, params: [sql.Val]) -> str fails { sql.Error } {
+    let out = ""
+    let copied = 0u64
+    let next = 0u64
+    let used = 0u64
+    for w in words(s)? {
+        if s.byte(w.from) != '?' { continue }
+        if w.until > w.from + 1 {
+            let number = std.num.parse_u64(s[w.from + 1..w.until]) ?? 0
+            if number == 0 { fail sql.Error.Usage }
+            next = number - 1
+        }
+        if next >= params.len() { fail sql.Error.Usage }
+        out.push(s[copied..w.from])
+        copied = w.until
+        next += 1
+        out.push(if params[next - 1] is .Int(_) | .Bool(_) { "(+CAST(?$next AS INTEGER))" } else { "?$next" })
+        used = std.num.max(used, next)
+    }
+    if used < params.len() { fail sql.Error.Usage }
+    out.push(s[copied..])
+    out
+}
+
+/// An expression whose result says what it is: `i5` is an integer and `tabc` a text, and everything
+/// else is as JavaScript has it.
+priv fn marked(e: str) -> str { "CASE typeof($e) WHEN 'integer' THEN 'i'||$e WHEN 'text' THEN 't'||$e ELSE $e END" }
+
+/// Marks what a `RETURNING` clause gives, and keeps the names. `*` cannot be marked: list the columns.
+priv fn mark_returning(s: str) -> str fails { sql.Error } {
+    let all = words(s)?
+    let start = 0u64
+    for i in 0..all.len() { if all[i].depth == 0 && is(s, all[i], "RETURNING") { start = i + 1 } }
+    if start == 0 || start == all.len() { fail sql.Error.Usage }
+    let out = s[..all[start].from].clone()
+    let first = start
+    for i in start..=all.len() {
+        let ends = i == all.len() || (all[i].depth == 0 && (s.byte(all[i].from) == ',' || s.byte(all[i].from) == ';'))
+        if !ends { continue }
+        if i == first { if i == all.len() { break } else { fail sql.Error.Usage } }
+        if first > start { out.push(", ") }
+        out.push(mark_item(s, all.view_of()[first..i])?)
+        first = i + 1
+        if i < all.len() && s.byte(all[i].from) == ';' { break }
+    }
+    out
+}
+
+priv fn mark_item(s: str, item: [Word]) -> str fails { sql.Error } {
+    let last = item[item.len() - 1]
+    if s.byte(last.from) == '*' { fail sql.Error.Usage }
+    let named = item.len() > 2 && is(s, item[item.len() - 2], "AS") && item[item.len() - 2].depth == item[0].depth
+    let text = s[item[0].from..(if named { item[item.len() - 3].until } else { last.until })]
+    // `count` and `t.count` are called `count`, and any other expression what it says.
+    let plain = item.len() == 1 || (item.len() == 3 && s.byte(item[1].from) == '.')
+    let name = if named || plain { unquoted(s[last.from..last.until].clone()) } else { text.clone() }
+    "${marked("($text)")} AS \"${name.replace("\"", "\"\"")}\""
+}
+
+priv fn unquoted(name: str) -> str {
+    if name.len() < 2 { return name.clone() }
+    match name.byte(0) {
+        '"' => name[1..name.len() - 1].clone().replace("\"\"", "\""),
+        '`' => name[1..name.len() - 1].clone().replace("``", "`"),
+        '[' => name[1..name.len() - 1].clone(),
+        _ => name.clone(),
+    }
+}
+
+/// What kind of statement it is.
+@derive(Copy, Eq, Show)
+priv enum Sort {
+    /// Gives rows and may stand in a `FROM`.
+    Select,
+    /// Changes rows.
+    Write,
+    Other,
+}
+
+priv fn sort_of(s: str) -> Sort fails { sql.Error } {
+    let all = words(s)?
+    if all.is_empty() { fail sql.Error.Usage }
+    for w in all {
+        if w.depth > 0 { continue }
+        if is(s, w, "SELECT") || is(s, w, "VALUES") { return .Select }
+        if is(s, w, "INSERT") || is(s, w, "UPDATE") || is(s, w, "DELETE") || is(s, w, "REPLACE") { return .Write }
+        // Only a `WITH` stands before one of these.
+        if !is(s, all[0], "WITH") { break }
+    }
+    .Other
+}
+
+/// Without the semicolon at the end, so that it can stand in parentheses.
+priv fn bare(s: str) -> str fails { sql.Error } {
+    let all = words(s)?
+    let n = all.len()
+    while n > 0 && s.byte(all[n - 1].from) == ';' { n -= 1 }
+    for i in 0..n { if s.byte(all[i].from) == ';' && all[i].depth == 0 { fail sql.Error.Usage } }
+    if n == 0 { fail sql.Error.Usage }
+    s[..all[n - 1].until].clone()
+}
