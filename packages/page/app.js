@@ -181,10 +181,10 @@ function children(parent, source) {
   while (at) { const rest = at.nextSibling; at.remove(); at = rest }
 }
 
-/** Writes moments in the language and the time zone of the person. */
+/** Writes the moments that ask for it in the language and the time zone of the person. */
 const moment = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 function localize() {
-  for (const time of document.querySelectorAll('time[datetime]')) {
+  for (const time of document.querySelectorAll('time[data-local]')) {
     const date = new Date(time.dateTime)
     if (!isNaN(date)) time.textContent = moment.format(date)
   }
