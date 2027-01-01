@@ -13,7 +13,7 @@ pub fn checks() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log, crypto.C
     for id in ["ada", "bob"] { let _ = sql"INSERT INTO accounts (id, email, password_hash, role, created_at) VALUES ($id, ${"$id@example.com"}, ${""}, ${"member"}, ${""})".exec()? }
     provide { stinger.page.Assets.None, stinger.http.Current.Live } {
         provide {
-            stinger.ui.ErrorPages("Todos", "/login"), TestAuth, stinger.auth.Passwords.Argon2(stinger.auth.CHEAP, 1), stinger.auth.Pages.Live("Todos"),
+            stinger.ui.ErrorPages(NAME, "/login"), TestAuth, stinger.auth.Passwords.Argon2(stinger.auth.CHEAP, 1), stinger.auth.Pages.Live(NAME),
             stinger.page.Files.Live, Todos.Sql, Site.Live, Site.Http.App, stinger.http.Stack(access_rules(), .{}),
         } {
             todos_work()?
