@@ -33,7 +33,10 @@ test "secrets in text are known by their shape" {
         ("a\n-----BEGIN RSA PRIVATE KEY-----\nMII\nabc\n-----END RSA PRIVATE KEY-----\nb", "a\n[REDACTED]\nb"),
         ("-----BEGIN PRIVATE KEY-----\nMII", "[REDACTED]"),
     ]
-    for (given, want) in cases { assert redact(given) == want }
+    for (given, want) in cases {
+        assert redact(given) == want
+        assert redact(want) == want
+    }
 }
 
 test "ordinary text stays as it is" {

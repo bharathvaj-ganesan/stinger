@@ -200,6 +200,8 @@ priv fn assigned(b: [u8], end: u64) -> (u64, u64) {
     if colon { at = run(b, at, { c => c == ' ' }) }
     if at >= b.len() || b[at] != (if colon { ':' } else { '=' }) { return none }
     at = run(b, at + 1, { c => c == ' ' })
+    // Text that went through here before stays as it is.
+    if starts(b, at, REDACTED) { return none }
     let slashes = run(b, at, { c => c == '\\' }) - at
     let open = at + slashes
     if open >= b.len() || b[open] != '"' { return (at, run(b, at, is_unquoted)) }
