@@ -1,0 +1,189 @@
+/// Every behavior of the database runs on SQLite and on PostgreSQL.
+namespace stinger.kv
+
+fn migrations() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "kv", up: schema_1() }] }
+
+fn advance_ms(n: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(n)) }
+
+fn ttl(ms: i64) -> Option<std.time.Duration> { .Some(std.time.millis(ms)) }
+
+@derive(std.Json, Eq, Show)
+struct Prefs { theme: str, size: u64 }
+
+fn stores_typed_values() needs { Kv } fails { sql.Error } {
+    let s = Space.new("prefs")
+    assert s.get<Prefs>("ada")? is .None
+    let p = Prefs { theme: "it's \"dark\" ${"é\n"}", size: 3 }
+    s.set("ada", p)?
+    assert s.get<Prefs>("ada")? == .Some(p)
+    s.set("ada", Prefs { theme: "light", size: 4 })?
+    assert s.get<Prefs>("ada")? == .Some(Prefs { theme: "light", size: 4 })
+    // A value of another type is an error and not an absent entry.
+    assert (try s.get<u64>("ada")) is .Err(.Decode)
+    assert s.delete("ada")?
+    assert !s.delete("ada")?
+    assert s.get<Prefs>("ada")? is .None
+}
+
+fn refuses_bad_keys() needs { Kv } fails { sql.Error } {
+    let s = Space.new("s")
+    s.set("x".repeat(MAX_KEY - 2), 1u64)?
+    for key in ["", "x".repeat(MAX_KEY - 1), "a\0b"] {
+        assert (try s.set(key, 1u64)) is .Err(.Usage)
+        assert (try s.get<u64>(key)) is .Err(.Usage)
+        assert (try s.take<u64>(key)) is .Err(.Usage)
+    }
+}
+
+fn expired_entries_are_absent() needs { Kv, std.sys.Clock.TestControl } fails { sql.Error } {
+    let s = Space.new("codes")
+    s.set("a", "1", ttl(1000))?
+    s.set("keep", "k")?
+    advance_ms(999)
+    assert s.get<str>("a")? == .Some("1")
+    advance_ms(1)
+    assert s.get<str>("a")? is .None
+    assert s.take<str>("a")? is .None
+    assert [i.key.clone() for i in s.list<str>()?] == ["keep"]
+    // An expired value is not handed to `update` either, and `set` without a time removes it.
+    assert s.update<str>("a", { was => was.clone() ?? "fresh" })? == "fresh"
+    advance_ms(1_000_000)
+    assert s.get<str>("a")? == .Some("fresh")
+    // No time at all has passed at once.
+    s.set("gone", "x", ttl(0))?
+    assert s.get<str>("gone")? is .None
+    assert !s.delete("gone")?
+}
+
+fn add_writes_only_a_free_key() needs { Kv, std.sys.Clock.TestControl } fails { sql.Error } {
+    let s = Space.new("locks")
+    assert s.add("a", "first", ttl(100))?
+    assert !s.add("a", "second")?
+    assert s.get<str>("a")? == .Some("first")
+    advance_ms(100)
+    assert s.add("a", "third")?
+    advance_ms(1_000)
+    assert !s.add("a", "fourth")?
+    assert s.get<str>("a")? == .Some("third")
+}
+
+fn take_gives_a_value_once() needs { Kv } fails { sql.Error } {
+    let s = Space.new("codes")
+    s.set("a", "x")?
+    assert s.take<str>("a")? == .Some("x")
+    assert s.take<str>("a")? is .None
+}
+
+fn claim_has_one_winner_per_interval() needs { Kv, std.sys.Clock.TestControl } fails { sql.Error } {
+    let s = Space.new("jobs")
+    let hour = std.time.seconds(3600)
+    advance_ms(5_000)
+    assert s.claim("digest", hour)?
+    assert s.get<i64>("digest")? == .Some(5_000)
+    assert !s.claim("digest", hour)?
+    assert s.claim("other", hour)?
+    advance_ms(3_599_999)
+    assert !s.claim("digest", hour)?
+    advance_ms(1)
+    assert s.claim("digest", hour)?
+    assert !s.claim("digest", hour)?
+}
+
+fn lists_and_clears_by_prefix() needs { Kv, std.sys.Clock.TestControl } fails { sql.Error } {
+    let s = Space.new("list")
+    let other = Space.new("list2")
+    for key in ["user:b", "user:a", "User:c", "user%d", "zoo"] { s.set(key, key)? }
+    other.set("user:x", "x")?
+    s.set("user:old", "old", ttl(10))?
+    advance_ms(10)
+    // By bytes on both databases, so capitals come first. `%` and `_` mean nothing.
+    assert [i.key.clone() for i in s.list<str>()?] == ["User:c", "user%d", "user:a", "user:b", "zoo"]
+    assert s.list<str>(prefix: "user:")? == [Item<str> { key: "user:a", value: "user:a" }, Item<str> { key: "user:b", value: "user:b" }]
+    assert s.list<str>(prefix: "user_")?.is_empty()
+    assert [i.key.clone() for i in s.list<str>(limit: 2)?] == ["User:c", "user%d"]
+    assert [i.key.clone() for i in s.list<str>(after: "user%d", limit: 2)?] == ["user:a", "user:b"]
+    assert (try s.list<u64>()) is .Err(.Decode)
+    // The expired entry counts.
+    assert s.clear("user:")? == 3
+    assert s.clear()? == 3
+    assert s.list<str>()?.is_empty()
+    assert other.get<str>("user:x")? == .Some("x")
+}
+
+fn purge_deletes_what_expired() needs { Kv, sql.Db, std.sys.Clock.TestControl } fails { sql.Error } {
+    let s = Space.new("purge")
+    s.set("a", 1u64, ttl(10))?
+    s.set("b", 1u64, ttl(11))?
+    s.set("c", 1u64)?
+    advance_ms(10)
+    assert Kv.purge()? == 1
+    assert Kv.purge()? == 0
+    assert sql.scalar<i64>("SELECT count(*) FROM kv_entries", [])? == 2
+}
+
+/// Another writer that gets in between the read and the write of `update`, `times` times.
+layer Kv.Interrupted(times: u64): Kv needs { Kv } {
+    let left: std.sync.Atomic<u64> = std.sync.Atomic.new(times)
+    fn swap(key: str, was: Option<str>, value: str, ttl: Option<std.time.Duration>) -> bool fails { sql.Error } {
+        if left.load(.Relaxed) > 0 {
+            left.store(left.load(.Relaxed) - 1, .Relaxed)
+            match was { .Some(n) => Kv.set(key, "${(std.num.parse_u64(n) ?? 0) * 10 % 1_000_003}", .None)?, .None => Kv.set(key, "7", .None)? }
+        }
+        Kv.swap(key, was, value, ttl)?
+    }
+    ..
+}
+
+fn update_keeps_the_other_write() needs { Kv } fails { sql.Error } {
+    let s = Space.new("counts")
+    // The entry appears after it was read as absent, and then changes once more.
+    provide { Kv.Interrupted(2) } { assert s.update<u64>("n", { was => (was ?? 0) + 1 })? == 71 }
+    assert s.get<u64>("n")? == .Some(71)
+    provide { Kv.Interrupted(std.u64.MAX) } {
+        s.set("busy", 1u64)?
+        // It gives up rather than run forever.
+        assert (try s.update<u64>("busy", { _ => 5 })) is .Err(.Busy)
+    }
+}
+
+/// An empty store and a clock at zero.
+fn fresh() needs { Kv, std.sys.Clock.TestControl } fails { sql.Error } {
+    let _ = Kv.clear("")?
+    std.sys.Clock.Test.reset()
+}
+
+fn every_behavior() needs { sql.Db, Kv, std.sys.Clock.TestControl } fails { sql.Error } {
+    stores_typed_values()?
+    refuses_bad_keys()?
+    fresh()?
+    expired_entries_are_absent()?
+    fresh()?
+    add_writes_only_a_free_key()?
+    take_gives_a_value_once()?
+    fresh()?
+    claim_has_one_winner_per_interval()?
+    fresh()?
+    lists_and_clears_by_prefix()?
+    fresh()?
+    purge_deletes_what_expired()?
+    update_keeps_the_other_write()?
+}
+
+test "the store on sqlite" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, stinger.db.TestDb(migrations()), std.sys.Clock.Test, Kv.Sql } { every_behavior()? }
+    }
+}
+
+fn server_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
+}
+
+@tag("postgres")
+test "the store on postgres" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(server_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), stinger.db.TestDb(migrations()), std.sys.Clock.Test, Kv.Sql } { every_behavior()? }
+    }
+}

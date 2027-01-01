@@ -1,0 +1,204 @@
+/// A key-value store in the app's database: JSON values, each with an optional time to live.
+///
+/// Never read a key and then write it, because another request can change it in between. Each such
+/// decision has one call that makes it: `add` writes a free key, `take` uses a value once, `update`
+/// changes a value and `claim` runs something once per interval.
+///
+/// After Groot's key-value store, https://github.com/AshikNesin/groot, MIT, Ashik Nesin.
+namespace stinger.kv
+
+/// The tables of this package, for a migration of the app. This text never changes.
+pub fn schema_1() -> str {
+    """
+    CREATE TABLE kv_entries (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        expires_at BIGINT
+    );
+    CREATE INDEX kv_entries_expires_at ON kv_entries (expires_at);
+    """
+}
+
+/// The longest key in bytes, with the name of its space. PostgreSQL cannot index much longer ones.
+pub const MAX_KEY: u64 = 1024
+
+/// An entry as it is stored. `value` is JSON.
+@derive(sql.Row, Eq, Show)
+pub struct Raw { pub key: str, pub value: str }
+
+/// The store under [[Space]], which is what an app calls. Keys are whole and values are JSON. An
+/// expired entry counts as absent everywhere, but stays in the table until [[Kv.purge]].
+pub service Kv {
+    fn get(key: str) -> Option<str> fails { sql.Error }
+    fn set(key: str, value: str, ttl: Option<std.time.Duration>) fails { sql.Error }
+    /// Writes `value` only if the entry still is `was`, or is absent for `None`. Of any number of
+    /// calls at once with the same `was`, one returns true.
+    fn swap(key: str, was: Option<str>, value: str, ttl: Option<std.time.Duration>) -> bool fails { sql.Error }
+    /// Deletes an entry and returns its value. Of any number of calls at once, one gets it.
+    fn take(key: str) -> Option<str> fails { sql.Error }
+    /// True for at most one caller until `every` has passed.
+    fn claim(key: str, every: std.time.Duration) -> bool fails { sql.Error }
+    /// Up to `limit` entries whose key starts with `prefix` and comes after `after`, by key.
+    fn list(prefix: str, after: str, limit: u64) -> Vec<Raw> fails { sql.Error }
+    /// Deletes the entries whose key starts with `prefix`, expired ones too, and counts them.
+    fn clear(prefix: str) -> i64 fails { sql.Error }
+    /// Deletes expired entries and counts them. Run it now and then.
+    fn purge() -> i64 fails { sql.Error }
+}
+
+/// Keeps the entries in `kv_entries`. Every decision is one statement, so the database settles races.
+pub layer Kv.Sql: Kv needs { sql.Db, std.sys.Clock } {
+    fn get(key: str) -> Option<str> fails { sql.Error } {
+        sql"SELECT value FROM kv_entries WHERE key = $key AND ${live(now_ms())}".scalar_opt<str>()?
+    }
+
+    fn set(key: str, value: str, ttl: Option<std.time.Duration>) fails { sql.Error } {
+        let expires = expiry(now_ms(), ttl)
+        let _ = sql"INSERT INTO kv_entries (key, value, expires_at) VALUES ($key, $value, $expires) ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at".exec()?
+    }
+
+    fn swap(key: str, was: Option<str>, value: str, ttl: Option<std.time.Duration>) -> bool fails { sql.Error } {
+        let now = now_ms()
+        let expires = expiry(now, ttl)
+        match was {
+            .None => add(key, value, now, expires)?,
+            .Some(old) => sql"UPDATE kv_entries SET value = $value, expires_at = $expires WHERE key = $key AND value = $old AND ${live(now)}".exec()? > 0,
+        }
+    }
+
+    fn take(key: str) -> Option<str> fails { sql.Error } {
+        match sql"DELETE FROM kv_entries WHERE key = $key AND ${live(now_ms())} RETURNING key, value".returning_opt<Raw>()? {
+            .Some(r) => .Some(r.value.clone()),
+            .None => .None,
+        }
+    }
+
+    /// The entry holds the time of the claim and expires with it.
+    fn claim(key: str, every: std.time.Duration) -> bool fails { sql.Error } {
+        let now = now_ms()
+        add(key, "$now", now, expiry(now, .Some(every)))?
+    }
+
+    fn list(prefix: str, after: str, limit: u64) -> Vec<Raw> fails { sql.Error } {
+        // By bytes, which both databases can do, each under a name of its own.
+        let bytes = if sql.Db.dialect() is .Postgres { sql.frag("COLLATE \"C\"") } else { sql.frag("COLLATE BINARY") }
+        sql"SELECT key, value FROM kv_entries WHERE ${starts_with(prefix)} AND key $bytes > $after AND ${live(now_ms())} ORDER BY key $bytes LIMIT $limit".query_as<Raw>()?
+    }
+
+    fn clear(prefix: str) -> i64 fails { sql.Error } { sql"DELETE FROM kv_entries WHERE ${starts_with(prefix)}".exec()? }
+
+    fn purge() -> i64 fails { sql.Error } { sql"DELETE FROM kv_entries WHERE expires_at <= ${now_ms()}".exec()? }
+}
+
+/// Writes an entry unless a live one is there. An expired one is replaced.
+priv fn add(key: str, value: str, now: i64, expires: Option<i64>) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO kv_entries (key, value, expires_at) VALUES ($key, $value, $expires) ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at WHERE kv_entries.expires_at <= $now".exec()? > 0
+}
+
+priv fn live(now: i64) -> sql.Query { sql"(expires_at IS NULL OR expires_at > $now)" }
+
+/// Not LIKE, which ignores case on SQLite and gives `%` and `_` a meaning.
+priv fn starts_with(prefix: str) -> sql.Query { sql"substr(key, 1, length($prefix)) = $prefix" }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn expiry(now: i64, ttl: Option<std.time.Duration>) -> Option<i64> {
+    // Nanoseconds in an i64 are too few milliseconds for this sum to overflow.
+    match ttl { .Some(d) => .Some(now + d.ns / 1_000_000), .None => .None }
+}
+
+/// A part of the store whose keys all start with a name, and the typed way to use it.
+///
+///     let codes = stinger.kv.Space.new("login-code")
+///     codes.set(email, code, .Some(std.time.seconds(600)))?
+///     let once = codes.take<str>(email)?
+///
+/// A value that is not a `T` fails with `sql.Error.Decode`, and a key that is empty, too long or
+/// holds a NUL byte with `sql.Error.Usage`.
+@derive(Eq, Show)
+pub struct Space { priv prefix: str }
+
+/// The entries under `name:`. Do not use a name that starts with the name of another space and a colon.
+pub fn Space.new(name: str) -> Space { Space { prefix: "$name:" } }
+
+@derive(Eq, Show)
+pub struct Item<T> { pub key: str, pub value: T }
+
+pub fn Space.get<T: std.Json>(s: Space, key: str) -> Option<T> needs { Kv } fails { sql.Error } {
+    decoded<T>(Kv.get(s.full(key)?)?)?
+}
+
+/// Writes an entry. Without `ttl` it stays until it is deleted, also if it had a time to live.
+pub fn Space.set<T: std.Json>(s: Space, key: str, value: T, ttl: Option<std.time.Duration> = .None) needs { Kv } fails { sql.Error } {
+    Kv.set(s.full(key)?, std.json.encode(value), ttl)?
+}
+
+/// Writes an entry if its key is free, and says whether it did.
+pub fn Space.add<T: std.Json>(s: Space, key: str, value: T, ttl: Option<std.time.Duration> = .None) -> bool needs { Kv } fails { sql.Error } {
+    Kv.swap(s.full(key)?, .None, std.json.encode(value), ttl)?
+}
+
+/// Writes what `change` makes of the current value and returns it. When another write comes in
+/// between, `change` runs again on the new value, so no update is lost and `change` must not do
+/// anything else. Fails with `Busy` if that happens [[MAX_TRIES]] times.
+pub fn Space.update<T: std.Json>(s: Space, key: str, change: |Option<T>| -> T, ttl: Option<std.time.Duration> = .None) -> T needs { Kv } fails { sql.Error } {
+    let full = s.full(key)?
+    for _ in 0..MAX_TRIES {
+        let was = Kv.get(full)?
+        let next = change(decoded<T>(was)?)
+        if Kv.swap(full, was, std.json.encode(next), ttl)? { return next }
+    }
+    fail .Busy
+}
+
+/// Every lost try is another caller's success, so only a flood of writes gets here.
+pub const MAX_TRIES: u64 = 1000
+
+/// Deletes an entry and returns its value: of any number of callers at once, one gets it.
+pub fn Space.take<T: std.Json>(s: Space, key: str) -> Option<T> needs { Kv } fails { sql.Error } {
+    decoded<T>(Kv.take(s.full(key)?)?)?
+}
+
+/// True for at most one caller until `every` has passed, in any process that uses this database.
+/// `get<i64>` then returns when that was, in milliseconds since 1970.
+pub fn Space.claim(s: Space, key: str, every: std.time.Duration) -> bool needs { Kv } fails { sql.Error } {
+    Kv.claim(s.full(key)?, every)?
+}
+
+/// Says whether there was an entry to delete.
+pub fn Space.delete(s: Space, key: str) -> bool needs { Kv } fails { sql.Error } { Kv.take(s.full(key)?)?.is_some() }
+
+/// Which entries [[Space.list]] returns.
+pub struct Page { pub prefix: str = "", pub after: str = "", pub limit: u64 = 100 }
+
+/// A page of entries in the order of their keys' bytes. For the next one, pass the last key as `after`.
+///
+///     codes.list<str>(prefix: "ada", limit: 20)?
+pub fn Space.list<T: std.Json>(s: Space, page: Page = Page {}) -> Vec<Item<T>> needs { Kv } fails { sql.Error } {
+    let out: Vec<Item<T>> = []
+    for r in entries(s, page)? {
+        out.push(Item<T> { key: r.key.clone(), value: std.json.decode<T>(r.value) catch { std.json.Bad { .. } => fail .Decode } })
+    }
+    out
+}
+
+priv fn entries(s: Space, page: Page) -> Vec<Raw> needs { Kv } fails { sql.Error } {
+    let after = if page.after == "" { "" } else { "${s.prefix}${page.after}" }
+    [Raw { key: r.key[s.prefix.len()..r.key.len()].clone(), value: r.value.clone() } for r in Kv.list("${s.prefix}${page.prefix}", after, page.limit)?]
+}
+
+/// Deletes the entries whose key starts with `prefix`, or all of this space, and counts them.
+pub fn Space.clear(s: Space, prefix: str = "") -> i64 needs { Kv } fails { sql.Error } { Kv.clear("${s.prefix}$prefix")? }
+
+priv fn Space.full(s: Space, key: str) -> str fails { sql.Error } {
+    let full = "${s.prefix}$key"
+    if key.is_empty() || full.len() > MAX_KEY || full.contains("\0") { fail .Usage }
+    full
+}
+
+priv fn decoded<T: std.Json>(text: Option<str>) -> Option<T> fails { sql.Error } {
+    match text {
+        .None => .None,
+        .Some(t) => .Some(std.json.decode<T>(t) catch { std.json.Bad { .. } => fail .Decode }),
+    }
+}

@@ -1,0 +1,109 @@
+/// Several connections that commit, as separate processes would.
+namespace stinger.kv
+
+const RACERS: u64 = 8
+const ROUNDS: u64 = 25
+
+/// What one racer got out of all rounds.
+@derive(Copy)
+struct Wins { added: u64, taken: u64, claimed: u64, failed: u64 }
+
+/// Does everything that only one of the racers may win. All use the same keys in the same order.
+fn race_once() -> Wins needs { Kv } {
+    let s = Space.new("race")
+    let w = Wins { added: 0, taken: 0, claimed: 0, failed: 0 }
+    for i in 0..ROUNDS {
+        let done: Result<(), sql.Error> = try {
+            if s.add("add-$i", i)? { w.added += 1 }
+            if s.claim("claim-$i", std.time.seconds(3600))? { w.claimed += 1 }
+            if s.take<u64>("take-$i")? is .Some(_) { w.taken += 1 }
+            let _ = s.update<u64>("count", { was => (was ?? 0) + 1 })?
+        }
+        if done.is_err() { w.failed += 1 }
+    }
+    w
+}
+
+fn prepare() needs { Kv } fails { sql.Error } {
+    let s = Space.new("race")
+    for i in 0..ROUNDS {
+        s.set("take-$i", i)?
+        // Claims and adds also race for a key that an expired entry holds.
+        if i % 2 == 0 {
+            s.set("add-$i", 99u64, .Some(std.time.millis(0)))?
+            s.set("claim-$i", 99u64, .Some(std.time.millis(0)))?
+        }
+    }
+}
+
+/// Each round has one winner, and no update is lost.
+fn judge(all: [Wins]) needs { Kv } fails { sql.Error } {
+    let sum = Wins { added: 0, taken: 0, claimed: 0, failed: 0 }
+    for w in all {
+        sum.added += w.added
+        sum.taken += w.taken
+        sum.claimed += w.claimed
+        sum.failed += w.failed
+    }
+    assert sum.failed == 0
+    assert sum.added == ROUNDS
+    assert sum.taken == ROUNDS
+    assert sum.claimed == ROUNDS
+    assert Space.new("race").get<u64>("count")? == .Some(RACERS * ROUNDS)
+}
+
+fn race() needs { Kv, std.tasks.Tasks } fails { sql.Error } {
+    prepare()?
+    let all: Vec<Wins> = []
+    scope {
+        let racers = Vec.new_linear<std.tasks.Task<Wins, std.tasks.NoError>>()
+        for _ in 0..RACERS { racers.push_linear(fork { race_once() }) }
+        for r in move racers { all.push(r.join_ok()) }
+    }
+    judge(all)?
+}
+
+@tag("postgres")
+test "one winner and no lost update between connections on postgres" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Disabled } {
+        let name = "stinger_kv_race_${std.sys.Process.pid()}"
+        let server = sql.pg.Pool.open_url(server_url())?
+        defer server.close()
+        provide { sql.pg.Pooled(server) } {
+            let _ = sql.exec("CREATE DATABASE $name", [])?
+            defer { let _ = (try sql.exec("DROP DATABASE $name WITH (FORCE)", [])).ok() }
+            let parts = server_url().split("/")
+            let pool = sql.pg.Pool.open_url("${std.text.join(parts.slice(0, parts.len() - 1), "/")}/$name")?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = sql.migrate(migrations())?
+                // A clock that stands still, so that no claim ends during the race.
+                provide { std.sys.Clock.Test, Kv.Sql } { race()? }
+            }
+        }
+    }
+}
+
+test "one winner and no lost update between connections on sqlite" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("stinger")?
+        defer dir.close() ?? ()
+        let file = dir.join("app.db")?
+        provide { sql.sqlite.Open(file, .{}) } {
+            let _ = sql.migrate(migrations())?
+            provide { std.sys.Clock.Test, Kv.Sql } { prepare()? }
+        }
+        let all: Vec<Wins> = []
+        scope {
+            // Each opens the file for itself, as a process would.
+            let racers = Vec.new_linear<std.tasks.Task<Wins, sql.Error>>()
+            for _ in 0..RACERS {
+                racers.push_linear(fork { provide { sql.sqlite.Open(file, .{ busy_ms: 60_000 }), std.sys.Clock.Test, Kv.Sql } { race_once() } })
+            }
+            for r in move racers {
+                match r.join() { .Ok(w) => all.push(w), .Err(_) => all.push(Wins { added: 0, taken: 0, claimed: 0, failed: ROUNDS }) }
+            }
+        }
+        provide { sql.sqlite.Open(file, .{}), std.sys.Clock.Test, Kv.Sql } { judge(all)? }
+    }
+}
