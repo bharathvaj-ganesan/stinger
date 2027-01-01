@@ -1,0 +1,362 @@
+/// The API over the queue, for administrators only: whoever may use it can run any job of the app
+/// with any input. Mount it like any other service:
+///
+///     @http.mount(path: "/api/jobs")
+///     fn jobs(mut r: http.At<stinger.jobs.Admin.Http.Routes>) -> http.Response
+///
+/// It covers Groot's `packages/jobs/src/server/routes.ts` (Ashik Nesin, MIT).
+namespace stinger.jobs
+
+/// A job without its input and output, which can be large: [[Detail]] has them. Times are RFC 3339.
+@derive(std.Json, Eq, Show)
+pub struct Job {
+    pub id: str, pub name: str, pub state: State, pub priority: i64,
+    /// How often it was started.
+    pub attempts: i64,
+    /// Retries after a failure, and how many of them are used up.
+    pub retries: i64, pub retries_used: i64,
+    pub retry_delay_seconds: i64, pub timeout_seconds: i64,
+    pub singleton_key: Option<str>,
+    pub run_at: str, pub started_at: Option<str>, pub finished_at: Option<str>, pub created_at: str,
+    /// Why the last attempt failed.
+    pub error: Option<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Detail { pub job: Job, pub input: std.json.Value, pub output: std.json.Value }
+
+@derive(std.Json, Eq, Show)
+pub struct Page {
+    pub jobs: Vec<Job>,
+    /// All that match, not only these.
+    pub total: i64,
+}
+
+/// How many jobs are in each state.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Stats { pub created: i64 = 0, pub active: i64 = 0, pub completed: i64 = 0, pub failed: i64 = 0, pub cancelled: i64 = 0 }
+
+@derive(std.Json, Eq, Show)
+pub struct LogLine { pub id: i64, pub level: str, pub message: str, pub data: std.json.Value, pub logged_at: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Scheduled {
+    pub name: str, pub cron: str, pub time_zone: str, pub input: std.json.Value,
+    /// Whether the code declares a schedule for this job. Edits here win over it until it changes.
+    pub declared: bool,
+    pub next_at: Option<str>, pub last_at: Option<str>, pub created_at: str, pub updated_at: str,
+}
+
+priv fn no_input() -> std.json.Value { std.json.object().finish() }
+
+/// A job to enqueue. What is left out keeps the setting of its declaration.
+@derive(std.Json)
+pub struct Order {
+    pub name: str, pub input: std.json.Value = no_input(),
+    pub delay_seconds: Option<u64> = .None, pub priority: Option<i64> = .None, pub retries: Option<u64> = .None,
+    pub retry_delay_seconds: Option<u64> = .None, pub timeout_seconds: Option<u64> = .None, pub singleton_key: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Scheduled.Input { pub cron: str, pub time_zone: str = "UTC", pub input: std.json.Value = no_input() }
+
+/// The job an order or a rerun made. With a singleton key it can be one that was there before.
+@derive(std.Json, Eq, Show)
+pub struct Enqueued { pub id: str }
+
+@derive(std.Json)
+pub struct Selection { pub ids: Vec<str> }
+
+@derive(std.Json, Eq, Show)
+pub struct Rerun { pub id: str, pub new_id: Option<str>, pub error: Option<str> }
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Purged { pub deleted: u64 }
+
+@derive(http.Api, stinger.http.Declared)
+pub service Admin {
+    /// The newest jobs first, 50 unless `limit` says otherwise. `search` finds part of a name or an
+    /// ID, and `from` and `to` are RFC 3339 times of creation.
+    @http.get(path: "/") @stinger.http.admin
+    @http.query_params(state, name, search, from, to, limit, offset)
+    fn list(state: Option<str>, name: Option<str>, search: Option<str>, from: Option<str>, to: Option<str>, limit: Option<u64>, offset: Option<u64>) -> Page fails { http.Answered }
+
+    @http.get(path: "/stats") @stinger.http.admin
+    fn stats() -> Stats fails { http.Answered }
+
+    /// The jobs of this program with their settings.
+    @http.get(path: "/kinds") @stinger.http.admin
+    fn kinds() -> Vec<Kind>
+
+    /// The names of those jobs and of every job in the queue, to choose from in a filter.
+    @http.get(path: "/names") @stinger.http.admin
+    fn names() -> Vec<str> fails { http.Answered }
+
+    @http.post(path: "/", status: 201) @stinger.http.admin
+    @http.body(order)
+    fn add(order: Order) -> Enqueued fails { http.Answered }
+
+    /// Reruns up to 500 jobs and says for each how it went.
+    @http.post(path: "/rerun") @stinger.http.admin
+    @http.body(selection)
+    fn rerun_all(selection: Selection) -> Vec<Rerun> fails { http.Answered }
+
+    /// Deletes every job in a state, with its logs.
+    @http.delete(path: "/state/{state}") @stinger.http.admin
+    fn purge(state: str) -> Purged fails { http.Answered }
+
+    @http.get(path: "/schedules") @stinger.http.admin
+    fn schedules() -> Vec<Scheduled> fails { http.Answered }
+
+    /// Creates or changes the schedule of a job. Each job has at most one.
+    @http.put(path: "/schedules/{name}") @stinger.http.admin
+    @http.body(input)
+    fn set_schedule(name: str, input: Scheduled.Input) -> Scheduled fails { http.Answered }
+
+    @http.delete(path: "/schedules/{name}", status: 204) @stinger.http.admin
+    fn remove_schedule(name: str) fails { http.Answered }
+
+    @http.get(path: "/{id}") @stinger.http.admin
+    fn get(id: str) -> Detail fails { http.Answered }
+
+    /// Up to 500 lines in order. `after` is the `id` of the last line that is known already.
+    @http.get(path: "/{id}/logs") @stinger.http.admin
+    @http.query_params(after, limit)
+    fn logs(id: str, after: Option<i64>, limit: Option<u64>) -> Vec<LogLine> fails { http.Answered }
+
+    @http.delete(path: "/{id}", status: 204) @stinger.http.admin
+    fn delete(id: str) fails { http.Answered }
+
+    @http.post(path: "/{id}/retry", status: 204) @stinger.http.admin
+    fn retry(id: str) fails { http.Answered }
+
+    @http.post(path: "/{id}/resume", status: 204) @stinger.http.admin
+    fn resume(id: str) fails { http.Answered }
+
+    /// A handler that is running is not interrupted, but its result is dropped.
+    @http.post(path: "/{id}/cancel", status: 204) @stinger.http.admin
+    fn cancel(id: str) fails { http.Answered }
+
+    @http.post(path: "/{id}/rerun", status: 201) @stinger.http.admin
+    fn rerun(id: str) -> Enqueued fails { http.Answered }
+}
+
+/// The access rules of [[Admin]] at the path it is mounted at, for `stinger.http.Stack`.
+pub fn admin_rules(mount: str) -> Vec<stinger.http.Rule> { stinger.http.rules(mount, Admin.Http.contract(), Admin.access()) }
+
+const MOST: u64 = 500
+
+pub layer Admin.Sql: Admin needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, stinger.http.Current, Wake } {
+    fn list(state: Option<str>, name: Option<str>, search: Option<str>, from: Option<str>, to: Option<str>, limit: Option<u64>, offset: Option<u64>) -> Page fails { http.Answered } {
+        let most = within(limit, 50)?
+        let skip = std.num.min(offset ?? 0, 1_000_000_000)
+        let parts: Vec<sql.Query> = []
+        if state is .Some(s) { parts.push(sql"state = ${state_of(s)?.text()}") }
+        if name is .Some(n) && n != "" { parts.push(sql"name = ${no_nul(n)}") }
+        if search is .Some(s) && !s.trim().is_empty() {
+            let pattern = "%${std.text.ascii_lower_str(no_nul(s.trim())).replace("!", "!!").replace("%", "!%").replace("_", "!_")}%"
+            parts.push(sql"(lower(name) LIKE $pattern ESCAPE '!' OR id LIKE $pattern ESCAPE '!')")
+        }
+        if from is .Some(t) { parts.push(sql"created_at >= ${ms_of("from", t)?}") }
+        if to is .Some(t) { parts.push(sql"created_at <= ${ms_of("to", t)?}") }
+        let chosen = sql.where_all(parts)
+        let total = stinger.http.db(try sql"SELECT count(*) FROM jobs_queue $chosen".scalar<i64>())?
+        let rows = stinger.http.db(try sql"SELECT $SHOWN FROM jobs_queue $chosen ORDER BY created_at DESC, id DESC LIMIT $most OFFSET $skip".query_as<Row>())?
+        Page { jobs: [shown(r) for r in rows], total }
+    }
+
+    fn stats() -> Stats fails { http.Answered } {
+        let all = Stats {}
+        for c in stinger.http.db(try sql"SELECT state, count(*) AS jobs FROM jobs_queue GROUP BY state".query_as<Count>())? {
+            match c.state { .Created => all.created = c.jobs, .Active => all.active = c.jobs, .Completed => all.completed = c.jobs, .Failed => all.failed = c.jobs, .Cancelled => all.cancelled = c.jobs }
+        }
+        all
+    }
+
+    fn kinds() -> Vec<Kind> { Registry.kinds() }
+
+    fn names() -> Vec<str> fails { http.Answered } {
+        let all = stinger.http.db(try sql.column<str>(sql"SELECT DISTINCT name FROM jobs_queue"))?
+        for k in Registry.kinds() { if !all.contains(k.name) { all.push(k.name.clone()) } }
+        all.sort()
+        all
+    }
+
+    fn add(order: Order) -> Enqueued fails { http.Answered } {
+        let errors: Vec<stinger.http.FieldError> = []
+        for (field, value, most) in [("delay_seconds", order.delay_seconds, YEAR_SECONDS), ("retry_delay_seconds", order.retry_delay_seconds, YEAR_SECONDS), ("timeout_seconds", order.timeout_seconds, YEAR_SECONDS), ("retries", order.retries, 100)] {
+            if value is .Some(n) && n > most { errors.push(.{ field: field.clone(), message: "must be at most $most" }) }
+        }
+        if order.timeout_seconds == .Some(0) { errors.push(.{ field: "timeout_seconds", message: "must be at least 1" }) }
+        if order.priority is .Some(p) && (p > 1_000_000 || p < -1_000_000) { errors.push(.{ field: "priority", message: "must be from -1000000 to 1000000" }) }
+        if order.singleton_key is .Some(key) && (key == "" || key.len() > 200 || key.contains("\0")) { errors.push(.{ field: "singleton_key", message: "must be 1 to 200 bytes" }) }
+        if !errors.is_empty() { fail stinger.http.invalid(errors) }
+        let input = std.json.encode(order.input)
+        let kind = may(try runnable(order.name, input))?
+        let options = Options {
+            delay_seconds: order.delay_seconds, priority: order.priority, retries: order.retries, retry_delay_seconds: order.retry_delay_seconds,
+            timeout_seconds: order.timeout_seconds, singleton_key: order.singleton_key.clone(),
+        }
+        Enqueued { id: stinger.http.db(try insert(kind, input, options))? }
+    }
+
+    fn rerun_all(selection: Selection) -> Vec<Rerun> fails { http.Answered } {
+        if selection.ids.is_empty() || selection.ids.len() > MOST { fail stinger.http.invalid([.{ field: "ids", message: "must name 1 to $MOST jobs" }]) }
+        let out: Vec<Rerun> = []
+        for id in selection.ids {
+            out.push(match try rerun(id) {
+                .Ok(new) => Rerun { id: id.clone(), new_id: .Some(new.clone()), error: .None },
+                .Err(why) => Rerun { id: id.clone(), new_id: .None, error: .Some(sentence(why)) },
+            })
+        }
+        out
+    }
+
+    fn purge(state: str) -> Purged fails { http.Answered } {
+        let chosen = state_of(state)?
+        // Jobs that arrive meanwhile are not meant.
+        let now = now_ms()
+        Purged { deleted: stinger.http.db(try delete_where(sql"state = ${chosen.text()} AND created_at <= $now"))? }
+    }
+    fn schedules() -> Vec<Scheduled> fails { http.Answered } {
+        let rows = stinger.http.db(try sql"SELECT $SCHEDULED FROM jobs_schedules WHERE NOT removed ORDER BY name".query_as<Schedule>())?
+        [scheduled(r) for r in rows]
+    }
+
+    fn set_schedule(name: str, input: Scheduled.Input) -> Scheduled fails { http.Answered } {
+        let text = std.json.encode(input.input)
+        let _ = may(try runnable(name, text))?
+        let now = now_ms()
+        let next = next_fire(input.cron, input.time_zone, now) catch { BadSchedule { field, reason } => fail stinger.http.invalid([.{ field, message: reason }]) }
+        scheduled(stinger.http.db(try sql"""
+            INSERT INTO jobs_schedules (name, cron, time_zone, input, declared, removed, next_at, created_at, updated_at)
+            VALUES ($name, ${input.cron}, ${input.time_zone}, $text, '', ${false}, $next, $now, $now)
+            ON CONFLICT (name) DO UPDATE SET cron = excluded.cron, time_zone = excluded.time_zone, input = excluded.input,
+                removed = excluded.removed, next_at = excluded.next_at, updated_at = excluded.updated_at
+            RETURNING $SCHEDULED
+            """.returning_one<Schedule>())?)
+    }
+
+    fn remove_schedule(name: str) fails { http.Answered } {
+        // The row of a declared schedule stays, so that the next start does not bring it back.
+        let gone = stinger.http.db(try sql"UPDATE jobs_schedules SET removed = ${true}, next_at = NULL, updated_at = ${now_ms()} WHERE name = $name AND NOT removed".exec())?
+        if gone == 0 { fail stinger.http.problem(404, "schedule_not_found", "") }
+    }
+
+    fn get(id: str) -> Detail fails { http.Answered } {
+        let row = stinger.http.db(try sql"SELECT $SHOWN FROM jobs_queue WHERE id = $id".query_opt<Row>())?
+        let large = stinger.http.db(try sql"SELECT input, output FROM jobs_queue WHERE id = $id".query_opt<Large>())?
+        match (row, large) {
+            (.Some(r), .Some(l)) => Detail { job: shown(r), input: json_of(.Some(l.input.clone())), output: json_of(l.output) },
+            _ => fail refusal(.NotFound),
+        }
+    }
+
+    fn logs(id: str, after: Option<i64>, limit: Option<u64>) -> Vec<LogLine> fails { http.Answered } {
+        let most = within(limit, MOST)?
+        let rows = stinger.http.db(try sql"""
+            SELECT id, level, message, data, logged_at FROM jobs_logs WHERE job_id = $id AND id > ${after ?? 0} ORDER BY id LIMIT $most
+            """.query_as<Line>())?
+        if rows.is_empty() { let _ = may(try stored(id))? }
+        [LogLine { id: r.id, level: r.level.clone(), message: r.message.clone(), data: json_of(r.data), logged_at: text_of(r.logged_at) } for r in rows]
+    }
+
+    fn delete(id: str) fails { http.Answered } { may(try act(id, .Delete))? }
+    fn retry(id: str) fails { http.Answered } { may(try act(id, .Retry))? }
+    fn resume(id: str) fails { http.Answered } { may(try act(id, .Resume))? }
+    fn cancel(id: str) fails { http.Answered } { may(try act(id, .Cancel))? }
+    fn rerun(id: str) -> Enqueued fails { http.Answered } { Enqueued { id: may(try rerun(id))? } }
+}
+
+const SHOWN: sql.Query = sql.frag("id, name, state, priority, attempts, retries, retries_used, retry_delay_seconds, timeout_seconds, singleton_key, run_at, started_at, finished_at, created_at, error")
+const SCHEDULED: sql.Query = sql.frag("name, cron, time_zone, input, declared, next_at, last_at, created_at, updated_at")
+
+@derive(sql.Row)
+priv struct Row {
+    id: str, name: str, state: State, priority: i64, attempts: i64, retries: i64, retries_used: i64, retry_delay_seconds: i64, timeout_seconds: i64,
+    singleton_key: Option<str>, run_at: i64, started_at: Option<i64>, finished_at: Option<i64>, created_at: i64, error: Option<str>,
+}
+@derive(sql.Row)
+priv struct Large { input: str, output: Option<str> }
+@derive(Copy, sql.Row)
+priv struct Count { state: State, jobs: i64 }
+@derive(sql.Row)
+priv struct Line { id: i64, level: str, message: str, data: Option<str>, logged_at: i64 }
+@derive(sql.Row)
+priv struct Schedule {
+    name: str, cron: str, time_zone: str, input: str, declared: str, next_at: Option<i64>, last_at: Option<i64>, created_at: i64, updated_at: i64,
+}
+
+priv fn shown(r: Row) -> Job {
+    Job {
+        id: r.id.clone(), name: r.name.clone(), state: r.state, priority: r.priority, attempts: r.attempts, retries: r.retries, retries_used: r.retries_used,
+        retry_delay_seconds: r.retry_delay_seconds, timeout_seconds: r.timeout_seconds, singleton_key: r.singleton_key.clone(),
+        run_at: text_of(r.run_at), started_at: maybe_text_of(r.started_at), finished_at: maybe_text_of(r.finished_at),
+        created_at: text_of(r.created_at), error: r.error.clone(),
+    }
+}
+
+priv fn scheduled(r: Schedule) -> Scheduled {
+    Scheduled {
+        name: r.name.clone(), cron: r.cron.clone(), time_zone: r.time_zone.clone(), input: json_of(.Some(r.input.clone())), declared: r.declared != "",
+        next_at: maybe_text_of(r.next_at), last_at: maybe_text_of(r.last_at), created_at: text_of(r.created_at), updated_at: text_of(r.updated_at),
+    }
+}
+
+priv fn text_of(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+priv fn maybe_text_of(ms: Option<i64>) -> Option<str> { match ms { .Some(at) => .Some(text_of(at)), .None => .None } }
+priv fn json_of(text: Option<str>) -> std.json.Value {
+    match text { .Some(t) => std.json.decode<std.json.Value>(t) ?? std.json.Value.Str { value: t.clone() }, .None => .Null }
+}
+
+priv fn ms_of(field: str, text: str) -> i64 fails { http.Answered } {
+    let at = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => fail stinger.http.invalid([.{ field: field.clone(), message: "must be a time like 2026-01-31T09:00:00Z" }]) }
+    at.ns / 1_000_000
+}
+
+priv fn state_of(text: str) -> State fails { http.Answered } {
+    let .Some(state) = State.parse(text) else { fail stinger.http.invalid([.{ field: "state", message: "must be created, active, completed, failed or cancelled" }]) }
+    state
+}
+
+priv fn within(limit: Option<u64>, usual: u64) -> u64 fails { http.Answered } {
+    let most = limit ?? usual
+    if most == 0 || most > MOST { fail stinger.http.invalid([.{ field: "limit", message: "must be from 1 to $MOST" }]) }
+    most
+}
+
+priv fn may<T>(move answer: Result<T, Refused>) -> T needs { stinger.http.Current } fails { http.Answered } {
+    match move answer {
+        .Ok(value) => value,
+        .Err(why) => {
+            if why is .Database { cause } { stinger.http.db<()>(.Err(cause))? }
+            fail refusal(why)
+        },
+    }
+}
+
+priv fn refusal(why: Refused) -> http.Answered {
+    let said = sentence(why)
+    match why {
+        .NotFound => stinger.http.problem(404, "job_not_found", said),
+        .NotAllowed { .. } => stinger.http.problem(409, "job_action_not_allowed", said),
+        .KeyTaken => stinger.http.problem(409, "job_key_taken", said),
+        .NotRegistered { .. } => stinger.http.problem(422, "job_not_registered", said),
+        .Unfit { field, .. } => stinger.http.invalid([.{ field: if field == "" { "input" } else { "input.$field" }, message: said }]),
+        .Database { .. } => stinger.http.problem(503, "database_unavailable", said),
+    }
+}
+
+priv fn sentence(why: Refused) -> str {
+    match why {
+        .NotFound => "There is no such job.",
+        .NotAllowed { action, state } => {
+            let states: Vec<str> = [s.text() for s in action.allowed_from()]
+            "A job that is ${state.text()} cannot be changed with ${action.text()}. That takes one that is ${std.text.join(states, " or ")}."
+        },
+        .KeyTaken => "Another job with the same singleton key waits or runs.",
+        .NotRegistered { name } => "This program has no job \"$name\".",
+        .Unfit { error, .. } => error.clone(),
+        .Database { .. } => "The database did not answer. Try again.",
+    }
+}

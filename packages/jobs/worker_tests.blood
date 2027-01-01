@@ -1,0 +1,225 @@
+/// The worker with real threads and real connections. Nothing here sleeps to let something happen:
+/// the tests wait for a handler to say where it is.
+namespace stinger.jobs
+
+/// No job could run in time by polling, so what runs was announced.
+const NO_POLL: WorkerOptions = WorkerOptions { poll_ms: 3_600_000 }
+
+
+fn prepare() needs { sql.Db } fails { sql.Error } {
+    for statement in migrations() { let _ = sql.migrate([statement.clone()])? }
+}
+
+fn runs_at_once_and_reports() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails { sql.Error } {
+    with_worker(NO_POLL) {
+        let id = Work.Jobs.send(letter("ada"), .{})?
+        assert Bench.next() == "ada 1"
+        // Committed after the worker was told.
+        change(id)?
+        assert Bench.next() == "bob 1"
+    }
+    assert sql.scalar<i64>("SELECT count(*) FROM jobs_queue WHERE state = 'completed'", [])? == 2
+}
+
+fn change(id: str) needs { sql.Db, std.sys.Clock, std.sys.Random, Wake } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| { provide { sql.InTx(tx.id()) } {
+        let _ = Work.Jobs.send(letter("bob"), .{})?
+        let _ = sql"UPDATE jobs_queue SET priority = 1 WHERE id = $id".exec()?
+    } })?
+}
+
+fn runs_so_many_at_once() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails { sql.Error } {
+    let ids = [Work.Jobs.send(letter("held"), .{})? for _ in 0..5]
+    with_worker(.{ workers: 2, poll_ms: 3_600_000 }) {
+        let _ = Bench.next()
+        let _ = Bench.next()
+        assert sql.scalar<i64>("SELECT count(*) FROM jobs_queue WHERE state = 'active'", [])? == 2
+        assert Bench.notes().len() == 2
+        Bench.open()
+        for _ in 0..3 { let _ = Bench.next() }
+    }
+    for id in ids { assert see(id)?.state == .Completed }
+}
+
+/// `body` returns while a job runs.
+fn lets_a_job_finish() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails { sql.Error } {
+    let id = Work.Jobs.send(letter("held"), .{})?
+    with_worker(NO_POLL) { let _ = Bench.next(); Bench.open() }
+    assert see(id)?.state == .Completed
+}
+
+fn gives_back_what_takes_too_long() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails { sql.Error } {
+    let id = Work.Jobs.send(letter("held"), .{})?
+    with_worker(.{ poll_ms: 3_600_000, drain_ms: 0 }) { let _ = Bench.next() }
+    let seen = see(id)?
+    assert (seen.state, seen.retries_used, seen.attempts) == (.Created, 0, 1)
+}
+
+fn stops_an_attempt_when_its_time_is_up() needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails { sql.Error } {
+    let id = Work.Jobs.send(letter("held"), .{ timeout_seconds: .Some(1), retries: .Some(0) })?
+    assert run_tick()? == Tick { claimed: 1, failed: 1 }
+    assert see(id)?.error == .Some("Timed out after 1 seconds.")
+}
+
+layer Running = { LocalWake, AllWork }
+
+fn every_worker_behavior() needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { sql.Error, BadJobs } {
+    prepare()?
+    provide { NoWake } { assert (try change_and_enqueue(true)) == .Err(.Usage) }
+    assert count()? == 0
+    provide { Running } { runs_at_once_and_reports()? }
+    provide { Running } { runs_so_many_at_once()? }
+    provide { Running } { lets_a_job_finish()? }
+    provide { Running } { gives_back_what_takes_too_long()? }
+    let _ = sql.exec("DELETE FROM jobs_queue", [])?
+    provide { Running } { stops_an_attempt_when_its_time_is_up()? }
+}
+
+@timeout(ms: 60000)
+test "the worker on sqlite" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("stinger-jobs")?
+        defer dir.close() ?? ()
+        let file = dir.join("app.db")?
+        provide { sql.sqlite.Open(file, .{ readers: 4 }) } { every_worker_behavior()? }
+    }
+}
+
+/// A database on the server that is dropped afterwards.
+linear struct Scratch { name: str }
+fn Scratch.new(what: str) -> Scratch needs { sql.Db, std.sys.Process } fails { sql.Error } {
+    let name = "stinger_jobs_${what}_${std.sys.Process.pid()}"
+    let _ = sql.exec("CREATE DATABASE $name", [])?
+    Scratch { name }
+}
+fn Scratch.url(s: Scratch) -> str needs { std.sys.Env } {
+    let parts = server_url().split("/")
+    "${std.text.join(parts.slice(0, parts.len() - 1), "/")}/${s.name}"
+}
+fn Scratch.drop(move s: Scratch) needs { sql.Db } {
+    let Scratch { name } = move s
+    let _ = (try sql.exec("DROP DATABASE $name WITH (FORCE)", [])).ok()
+}
+
+@tag("postgres") @timeout(ms: 60000)
+test "the worker on postgres" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, crypto.Unaudited, tls.Disabled } {
+        let server = sql.pg.Pool.open_url(server_url())?
+        defer server.close()
+        provide { sql.pg.Pooled(server) } {
+            let scratch = Scratch.new("worker")?
+            defer scratch.drop()
+            let pool = sql.pg.Pool.open_url(scratch.url())?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { every_worker_behavior()? }
+        }
+    }
+}
+
+const RACED: u64 = 60
+
+/// Claims until nothing is left, and returns `job:claim` of everything it got.
+fn grab_all() -> Vec<str> needs { sql.Db, std.sys.Clock } {
+    let mine: Vec<str> = []
+    while true {
+        let got = claim(["send"], 3) ?? []
+        if got.is_empty() { return mine }
+        for c in got { mine.push("${c.id}:${c.attempts}") }
+    }
+    mine
+}
+
+/// Opens the file for itself, as a process would.
+fn grab_from(file: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { provide { sql.sqlite.Open(file, .{ busy_ms: 30_000 }) } { grab_all() } } catch { e => ["$e"] }
+}
+
+/// Checks that the racers got every job, and none twice.
+fn judge(all: Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let distinct: Set<str> = Set.new()
+    for a in all { assert distinct.insert(a.clone()) }
+    assert distinct.len() == RACED
+    assert sql.scalar<i64>("SELECT count(*) FROM jobs_queue WHERE state = 'active' AND attempts = 1", [])? == RACED.to_i64()
+}
+
+fn fill() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    prepare()?
+    provide { NoWake } { for _ in 0..RACED { let _ = Work.Jobs.send(letter("ada"), .{})? } }
+}
+
+test "processes that claim together never get the same attempt on sqlite" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("stinger-jobs")?
+        defer dir.close() ?? ()
+        let file = dir.join("app.db")?
+        provide { sql.sqlite.Open(file, .{}) } {
+            fill()?
+            let all: Vec<str> = []
+            scope {
+                let racers = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+                for _ in 0..4 { racers.push_linear(fork { grab_from(file) }) }
+                for r in move racers { for a in r.join_ok() { all.push(a.clone()) } }
+            }
+            judge(all)?
+        }
+    }
+}
+
+@tag("postgres")
+test "processes that claim together never get the same attempt on postgres" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Disabled } {
+        let server = sql.pg.Pool.open_url(server_url())?
+        defer server.close()
+        provide { sql.pg.Pooled(server) } {
+            let scratch = Scratch.new("race")?
+            defer scratch.drop()
+            let pool = sql.pg.Pool.open_url(scratch.url())?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                fill()?
+                let all: Vec<str> = []
+                scope {
+                    let racers = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+                    for _ in 0..6 { racers.push_linear(fork { grab_all() }) }
+                    for r in move racers { for a in r.join_ok() { all.push(a.clone()) } }
+                }
+                judge(all)?
+            }
+        }
+    }
+}
+
+/// A worker that hears these signals, one after the other, and the waits it asked for.
+shareable service Script { fn waits() -> Vec<u64> }
+layer Scripted(signals: Vec<Signal>): Wake, Script {
+    let asked: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new<Vec<u64>>([])
+    defer close_waits(move asked)
+    fn notify() {}
+    fn stop() {}
+    fn wait(ms: u64) -> Signal {
+        let at = asked.with { mut a => a.push(ms); a.len() - 1 }
+        if at < signals.len() { signals[at] } else { .Stop }
+    }
+    fn waits() -> Vec<u64> { asked.with { mut a => a.clone() } }
+}
+fn close_waits(move asked: std.sync.Mutex<Vec<u64>>) { let _ = std.sync.Mutex.into_inner(move asked) }
+
+test "after a signal the worker looks again soon, and then ever less often" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { provide { sql.sqlite.Memory } {
+        prepare()?
+        provide { Scripted([.Nothing, .Work, .Nothing, .Nothing, .Nothing, .Nothing]), AllWork } {
+            work(.{ poll_ms: 50 })
+            assert Script.waits() == [50, 50, 10, 20, 40, 50, 50]
+        }
+    } }
+}
+
+test "the worker outlives a database that fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { provide { sql.sqlite.Memory } {
+        // No tables yet.
+        provide { Scripted([.Work, .Nothing]), AllWork } {
+            work(.{ poll_ms: 50 })
+            assert Script.waits() == [50, 50, 50]
+        }
+    } }
+}
