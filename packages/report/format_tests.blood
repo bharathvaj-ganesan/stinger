@@ -1,0 +1,117 @@
+/// What the environment turns on, and what is written for each place.
+namespace stinger.report
+
+fn off<T>(w: Wanted<T>) -> str { match w { .On { .. } => "on", .Off { reason } => reason.clone() } }
+
+fn logs_from(variables: [(str, str)]) -> Wanted<Otlp> needs { std.sys.Env, std.sys.Env.TestControl } {
+    for name in ["ENDPOINT", "LOGS_ENDPOINT", "PROTOCOL", "LOGS_PROTOCOL", "HEADERS", "LOGS_HEADERS", "TIMEOUT"] { std.sys.Env.Test.unset("OTEL_EXPORTER_OTLP_$name") }
+    for name in ["OTEL_LOGS_EXPORTER", "OTEL_SERVICE_NAME", "OTEL_RESOURCE_ATTRIBUTES", "OTEL_SDK_DISABLED"] { std.sys.Env.Test.unset(name) }
+    for v in variables { std.sys.Env.Test.set(v.0, v.1) }
+    Otlp.from_env("notes")
+}
+
+const ENDPOINT: str = "OTEL_EXPORTER_OTLP_ENDPOINT"
+
+test "the OTEL variables" {
+    provide { std.sys.Env.Test } {
+        assert off(logs_from([])) == "" && off(logs_from([(ENDPOINT, "  ")])) == ""
+        let .On { value } = logs_from([(ENDPOINT, "http://localhost:4318//"), ("OTEL_EXPORTER_OTLP_HEADERS", "api-key=s3cret%20x, b=2"), ("OTEL_EXPORTER_OTLP_TIMEOUT", "500")]) else { assert false; return }
+        assert value.url == "http://localhost:4318/v1/logs" && value.protocol == .Protobuf && value.timeout_ms == 500
+        assert value.headers.len() == 2 && value.headers[0].value.eq_str("s3cret x") && !"${value.headers[0]}".contains("s3cret")
+        assert "${attributes_json(value.resource.attributes)}".contains("{\"key\":\"service.name\",\"value\":{\"stringValue\":\"notes\"}}")
+        let .On { value: own } = logs_from([(ENDPOINT, "http://a"), ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://b/x"), ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"), ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/json"),
+            ("OTEL_RESOURCE_ATTRIBUTES", "team=web,service.name=shop"), ("OTEL_LOGS_EXPORTER", "console, OTLP")]) else { assert false; return }
+        assert own.url == "https://b/x" && own.protocol == .Json
+        let resource = "${attributes_json(own.resource.attributes)}"
+        assert resource.contains("\"shop\"") && resource.contains("\"team\"") && !resource.contains("notes")
+        for (name, value, words) in [("OTEL_LOGS_EXPORTER", "none", "is none"), ("OTEL_LOGS_EXPORTER", "console", "only otlp"), ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc", "grpc is not supported"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "ftp://user:hunter2@x", "not an http"), ("OTEL_EXPORTER_OTLP_HEADERS", "hunter2", "not of the form"), ("OTEL_EXPORTER_OTLP_HEADERS", "host=hunter2", "not allowed"), ("OTEL_SDK_DISABLED", "true", "OTEL_SDK_DISABLED")] {
+            let why = off(logs_from([(ENDPOINT, "http://a"), (name.clone(), value.clone())]))
+            assert why.contains(words) && !why.contains("hunter2")
+        }
+    }
+}
+
+test "everything together, and a wrong variable turns off only its own part" {
+    provide { std.sys.Env.Test } {
+        let (nothing, quiet) = Settings.from_env("notes", "development")
+        assert nothing.logs is .None && nothing.errors is .None && nothing.notes is .None && !nothing.note_start && quiet.len() == 0
+        for (name, value) in [("SENTRY_DSN", "https://abc@sentry.test/7"), ("SENTRY_RELEASE", "v1"), ("PUSHOVER_USER_KEY", "u"), (ENDPOINT, "nowhere")] { std.sys.Env.Test.set(name, value) }
+        let (some, problems) = Settings.from_env("notes", "production")
+        assert some.errors is .Some(s) && s.release == "v1" && s.environment == "production" && some.note_start
+        assert some.logs is .None && some.notes is .None && problems.len() == 2
+        std.sys.Env.Test.set("PUSHOVER_API_TOKEN", "t")
+        std.sys.Env.Test.set("SENTRY_ENVIRONMENT", "staging")
+        let (more, _) = Settings.from_env("notes", "production")
+        assert more.notes is .Some(_) && more.errors is .Some(e) && e.environment == "staging"
+    }
+}
+
+test "a DSN" {
+    for (dsn, url) in [("https://abc@o1.ingest.sentry.io/42", "https://o1.ingest.sentry.io/api/42/envelope/"), ("http://abc:old@sentry.local:9000/base/path/42/", "http://sentry.local:9000/base/path/api/42/envelope/")] {
+        let s = Sentry.new(dsn, "", "").get()?
+        assert s.url == url && s.key.eq_str("abc")
+    }
+    for bad in ["", "abc", "https://o1.ingest.sentry.io/42", "https://abc@o1.ingest.sentry.io", "https://abc@host/project", "ftp://abc@host/1"] { assert Sentry.new(bad, "", "") is .None }
+}
+
+fn record(level: std.log.Level, msg: str, fields: Vec<std.log.OwnedField>) -> Item {
+    .Record { record: std.log.Record { kind: .Event, level, target: "stinger.http", ts_ns: 1_700_000_000_123_000_000, ctx: .None, parent_id: .None, msg: msg.clone(), fields: fields.clone(), status: .Unset } }
+}
+
+fn failed_request(path: str = "/buy/2", cause: str = "card 4711 was declined") -> Item {
+    record(.Error, "request", [std.log.OwnedField.str("request_id", "r2"), std.log.OwnedField.str("method", "GET"), std.log.OwnedField.str("route", "/buy/{id}"), std.log.OwnedField.str("path", path),
+        std.log.OwnedField.uint("status", 502), std.log.OwnedField.uint("bytes", 9), std.log.OwnedField.str("caller", "ada"), std.log.OwnedField.str("cause", cause),
+        std.log.OwnedField.str("steps", "[{\"at\":1700000000100,\"source\":\"pay\",\"message\":\"declined\",\"data\":[{\"name\":\"n\",\"value\":\"1\"}]}]")])
+}
+
+fn text_body(req: http.ClientRequest) -> str { match req.body { .Json { data } => data.clone(), .Bytes { data } => std.text.from_utf8_lossy(data), .Text { data } => data.clone(), .Empty => "" } }
+
+test "logs as JSON and as protobuf" {
+    let ctx = std.log.SpanContext.parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01").get()?
+    let traced: Item = .Record { record: std.log.Record { kind: .Event, level: .Info, target: "app", ts_ns: 5, ctx: .Some(ctx), parent_id: .None, msg: "hi",
+        fields: [std.log.OwnedField.bool("ok", true), std.log.OwnedField.int("n", -3), std.log.OwnedField.float("f", 0.5), std.log.OwnedField.uint("big", std.u64.MAX)], status: .Unset } }
+    let to = Otlp { url: "https://c.test/v1/logs", protocol: .Json, resource: otel.Resource.with_service_name("notes"), headers: [otel.Header { name: "api-key", value: std.Redacted.new("k") }] }
+    let req = logs_request(to, [failed_request(), traced.clone()])
+    assert req.headers.get("api-key") == .Some("k") && req.headers.get("content-type") == .Some("application/json")
+    let wire = std.json.Value.parse(text_body(req))?
+    let scopes = wire.get("resourceLogs")?.at(0)?.get("scopeLogs")?
+    assert scopes.len() == 2 && scopes.at(1)?.encode() == "{\"scope\":{\"name\":\"app\"},\"logRecords\":[{\"timeUnixNano\":\"5\",\"observedTimeUnixNano\":\"5\",\"severityNumber\":9,\"severityText\":\"INFO\",\"attributes\":[{\"key\":\"ok\",\"value\":{\"boolValue\":true}},{\"key\":\"n\",\"value\":{\"intValue\":\"-3\"}},{\"key\":\"f\",\"value\":{\"doubleValue\":0.5}},{\"key\":\"big\",\"value\":{\"stringValue\":\"18446744073709551615\"}}],\"body\":{\"stringValue\":\"hi\"},\"traceId\":\"0af7651916cd43dd8448eb211c80319c\",\"spanId\":\"b7ad6b7169203331\",\"flags\":1}]}"
+    let first = scopes.at(0)?.encode()
+    assert first.contains("\"exception.message\"") && first.contains("\"severityNumber\":17") && !first.contains("declined\\\"") && !first.contains("\"steps\"")
+
+    let binary = logs_request(Otlp { protocol: .Protobuf, ..to }, [failed_request(), traced])
+    assert binary.headers.get("content-type") == .Some("application/x-protobuf")
+    let words = text_body(binary)
+    for part in ["service.name", "notes", "stinger.http", "request", "card 4711 was declined", "hi"] { assert words.contains(part) }
+}
+
+test "an error as an envelope" {
+    let to = Sentry.new("https://abc@sentry.test/7", "production", "v1").get()?
+    let id = "0123456789abcdef0123456789abcdef"
+    let req = sentry_request(to, [failed_request()], id)
+    assert req.headers.get("X-Sentry-Auth") == .Some("Sentry sentry_version=7, sentry_client=stinger/1, sentry_key=abc")
+    let lines = text_body(req).split("\n")
+    assert lines.len() == 4 && lines[3] == "" && lines[0] == "{\"event_id\":\"$id\"}"
+    assert lines[1] == "{\"type\":\"event\",\"content_type\":\"application/json\",\"length\":${lines[2].len()}}"
+    assert lines[2] == "{\"event_id\":\"$id\",\"timestamp\":1700000000.123,\"platform\":\"other\",\"level\":\"error\",\"logger\":\"stinger.http\",\"exception\":{\"values\":[{\"type\":\"GET /buy/{id}\",\"value\":\"card 4711 was declined\"}]},\"fingerprint\":[\"stinger.http\",\"request\",\"GET /buy/{id}\",\"502\",\"card # was declined\"],\"environment\":\"production\",\"release\":\"v1\",\"transaction\":\"GET /buy/{id}\",\"request\":{\"method\":\"GET\",\"url\":\"/buy/2\"},\"user\":{\"id\":\"ada\"},\"tags\":{\"request_id\":\"r2\",\"status\":\"502\"},\"extra\":{\"bytes\":\"9\"},\"breadcrumbs\":{\"values\":[{\"timestamp\":1700000000.1,\"category\":\"pay\",\"message\":\"declined\",\"data\":{\"n\":\"1\"}}]}}"
+    // An error outside a request, and one that is far too long.
+    let plain = text_body(sentry_request(to, [record(.Error, "${"é".repeat(9000)}\n", [])], id))
+    assert plain.len() < 20_000 && plain.split("\n").len() == 4 && !plain.contains("transaction") && !plain.contains("\"user\"")
+}
+
+test "errors are the same when only numbers and names differ" {
+    let of: Vec<Item> = [failed_request(), failed_request("/buy/3", "card 99 was declined"), failed_request("/buy/2", "no stock")]
+    let prints: Vec<str> = []
+    for item in of { if item is .Record { record } && stinger.log.ErrorRecord.from(record) is .Some(e) { prints.push("${grouping(e)}") } }
+    assert prints[0] == prints[1] && prints[0] != prints[2]
+    for (words, same) in [("", ""), ("user 5f3a-11 é9ß x", "user # # x"), ("a.b:80/c", "a.b:#/c"), ("ünïcode — ok", "ünïcode — ok")] { assert same_words(words) == same }
+}
+
+test "a note as a form" {
+    let to = Pushover { user: std.Redacted.new("u&1"), token: std.Redacted.new("t") }
+    let req = note_request(to, [.Note { note: Note { title: "Server started", message: "50% é", priority: 2, url: "https://x.test/?a=b" } }])
+    assert text_body(req) == "token=t&user=u%261&title=Server+started&message=50%25+%C3%A9&priority=1&url=https%3A%2F%2Fx.test%2F%3Fa%3Db"
+    assert req.url == "https://api.pushover.net/1/messages.json"
+    assert start_note(Settings { environment: "production" }, [.Uint("port", 8080)]).message == "Server is running on port 8080 in production mode"
+}
