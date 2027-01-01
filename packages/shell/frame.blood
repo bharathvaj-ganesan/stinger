@@ -63,7 +63,7 @@ pub fn open<A: App, S: stinger.page.Page + std.Json>(at: str, person: Person, st
 }
 
 /// The same for a page in another program than the app's own.
-priv fn open_from<A: App, S: stinger.page.Page + std.Json>(at: str, person: Person, state: S, program: str) -> http.Response needs { stinger.page.Assets } {
+pub fn open_from<A: App, S: stinger.page.Page + std.Json>(at: str, person: Person, state: S, program: str) -> http.Response needs { stinger.page.Assets } {
     let c = A.shell()
     let after = " · ${c.brand}"
     let main = stinger.page.part(state, program).set("data-after", after)
