@@ -1,0 +1,182 @@
+/// The client over real sockets, against a server that answers what the test says, byte for byte.
+namespace stinger.ai
+
+/// What the server does once it has read a request.
+@derive(Eq)
+enum Act {
+    /// Sends the stream in chunks of this size and ends it properly.
+    Whole { stream: str, size: u64 },
+    /// Sends the first bytes of it and closes the connection.
+    Cut { stream: str, at: u64 },
+    /// Sends the first bytes of it, waits for the gate to open, and then the rest.
+    Gate { stream: str, at: u64 },
+    /// Sends the first bytes of it, and then nothing until the client is gone.
+    Hang { stream: str, at: u64 },
+    Plain { status: u16, body: str },
+}
+
+/// Opened by a client once it has seen a part of the answer.
+service Gate {
+    fn open()
+    fn is_open() -> bool
+}
+
+layer Gate.Live: Gate {
+    let flag: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn open() { flag.store(1, .Release) }
+    fn is_open() -> bool { flag.load(.Acquire) == 1 }
+}
+
+fn until_open() needs { Gate, std.tasks.Tasks } { while !Gate.is_open() { std.tasks.sleep(std.time.millis(2)) ?? () } }
+
+fn chunk(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_hex(bytes.len(), 1, .Lower)
+    out.push_str("\r\n")
+    out.push_bytes(bytes)
+    out.push_str("\r\n")
+}
+
+/// Reads one request and returns its path and body.
+fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let words = got.to_str() ?? ""
+        if (try words.find("\r\n\r\n")) is .Ok(end) {
+            let head = std.text.ascii_lower_str(words[0..end].clone())
+            let length = if (try head.find("content-length: ")) is .Ok(at) {
+                let digits = head[at + 16..head.len()].clone().split("\r\n")[0].clone()
+                std.num.parse_u64(digits) ?? 0
+            } else { 0 }
+            if got.len() >= end + 4 + length { return "${words.split(" ")[1]} ${words[end + 4..words.len()]}" }
+        }
+        if std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { return "" }
+    }
+}
+
+fn answer(fd: std.os.Fd, act: Act) needs { std.sys.Net, Gate, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    if act is .Plain { status, body } {
+        out.push_str("HTTP/1.1 $status X\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+        return std.sys.Net.send(fd, out)?
+    }
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    match act {
+        .Whole { stream, size } => {
+            let bytes = std.bytes.of_str(stream)
+            let from: u64 = 0
+            while from < bytes.len() {
+                let to = std.num.min(from + size, bytes.len())
+                chunk(mut out, bytes[from..to])
+                from = to
+            }
+            out.push_str("0\r\n\r\n")
+            std.sys.Net.send(fd, out)?
+        },
+        .Gate { stream, at } => {
+            let bytes = std.bytes.of_str(stream)
+            chunk(mut out, bytes[0..at])
+            std.sys.Net.send(fd, out)?
+            until_open()
+            out.clear()
+            chunk(mut out, bytes[at..bytes.len()])
+            out.push_str("0\r\n\r\n")
+            std.sys.Net.send(fd, out)?
+        },
+        .Cut { stream, at } | .Hang { stream, at } => {
+            chunk(mut out, std.bytes.of_str(stream)[0..at])
+            std.sys.Net.send(fd, out)?
+            if act is .Hang { .. } { out.clear(); while (std.sys.Net.recv_upto(fd, mut out, 1024) ?? 0) > 0 { out.clear() } }
+        },
+        .Plain { .. } => (),
+    }
+}
+
+/// Answers one connection for each act and returns the requests.
+fn play(listener: std.os.Fd, acts: Vec<Act>) -> Vec<str> needs { std.sys.Net, Gate, std.tasks.Tasks } {
+    let seen: Vec<str> = []
+    for act in acts {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        defer { std.sys.Net.close(move fd) ?? () }
+        seen.push(read_request(fd) ?? "")
+        answer(fd, act) ?? ()
+    }
+    seen
+}
+
+fn local(port: u16) -> Model { Model.new(Account { kind: .Anthropic, base_url: "http://127.0.0.1:$port", key: .Some(std.Redacted.new("k")) }, "claude-haiku-4-5") }
+
+fn quick(idle_ms: u64 = 10_000) -> Request { Request { limits: Limits { attempts: 1, idle_ms, timeout_ms: 20_000 }, ..Request.ask("Weather?") } }
+
+fn kind_of(result: Result<Reply, Failure>) -> str { match result { .Ok(r) => r.text(), .Err(f) => f.kind.words() } }
+
+/// What the client saw of each act.
+fn ask_all(port: u16, n: u64) -> Vec<str> needs { Models, Gate } {
+    let out: Vec<str> = []
+    for _ in 0..n {
+        out.push(kind_of(try stream(local(port), quick(300), |event| { if event is .Text { .. } { Gate.open() }; true })))
+    }
+    out
+}
+
+@timeout(ms: 30000)
+test "a local server with every way to answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        tls.Disabled, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), Gate.Live, Models.Live,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let words = CLAUDE_STREAM.find("ich schaue")?
+        let acts: Vec<Act> = [
+            // The first piece of text opens the gate: the rest is sent only once the client has seen it.
+            .Gate { stream: CLAUDE_STREAM, at: words - 60 },
+            .Whole { stream: CLAUDE_STREAM, size: 1 },
+            .Whole { stream: CLAUDE_STREAM, size: 100_000 },
+            .Cut { stream: CLAUDE_STREAM, at: words },
+            .Hang { stream: CLAUDE_STREAM, at: words },
+            .Plain { status: 529, body: "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}" },
+            .Plain { status: 200, body: "{}" },
+        ]
+        let whole = "Zürich, ich schaue 🌦"
+        scope {
+            let server = fork { play(listener, acts) }
+            let client = fork { ask_all(port, 7) }
+            assert client.join_ok() == [whole.clone(), whole.clone(), whole, "no connection", "no connection", "provider error", "no connection"]
+            let requests = server.join_ok()
+            assert requests.len() == 7
+            for request in requests { assert request.starts_with("/v1/messages {\"model\":\"claude-haiku-4-5\"") }
+        }
+        assert kind_of(try reply_to(local(1))) == "no connection"
+    } }
+}
+
+fn reply_to(model: Model) -> Reply needs { Models } fails { Failure } { Models.reply(model, quick())? }
+
+/// Cancels a call once a part of its answer is there, and says how it ended.
+fn give_up(port: u16) -> str needs { Models, Gate, std.tasks.Tasks } {
+    let ended = ""
+    scope {
+        let asking = fork { kind_of(try stream(local(port), quick(), |event| { if event is .Text { .. } { Gate.open() }; true })) }
+        until_open()
+        std.tasks.scope_token().cancel()
+        ended = match move asking.join() { .Ok(words) => words, .Err(_) => "cancelled" }
+    }
+    ended
+}
+
+@timeout(ms: 30000)
+test "a cancelled task lets go of the provider" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        tls.Disabled, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), Gate.Live, Models.Live,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            // It answers no more, and returns once the connection is gone.
+            let server = fork { play(listener, [.Hang { stream: CLAUDE_STREAM, at: 1200 }]) }
+            assert give_up(port) == "cancelled"
+            assert server.join_ok().len() == 1
+        }
+    } }
+}
