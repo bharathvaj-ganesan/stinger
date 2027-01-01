@@ -116,7 +116,9 @@ fn races_end_the_grant() needs { Accounts, sql.Db, stinger.http.Current, std.sys
 fn try_park(client: str) -> str needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } {
     provide { Documents.None } {
         let query = http.Form.parse("client_id=$client&response_type=code&code_challenge_method=S256&code_challenge=${s256("v")}")
-        try { park(settings(), query)?; "parked" } catch { Refusal { code, .. } => code, http.Answered { answer } => "status ${answer.status}" }
+        let library = open_library()
+        defer close_library(move library)
+        try { park(settings(), library, query)?; "parked" } catch { Refusal { code, .. } => code, http.Answered { answer } => "status ${answer.status}" }
     }
 }
 

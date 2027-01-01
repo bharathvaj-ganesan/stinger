@@ -38,25 +38,25 @@ priv fn with_query(base: str, key: str, value: str) -> str {
     out
 }
 
-/// The consent page with an error that must not go to the client, because nobody knows whether the
-/// redirect URI is really the client's.
+/// The consent page with an error. It does not go to the client, which anybody can register with any
+/// address: the browser leaves this app only after a signed-in person has answered.
 priv fn consent_error(r: Refusal) -> str { with_query(with_query(CONSENT_PATH, "error", r.code), "error_description", r.detail) }
 
-/// Checks `GET /oauth/authorize` and returns where the browser goes: to the consent page, or back
-/// to the client with an error.
-priv fn authorize(settings: Settings, query: str) -> str
+/// Checks `GET /oauth/authorize` and returns where the browser goes: always to the consent page, with
+/// the request or with what is wrong with it.
+priv fn authorize(settings: Settings, library: Library, query: str) -> str
     needs { Documents, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { http.Answered } {
-    try { park(settings, once(http.Form.parse(query))?)? } catch {
+    try { park(settings, library, once(http.Form.parse(query))?)? } catch {
         Refusal { status, code, detail } => consent_error(Refusal { status, code, detail }),
         e => fail e,
     }
 }
 
-priv fn park(settings: Settings, query: Vec<(str, str)>) -> str
+priv fn park(settings: Settings, library: Library, query: Vec<(str, str)>) -> str
     needs { Documents, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { Refusal, http.Answered } {
     let id = field(query, "client_id")
     if id == "" { fail refuse("invalid_request", "client_id is missing.") }
-    let client = find_client(settings, id)?
+    let client = find_client(settings, library, id)?
     let redirect_uri = field(query, "redirect_uri")
     if redirect_uri == "" && client.redirect_uris.len() == 1 { redirect_uri = client.redirect_uris[0].clone() }
     if redirect_uri == "" { fail refuse("invalid_request", "redirect_uri is missing.") }
@@ -72,7 +72,7 @@ priv fn park(settings: Settings, query: Vec<(str, str)>) -> str
         else if !is_scope(field(query, "scope")) { .Some(("invalid_scope", "The only scope is $SCOPE.")) }
         else if resource != "" && !is_resource(settings, resource) { .Some(("invalid_target", "Tokens are issued only for ${settings.resource()}.")) }
         else { .None }
-    if problem is .Some((code, detail)) { return back(settings, redirect_uri, state, [("error", code), ("error_description", detail)]) }
+    if problem is .Some((code, detail)) { fail refuse(code, detail) }
 
     let parked = Parked {
         client_id: client.id, client_name: client.name, client_uri: client.uri, logo_uri: client.logo_uri, verified: client.verified,
