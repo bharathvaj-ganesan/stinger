@@ -286,6 +286,7 @@ try {
     await is(`document.querySelector('[data-theme-choice=dark]').ariaPressed`, 'true')
     await t.open('/'); await t.ready()
     assert.equal(await t.run(dark), 'dark')
+    assert.match(await t.run(`fetch('/').then(r => r.text())`), /^<!DOCTYPE html>\n<html lang="en" data-theme="dark">/, 'the server must know it')
     await t.click('[data-theme-choice=""]')
     await is(dark, 'light dark')
     assert.equal(await t.run('document.cookie'), '')

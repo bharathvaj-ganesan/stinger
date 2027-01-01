@@ -225,3 +225,13 @@ test "another site cannot act with someone's cookie" {
         assert http.call(.Get, "/open", "Cookie: session=1\r\nOrigin: https://evil.example").status == 200
     }
 }
+
+fn painted(cookies: str) -> str {
+    body_of(themed(http.Response { status: 200, content_type: "text/html; charset=utf-8", headers: "", body: .Text("$PAGE_START>x") }, cookies))
+}
+
+test "a page is painted in the theme of the cookie, and nothing else of a cookie gets in" {
+    assert painted("session=1; theme=dark") == "$PAGE_START data-theme=\"dark\">x"
+    assert painted("theme=light") == "$PAGE_START data-theme=\"light\">x"
+    for cookies in ["", "theme=", "mytheme=dark", "theme=dark\"><script>"] { assert painted(cookies) == "$PAGE_START>x" }
+}

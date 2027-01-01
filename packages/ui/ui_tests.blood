@@ -180,11 +180,3 @@ test "toasts are few, and a bad one stays" {
     // The place is there before the news.
     assert text(toasts(Toasts.none(), { _ => hears("x") })).contains("aria-live=\"polite\"")
 }
-
-test "the theme comes from a cookie that is exactly right" {
-    assert theme_of("a=b; theme=dark") == "dark"
-    assert theme_of("theme=light; x=y") == "light"
-    assert theme_of("mytheme=dark") == ""
-    assert theme_of("theme=\"><script>") == ""
-    assert theme_of("") == ""
-}

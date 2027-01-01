@@ -2,21 +2,10 @@
 namespace stinger.ui
 
 /// Lets the person choose. `ui.js` keeps the choice in a cookie and shows it at once, so a page does
-/// not hear of it.
+/// not hear of it. `stinger.http` reads the cookie and paints the next page right from the start.
 pub fn theme_choice() -> html.Html {
     html"""
         <div class="toggles" role="group" aria-label="Theme">
         ${[html"<button type=\"button\" data-theme-choice=\"$value\" aria-label=\"$label\" data-tip=\"$label\">${icon(sign)}</button>" for (value, label, sign) in [("", "Like the system", Icon.Monitor), ("light", "Light", Icon.Sun), ("dark", "Dark", Icon.Moon)]]}</div>
         """
-}
-
-/// The choice in a request's `Cookie` header, for `data-theme` on `<html>`: "light", "dark" or "".
-/// With it the first paint is right already.
-pub fn theme_of(cookies: str) -> str {
-    for part in cookies.split(";") {
-        let pair = part.trim()
-        if pair == "theme=light" { return "light" }
-        if pair == "theme=dark" { return "dark" }
-    }
-    ""
 }

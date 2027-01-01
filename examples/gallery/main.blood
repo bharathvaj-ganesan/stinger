@@ -4,8 +4,7 @@ namespace gallery
 @derive(http.Api, stinger.http.Declared)
 service Site {
     @http.get(path: "/") @stinger.http.public
-    @http.headers(cookies: "Cookie")
-    fn home(cookies: Option<str>) -> http.Response
+    fn home() -> http.Response
 
     /// What the plain form sent, to see that it works without scripts.
     @http.post(path: "/sent", max_body: 4096) @stinger.http.public @http.request(req)
@@ -16,7 +15,7 @@ service Site {
 }
 
 layer Site.Live: Site needs { stinger.page.Files, stinger.page.Assets } {
-    fn home(_cookies: Option<str>) -> http.Response { stinger.page.open(Gallery {}) }
+    fn home() -> http.Response { stinger.page.open(Gallery {}) }
     fn sent(req: view http.Request) -> http.Response {
         let text = std.bytes.to_str(req.body_bytes()) ?? ""
         stinger.page.plain(200, "Sent", stinger.ui.focus("Gallery", "Sent", "This is what arrived.", stinger.ui.code_block("Form", text)))
