@@ -1,0 +1,94 @@
+/// How often somebody may try a password.
+///
+/// Attempts are counted for the account together with the address they come from, and less strictly
+/// for the account alone. The more there were, the longer the wait for the next one: at first none,
+/// then seconds, then most of an hour. An account is never locked, because then a stranger could keep
+/// its owner out. A browser that signed in before has a count of its own, which strangers cannot
+/// reach.
+namespace stinger.auth
+
+/// One address for one account.
+priv const SAME_PLACE: [(u64, u64); 3] = [(5, 60), (10, 900), (30, 86_400)]
+/// One account from all addresses together, as when many computers guess. Then one attempt a minute
+/// is left for everybody who was never here before.
+priv const ANYWHERE: [(u64, u64); 1] = [(60, 3600)]
+/// A browser that signed in to this account before.
+priv const KNOWN: [(u64, u64); 2] = [(10, 300), (50, 86_400)]
+
+/// For `POST /login` and `POST /setup`, whoever they are about. Give it to `stinger.limits.Limited`
+/// with the other routes that sign somebody in, such as those of passkeys.
+pub fn sign_in_limit(more: [str] = []) -> stinger.limits.Limit {
+    let routes: Vec<str> = ["POST /login", "POST /setup"]
+    for r in more { routes.push(r.clone()) }
+    stinger.limits.Limit { name: "sign-in", routes, max: 30, window_s: 900 }
+}
+
+/// What came of an email and a password.
+pub enum Attempt {
+    /// `cookie` lets this browser try again without regard to what strangers do.
+    SignedIn { account_id: str, cookie: str },
+    Wrong,
+    /// Nothing was checked. Seconds until the next attempt.
+    Wait { seconds: u64 },
+}
+
+/// Checks a password like [[verify]], unless there were too many attempts. It counts before it checks,
+/// so attempts at the same time count as well.
+pub fn attempt(email: str, password: str, req: http.Request) -> Attempt
+    needs { sql.Db, Passwords, stinger.limits.Store, stinger.limits.Client, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { http.Answered } {
+    let wanted = same_email(email)
+    if wait_for(wanted, known_browser(wanted, req)?, stinger.limits.Client.address(req)) is .Some(seconds) { return .Wait { seconds } }
+    let .Some(account_id) = verify(email, password)? else { return .Wrong }
+    // The check may have replaced the hash.
+    let hash = stinger.http.db(try sql"SELECT password_hash FROM accounts WHERE id = $account_id".scalar<str>())?
+    .SignedIn { account_id, cookie: browser_cookie(req, wanted, hash)? }
+}
+
+priv fn wait_for(email: str, browser: Option<str>, address: Option<str>) -> Option<u64> needs { stinger.limits.Store } {
+    if browser is .Some(id) { return spend("known", KNOWN, "$id $email") }
+    // Without an address everybody would share the strict count, and so one stranger would be enough.
+    if address is .Some(from) { if spend("here", SAME_PLACE, "${stinger.limits.network_of(from)} $email") is .Some(s) { return .Some(s) } }
+    spend("anywhere", ANYWHERE, email)
+}
+
+priv fn spend(name: str, steps: [(u64, u64)], key: str) -> Option<u64> needs { stinger.limits.Store } {
+    for (max, window_s) in steps {
+        let v = stinger.limits.Store.hit(.{ name: "password-$name-$window_s", routes: [], max, window_s }, key)
+        if !v.allowed { return .Some(v.retry_s ?? 60) }
+    }
+    .None
+}
+
+priv const BROWSER_MS: i64 = 180 * 86_400_000
+
+/// `ID.EXPIRY.SIGNATURE`. The key is the hash of the password, so nothing has to be stored and a new
+/// password ends it. It opens nothing.
+priv fn browser_cookie(req: http.Request, email: str, password_hash: str) -> str needs { std.sys.Clock, std.sys.Random } fails { http.Answered } {
+    let what = "${new_secret(16)?}.${now_ms() + BROWSER_MS}"
+    cookie_line(req, browser_name(req), "$what.${signature(password_hash, email, what)}", BROWSER_MS / 1000)
+}
+
+/// The ID of the browser, if it signed in to the account of `email` before.
+priv fn known_browser(email: str, req: http.Request) -> Option<str> needs { sql.Db, stinger.http.Current, std.sys.Clock } fails { http.Answered } {
+    let .Some(value) = http.cookie_str_opt(req.wire(), req.rx.view_of(), browser_name(req)) else { return .None }
+    let parts = value.split(".")
+    if parts.len() != 3 || (std.num.parse_i64(parts[1]) ?? 0) <= now_ms() { return .None }
+    let .Some(hash) = stinger.http.db(try sql"SELECT password_hash FROM accounts WHERE email = $email".scalar_opt<str>())? else { return .None }
+    if !std.crypto.ct_eq(signature(hash, email, "${parts[0]}.${parts[1]}"), parts[2]) { return .None }
+    .Some(parts[0].clone())
+}
+
+priv fn signature(key: str, email: str, what: str) -> str {
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update("browser $what $email")
+    std.enc.hex_32(mac.finish())
+}
+
+priv fn browser_name(req: http.Request) -> str { if is_local(req) { "browser" } else { "__Host-browser" } }
+
+/// "a minute", "5 minutes", "20 seconds".
+priv fn in_words(seconds: u64) -> str {
+    if seconds < 60 { return if seconds == 1 { "a second" } else { "$seconds seconds" } }
+    let minutes = (seconds + 59) / 60
+    if minutes == 1 { "a minute" } else { "$minutes minutes" }
+}

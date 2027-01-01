@@ -74,11 +74,16 @@ fn own_behaviors() needs { http.App, sql.Db } fails { sql.Error, std.json.Bad } 
     assert !text(with_key(.Get, "")).contains("argon2")
 
     // Sessions: each sees and ends only their own.
-    let (laptop, phone, other) = (sign_in_as("bob@example.com", "battery staple", "Laptop"), sign_in_as("bob@example.com", "battery staple", "Phone"), sign_in_as("ada@example.com", "correct horse", "Desk"))
+    let (laptop, phone) = (sign_in_as("bob@example.com", "battery staple", "Laptop"), sign_in_as("bob@example.com", "battery staple", "Phone"))
     assert std.json.decode<Me.Info>(text(as_user(laptop, .Get, "")))? == bob
     let open = std.json.decode<Vec<Session>>(text(as_user(laptop, .Get, "/sessions")))?
     assert open.len() == 2
     for s in open { assert s.current == (s.device == "Laptop") }
+    // A browser may call itself anything, and for as long as it likes.
+    let odd = sign_in_as("ada@example.com", "correct horse", "${"x".repeat(299)}${"é".repeat(500)}")
+    assert as_user(odd, .Get, "").status == 200
+    assert as_user(odd, .Delete, "/sessions").status == 204
+    let other = sign_in_as("ada@example.com", "correct horse", "Desk")
     let on_phone = for s in open { if s.device == "Phone" { break s.id.clone() } } else { "" }
     assert as_user(other, .Delete, "/sessions/$on_phone").status == 404
     for wrong in ["x", "%25", "${on_phone[..31]}_"] { assert as_user(laptop, .Delete, "/sessions/$wrong").status == 404 }
@@ -98,6 +103,16 @@ fn own_behaviors() needs { http.App, sql.Db } fails { sql.Error, std.json.Bad } 
     let again = sign_in_as("bob@example.com", "new password", "x")
     assert as_user(again, .Delete, "/sessions").status == 204
     for token in [again, laptop] { assert as_user(token, .Get, "").status == 401 }
+
+    // A stolen session does not help to guess the password for long.
+    let carol = std.json.decode<Me.Info>(text(with_key(.Post, "", "{\"email\": \"carol@example.com\", \"password\": \"purple monkey\"}")))?
+    let stolen = sign_in_as("carol@example.com", "purple monkey", "Thief")
+    let tries = [as_user(stolen, .Put, "/password", "{\"current\": \"guess $i\", \"new\": \"long enough\"}").status for i in 0..11]
+    assert tries[..10].to_vec() == [422u16 for _ in 0..10]
+    assert tries[10] == 429
+    assert as_user(stolen, .Post, "/delete", "{\"password\": \"purple monkey\"}").status == 429
+    assert with_key(.Delete, "/${carol.id}").status == 204
+    let _ = sql"DELETE FROM left_accounts".exec()?
 
     // The last super admin stays, whoever asks.
     assert set_super_admin("nobody@example.com", true)? == .Missing
@@ -121,8 +136,8 @@ fn own_behaviors() needs { http.App, sql.Db } fails { sql.Error, std.json.Bad } 
     assert sql"SELECT count(*) FROM left_accounts WHERE id = 'stuck'".scalar<i64>()? == 0
 }
 
-fn own_app() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, std.json.Bad, stinger.http.BadRoutes } {
-    provide { stinger.page.Assets.None, stinger.http.ErrorPages.None, crypto.Unaudited, stinger.http.Current.Live, stinger.db.TestDb(own_schema()) } {
+fn own_app() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, std.json.Bad, stinger.http.BadRoutes, std.os.Errno } {
+    provide { Named, stinger.limits.Store.Memory(1000), stinger.page.Assets.None, stinger.http.ErrorPages.None, crypto.Unaudited, stinger.http.Current.Live, stinger.db.TestDb(own_schema()) } {
         provide {
             Passwords.Argon2(CHEAP, 2), Sessions, Leaving.Traced, Pages.Live("Test", ""), Me.Live, Users.Live(.Some(std.Redacted.new("$KEY"))), Own.Live, Own.Http.App,
             stinger.http.Stack(own_rules(), .{}),

@@ -1,0 +1,186 @@
+/// What guessing passwords and flooding the sign-in lead to.
+namespace stinger.auth
+
+fn cookies(res: http.Response) -> str {
+    let out: Vec<str> = []
+    for line in res.headers.split("\r\n") { if line.starts_with("Set-Cookie: ") { out.push(line.replace("Set-Cookie: ", "").split(";")[0].clone()) } }
+    std.text.join(out, "; ")
+}
+
+fn sign_in_from(peer: str, password: str, cookie: str = "", email: str = "ada%40example.com") -> http.Response needs { http.App } {
+    post("/login", "email=$email&password=$password", "$HERE\r\nTest-Peer: $peer${if cookie == "" { "" } else { "\r\nCookie: $cookie" }}")
+}
+
+fn later(seconds: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(seconds)) }
+
+fn guesses_slow_down() needs { http.App, sql.Db, std.sys.Clock.TestControl } fails { sql.Error } {
+    add_code("right")?
+    assert post("/setup", "code=right&email=ada%40example.com&password=right+horse").status == 303
+    for _ in 0..5 { assert sign_in_from("6.6.6.6", "guess").status == 422 }
+    let stopped = sign_in_from("6.6.6.6", "guess")
+    assert stopped.status == 429
+    assert stopped.header("Retry-After") == .Some("12")
+    assert text(stopped).contains("Too many attempts. Try again in 12 seconds.")
+    // Nothing is checked any more, so a guess that is right is not told apart.
+    assert sign_in_from("6.6.6.6", "right+horse").status == 429
+    // An account that does not exist looks the same.
+    for _ in 0..5 { assert sign_in_from("6.6.6.6", "guess", "", "eve%40example.com").status == 422 }
+    assert sign_in_from("6.6.6.6", "guess", "", "eve%40example.com").status == 429
+    // Somebody else, and the owner elsewhere, notice nothing.
+    let home = sign_in_from("1.1.1.1", "right+horse")
+    assert home.status == 303
+    let known = cookies(home)
+    assert known.contains("browser=")
+
+    // Whoever goes on at every chance gets slower and slower.
+    let (tries, waited) = (0u64, 0i64)
+    while waited < 86_400 {
+        let res = sign_in_from("6.6.6.6", "guess")
+        if res.status == 422 { tries += 1; continue }
+        let wait = std.num.parse_i64(res.header("Retry-After") ?? "") ?? 0
+        assert wait > 0
+        later(wait)
+        waited += wait
+    }
+    assert tries < 65
+
+    // Many computers together run into the limit of the account.
+    for i in 0..60 { let _ = sign_in_from("7.7.${i / 250}.${i % 250}", "guess") }
+    assert sign_in_from("8.8.8.8", "right+horse").status == 429
+    // The owner still gets in where they were before, and a made-up cookie does not help.
+    assert sign_in_from("8.8.8.8", "right+horse", known).status == 303
+    for bad in ["browser=x", "browser=a.99999999999999.b", "${known}0", known.replace("browser=", "browser=0")] { assert sign_in_from("8.8.8.8", "right+horse", bad).status == 429 }
+    // And so does everybody after a minute. An account is never locked.
+    later(60)
+    assert sign_in_from("8.8.8.8", "right+horse").status == 303
+
+    // The cookie is for its account, its password and half a year.
+    assert sign_in_from("8.8.8.8", "guess", known, "eve%40example.com").status == 422
+    for _ in 0..10 { assert sign_in_from("8.8.8.8", "guess", known).status == 422 }
+    assert sign_in_from("8.8.8.8", "right+horse", known).status == 429
+}
+
+test "guessing a password gets slower and never locks the owner out, on sqlite" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory } { provide { std.sys.Clock.Test, stinger.page.Assets.None, stinger.ui.ErrorPages("Test", "/login"), crypto.Unaudited, stinger.http.Current.Live, stinger.db.TestDb(schema()) } { provide {
+        Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test", ""), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}),
+    } { guesses_slow_down()? } } }
+}
+
+@tag("postgres")
+test "guessing a password gets slower and never locks the owner out, on postgres" {
+    provide { std.sys.Host, std.Log.Null, tls.Disabled, crypto.Unaudited } {
+        let pool = sql.pg.Pool.open_url(server_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { provide { std.sys.Clock.Test, stinger.page.Assets.None, stinger.ui.ErrorPages("Test", "/login"), crypto.Unaudited, stinger.http.Current.Live, stinger.db.TestDb(schema()) } { provide {
+            Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test", ""), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}),
+        } { guesses_slow_down()? } } }
+    }
+}
+
+test "one address has one limit for signing in and setting up" {
+    provide {
+        std.sys.Host, std.Log.Null, sql.sqlite.Memory, stinger.page.Assets.None, stinger.ui.ErrorPages("Test", "/login"), crypto.Unaudited, stinger.http.Current.Live,
+        stinger.db.TestDb(schema()),
+    } { provide {
+        Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test", ""), Home.Live, Home.Http.App,
+        stinger.limits.Limited([sign_in_limit(["POST /change"])]), stinger.http.Stack(all_rules(), .{}),
+    } {
+        for i in 0..30 { assert sign_in_from("6.6.6.6", "guess", "", "person$i%40example.com").status == 422 }
+        assert sign_in_from("6.6.6.6", "guess", "", "other%40example.com").status == 429
+        assert post("/setup", "code=x&email=a%40example.com&password=long+enough", "$HERE\r\nTest-Peer: 6.6.6.6").status == 429
+        assert sign_in_from("1.1.1.1", "guess").status == 422
+    } }
+}
+
+/// Hashes that take until the test lets go.
+shareable service Held { fn let_go(); fn is_open() -> bool }
+layer Held.Live: Held {
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn let_go() { open.store(1, .Release) }
+    fn is_open() -> bool { open.load(.Acquire) == 1 }
+}
+layer Slow: crypto.Crypto needs { crypto.Crypto, Held, std.tasks.Tasks } {
+    fn argon2_hash_into(password: [u8], salt: [u8], params: crypto.argon2.Params, mut out: [u8]) fails { crypto.Error } {
+        while !Held.is_open() { std.tasks.sleep(std.time.millis(5)) ?? () }
+        crypto.Crypto.argon2_hash_into(password, salt, params, mut out)?
+    }
+    ..
+}
+
+fn send_raw(port: u16, text: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, text)?
+    move fd
+}
+
+fn status_of(move fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 4096)? > 0 {}
+    std.text.from_utf8_lossy(got.view_of()).split(" ")[1].clone()
+}
+
+fn port_of(lines: log.Ring.Buffer) -> u16 needs { std.tasks.Tasks } {
+    while true {
+        for r in lines.snapshot() { for f in r.fields { if f.key == "port" && f.value is .Uint(n) { return n.to_u16() } } }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    0
+}
+
+/// Waits until this many requests were told to come again.
+fn until_refused(lines: log.Ring.Buffer, n: u64) needs { std.tasks.Tasks } {
+    while true {
+        let refused = 0u64
+        for r in lines.snapshot() { for f in r.fields { if f.key == "status" && f.value is .Uint(503) { refused += 1 } } }
+        if refused >= n { return }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+}
+
+/// The status of an unrelated request while 128 people sign in and no password is ever checked, and
+/// then theirs.
+fn flood(lines: log.Ring.Buffer) -> Vec<str> needs { Held, std.sys.Net, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    defer std.sys.Signals.Test.inject(.Term)
+    let port = port_of(lines)
+    let open = Vec.new_linear<std.os.Fd>()
+    for i in 0..128 {
+        // Each at another account, so that no limit of attempts helps.
+        let form = "email=person$i%40example.com&password=guess"
+        match try send_raw(port, "POST /login HTTP/1.1\r\nHost: x\r\nOrigin: http://x\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${form.len()}\r\n\r\n$form") {
+            .Ok(fd) => open.push_linear(move fd), .Err(_) => {},
+        }
+    }
+    let out: Vec<str> = [match try send_raw(port, "GET /nowhere HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") { .Ok(fd) => status_of(move fd) ?? "failed", .Err(_) => "failed" }]
+    // Two are at their hashes, which do not end, and none of the others waits for them.
+    until_refused(lines, 126)
+    Held.let_go()
+    for fd in move open { out.push(status_of(move fd) ?? "failed") }
+    out
+}
+
+@timeout(ms: 20000)
+test "a flood of sign-ins holds up nobody else" {
+    let lines = log.Ring.Buffer.new(200)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Held.Live, crypto.Unaudited, Slow } { provide {
+        std.Log.Null, log.Ring(lines), std.sys.Signals.Test, stinger.http.Current.Live, stinger.http.ErrorPages.None, stinger.http.Streams.None,
+        stinger.page.Assets.None,
+    } { provide {
+        Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test", ""), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}),
+    } {
+        // Not `TestDb`, whose one transaction is not for many threads.
+        let _ = sql.migrate(schema())?
+        scope {
+            let client = fork { flood(lines) }
+            let ended = try { stinger.http.serve(0)?; true } catch { stinger.http.BadRoutes { .. } | std.sys.IoError { .. } => false }
+            let heard = client.join_ok()
+            assert ended
+            assert heard.len() == 129
+            assert heard[0] == "404"
+            assert heard.filter({ s => s == "422" }).len() == 2
+            assert heard.filter({ s => s == "503" }).len() == 126
+        }
+    } } }
+}

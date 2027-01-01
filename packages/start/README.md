@@ -63,15 +63,16 @@ An app cannot declare one of these itself: the server then does not start.
 | `DATABASE_URL` | Required |
 | `PORT`, `HOST` | `8080` and `127.0.0.1`. `HOST=0.0.0.0` accepts other machines |
 | `ORIGIN` | The public address, such as `https://app.example.com`. `http://localhost:PORT` without it. Passkeys and AI clients belong to it |
-| `TRUSTED_PROXIES` | Addresses or ranges of proxies, with commas. Only they may say who a client is, which the limits count by |
+| `TRUSTED_PROXIES` | Addresses or ranges of proxies, with commas. Only they may say who a client is, which the limits count by. One on this machine by default |
 | `ADMIN_AUTH_KEY` | At least 32 characters. Opens `/api/users` to programs that send it as `X-Admin-Auth-Key` |
 | `FILES_DIR` | `files` |
 | `LINGER_MS` | How long to go on answering after a stop signal. 0 |
 
 ## Limits
 
-For each address: 20 sign-ins and password checks, 10 uses of the admin key and 60 OAuth requests in 15 minutes. For each account:
-50 uploads in 15 minutes. `limits` in the `Config` replaces all but that for OAuth. Counts are in memory, for each process.
+For each address: 30 sign-ins and password checks, 10 uses of the admin key and 60 OAuth requests in 15 minutes. For each account:
+50 uploads in 15 minutes. Attempts on one account have to
+wait longer and longer, as `stinger.auth` describes. `limits` in the `Config` replaces all but that for OAuth. Counts are in memory, for each process.
 
 ## Accounts
 
@@ -87,5 +88,6 @@ what has expired in every package, once an hour.
 
 ## Not joined
 
-`stinger.ai` and `stinger.report` are added by an app that needs them. `Documents.None` means that AI clients register themselves:
+`stinger.ai` and `stinger.report` are in `vendor/stinger` of a project, and an app that needs them names them in its manifest and
+provides their layers as their READMEs say. `Documents.None` means that AI clients register themselves:
 for those that are named by a URL, provide `stinger.mcp.Documents.Web` with a real TLS, and set `metadata_documents`.

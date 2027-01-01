@@ -86,6 +86,8 @@ call 422 POST /login "${here[@]}" -d 'email=ada@example.com&password=wrong'
 call 303 POST /login "${here[@]}" -d 'email=ada@example.com&password=correct horse'
 token=$(sed -n 's/^Set-Cookie: session=\([^;]*\);.*/\1/p' answer.txt)
 [ -n "$token" ]
+for _ in 1 2 3 4 5; do call 422 POST /login "${here[@]}" -d 'email=eve@example.com&password=guess' >/dev/null; done
+call 429 POST /login "${here[@]}" -d 'email=eve@example.com&password=guess'
 
 say "the API creates, reads, updates, deletes and lists"
 auth=(-H "Authorization: Bearer $token")
@@ -138,7 +140,7 @@ stinger admin list | has 'ada@example.com'
 ends 1 ./bin/server admin remove ada@example.com
 
 say "signing in is limited"
-for _ in $(seq 20); do curl -s -o /dev/null "${here[@]}" -d 'email=eve@example.com&password=guess' "http://localhost:$port/login"; done
+for _ in $(seq 30); do curl -s -o /dev/null "${here[@]}" -d 'email=eve@example.com&password=guess' "http://localhost:$port/login"; done
 call 429 POST /login "${here[@]}" -d 'email=ada@example.com&password=correct horse'
 
 say "SIGTERM stops it cleanly, and it logged one line per request"

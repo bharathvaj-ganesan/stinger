@@ -66,7 +66,7 @@ pub layer ThisSession.None: ThisSession { fn hash() -> str { "" } }
 priv struct Open { token_hash: str, device: str, created_at: i64, last_seen_at: i64 }
 
 pub layer Me.Live: Me
-    needs { sql.Db, Passwords, ThisSession, Leaving, stinger.http.Current, std.sys.Clock, std.sys.Random, std.Log } {
+    needs { sql.Db, Passwords, stinger.limits.Store, ThisSession, Leaving, stinger.http.Current, std.sys.Clock, std.sys.Random, std.Log } {
     fn info() -> Me.Info fails { http.Answered } {
         info_of(current_account()?)
     }
@@ -92,7 +92,7 @@ pub layer Me.Live: Me
     fn change_password(input: NewPassword) fails { http.Answered } {
         stinger.http.valid(input)?
         let account = current_account()?
-        if verify(account.email, input.current)? is .None { fail stinger.http.invalid([.{ field: "current", message: "is not your password" }]) }
+        if !is_own_password(account, input.current)? { fail stinger.http.invalid([.{ field: "current", message: "is not your password" }]) }
         let hash = Passwords.hash(input.new) catch { PasswordsBusy { .. } => fail busy() }
         stinger.http.db(try set_password(account.id, hash, ThisSession.hash()))?
         std.Log.log(.Info, "stinger.auth", "password changed", [.Str("account", account.id)])
@@ -101,9 +101,17 @@ pub layer Me.Live: Me
     fn delete(input: Leave) fails { http.Answered } {
         stinger.http.valid(input)?
         let account = current_account()?
-        if verify(account.email, input.password)? is .None { fail stinger.http.invalid([.{ field: "password", message: "is not your password" }]) }
+        if !is_own_password(account, input.password)? { fail stinger.http.invalid([.{ field: "password", message: "is not your password" }]) }
         remove_or_refuse(account.id)?
     }
+}
+
+/// Somebody with a stolen session gets no more tries than a browser that signed in before.
+priv fn is_own_password(account: Account, password: str) -> bool needs { sql.Db, Passwords, stinger.limits.Store, stinger.http.Current } fails { http.Answered } {
+    if spend("own", KNOWN, account.id) is .Some(seconds) {
+        fail http.Answered { answer: stinger.http.problem(429, "too_many_attempts", "Too many attempts. Try again in ${in_words(seconds)}.").answer.with_header("Retry-After", "$seconds") }
+    }
+    verify(account.email, password)?.is_some()
 }
 
 priv const PUBLIC_ID: u64 = 32
@@ -113,7 +121,11 @@ priv fn public_id(token_hash: str) -> str { token_hash[..PUBLIC_ID].clone() }
 
 priv fn as_text(ms: i64) -> str { std.time.format_rfc3339(.{ ns: ms * 1_000_000 }) }
 
-priv fn short(text: str) -> str { std.text.from_utf8_lossy(text[..std.num.min(text.len(), 300)]) }
+/// Cuts bytes and not text, because a cut inside a character ends the program.
+priv fn short(text: str) -> str {
+    let bytes: [u8] = text
+    std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 300)])
+}
 
 /// The new password and the end of the other sessions come together or not at all.
 priv fn set_password(account_id: str, hash: str, keep: str) needs { sql.Db } fails { sql.Error } {

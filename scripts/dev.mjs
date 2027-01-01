@@ -47,7 +47,7 @@ try {
     assert.equal(await t.run(`document.querySelector('.add input').value`), '')
   })
   await step('a migration that loses data is not applied by saving a file', async expect => {
-    edit('app/migrations.blood', '    ]\n}', '        sql.Migration { version: 1000, name: "drop", up: "DROP TABLE todos;" },\n    ]\n}')
+    edit('app/migrations.blood', '    ]\n}', '        sql.Migration { version: 9, name: "drop", up: "DROP TABLE todos;" },\n    ]\n}')
     await rebuilt(t, `document.querySelector('.build-error')?.textContent.includes('needs approval')`)
     assert.equal(await t.run(`fetch('/api/todos').then(r => r.status)`), 200)
   })
