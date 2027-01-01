@@ -1,0 +1,33 @@
+/// The session cookie.
+namespace stinger.auth
+
+/// Browsers only accept a `__Host-` cookie over HTTPS and from this very host, so no other site or
+/// subdomain can plant one.
+priv const SECURE_NAME: str = "__Host-session"
+priv const LOCAL_NAME: str = "session"
+
+/// A bearer token counts before the cookie.
+priv fn session_token(req: http.Request) -> Option<str> {
+    if req.bearer() is .Some(token) { return .Some(token) }
+    http.cookie_str_opt(req.wire(), req.rx.view_of(), cookie_name(req))
+}
+
+/// Plain HTTP is only fine on this machine, where no one can listen.
+priv fn is_local(req: http.Request) -> bool {
+    if req.header("X-Forwarded-Proto") == .Some("https") { return false }
+    let host = std.text.lower(req.header("Host") ?? "")
+    let name = if host.starts_with("[") { host.split("]")[0] } else { host.split(":")[0] }
+    name == "localhost" || name == "127.0.0.1" || name == "[::1]" || name == "[" && host.starts_with("[::1]")
+}
+
+priv fn cookie_name(req: http.Request) -> str { if is_local(req) { LOCAL_NAME } else { SECURE_NAME } }
+
+priv fn session_cookie(req: http.Request, token: str, seconds: i64) -> str {
+    let secure = if is_local(req) { "" } else { "; Secure" }
+    "${cookie_name(req)}=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=$seconds$secure"
+}
+
+/// An address to go on to after signing in. Anything but a path of this app becomes "/".
+pub fn local_path(next: str) -> str {
+    match try html.Url.parse_local(next) { .Ok(url) if !next.starts_with("/login") && !next.starts_with("/setup") => url.into_str(), _ => "/" }
+}
