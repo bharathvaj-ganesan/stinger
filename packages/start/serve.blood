@@ -55,7 +55,7 @@ priv fn start(c: Config, app_rules: Vec<stinger.http.Rule>)
         // Services.
         stinger.health.Shutdown.Live, stinger.limits.Store.Memory(100_000), stinger.limits.Peer.Socket, stinger.limits.Client.Behind(known.proxies),
         stinger.auth.Passwords.Argon2(c.passwords, 2), Leaving, PasskeySignIn, Members, OauthLimits,
-        stinger.files.Sender.Streaming(.{}), stinger.jobs.Registered, stinger.admin.Extras.None, JobNumbers,
+        stinger.files.Sender.Streaming(.{}), stinger.files.Space.Live(c.shared_files), stinger.jobs.Registered, stinger.admin.Extras.None, JobNumbers,
 
         // Who is calling. AI clients have keys of their own, which open nothing but `/mcp`.
         stinger.auth.Sessions, stinger.mcp.Auth(known.mcp),
