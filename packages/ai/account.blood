@@ -1,0 +1,96 @@
+/// Who serves the models: one record per provider account, with its key.
+/// The shapes and rules are adapted from Groot's `packages/ai` by Ashik Nesin (MIT).
+namespace stinger.ai
+
+/// What kind of endpoint an account is.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Kind {
+    Anthropic,
+    /// Chat Completions of OpenAI or of any compatible endpoint.
+    OpenaiChat,
+    OpenaiResponses,
+    Gemini,
+    /// By model: Claude on Anthropic's API, GPT on Responses, the rest on Chat Completions.
+    CloudflareAiGateway,
+    /// By model: Claude on Anthropic's API, the rest on Chat Completions.
+    TinyAiGateway,
+}
+
+/// The wire formats the kinds are made of.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Api { AnthropicMessages, OpenaiChat, OpenaiResponses, Gemini }
+
+/// What only the gateways need.
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    /// Cloudflare: the account and the gateway in it. Both are required.
+    @std.Json(omit_empty) pub account_id: str = "",
+    @std.Json(omit_empty) pub gateway_id: str = "",
+    /// Cloudflare: a provider's name there, such as `groq`. It sends every model of the account to
+    /// that provider's Chat Completions. Without it, `custom-name/model` does so for one model.
+    @std.Json(omit_empty) pub upstream: str = "",
+    /// Cloudflare: what the upstream or custom provider wants between its name and
+    /// `/chat/completions`, such as `openai/v1`.
+    @std.Json(omit_empty) pub base_path: str = "",
+    /// tiny-ai-gateway: names the app on the gateway's usage page.
+    @std.Json(omit_empty) pub app_name: str = "",
+}
+
+/// A provider account. The key is never shown, logged or put in a `Failure`. Look it up for each
+/// request when it can change: an account is a plain value.
+@derive(Show)
+pub struct Account {
+    pub kind: Kind,
+    /// Tells accounts apart, for fallbacks and in an app's own records.
+    pub id: str = "",
+    /// Empty for the kind's own. An address from a user is only as safe as the `http.Client` that is
+    /// provided: Blood's refuses private addresses and plain HTTP unless it is told otherwise.
+    pub base_url: str = "",
+    /// None for an endpoint that wants no key. Then no authentication header is sent at all.
+    pub key: Option<std.Redacted<str>> = .None,
+    pub settings: Settings = Settings {},
+}
+
+/// An account with a key, and the kind's own address.
+pub fn Account.new(kind: Kind, key: str) -> Account {
+    Account { kind, key: .Some(std.Redacted.new(key.clone())) }
+}
+
+/// Where a kind is served when the account says nothing else. A tiny-ai-gateway has no such place.
+pub fn Kind.default_base_url(kind: Kind) -> str {
+    match kind {
+        .Anthropic => "https://api.anthropic.com",
+        .OpenaiChat | .OpenaiResponses => "https://api.openai.com/v1",
+        .Gemini => "https://generativelanguage.googleapis.com/v1beta",
+        .CloudflareAiGateway => "https://gateway.ai.cloudflare.com",
+        .TinyAiGateway => "",
+    }
+}
+
+/// The environment variables `gateway_account` reads, for an app's settings.
+pub struct GatewayEnv {
+    pub tiny_aigw_base_url: str = "",
+    pub tiny_aigw_api_key: Option<std.Redacted<str>> = .None,
+    pub cloudflare_api_key: Option<std.Redacted<str>> = .None,
+    pub cloudflare_account_id: str = "",
+    pub cloudflare_gateway_id: str = "",
+    pub app_name: str = "",
+}
+
+/// The account of the gateway an app's environment names: tiny-ai-gateway when it has an address,
+/// else Cloudflare's when all three of its variables are set, else none.
+pub fn gateway_account(env: GatewayEnv) -> Option<Account> {
+    if env.tiny_aigw_base_url != "" {
+        return .Some(Account {
+            kind: .TinyAiGateway, id: "tiny-ai-gateway", base_url: env.tiny_aigw_base_url.clone(), key: env.tiny_aigw_api_key.clone(),
+            settings: Settings { app_name: env.app_name.clone() },
+        })
+    }
+    if env.cloudflare_api_key is .None || env.cloudflare_account_id == "" || env.cloudflare_gateway_id == "" { return .None }
+    .Some(Account {
+        kind: .CloudflareAiGateway, id: "cloudflare-ai-gateway", key: env.cloudflare_api_key.clone(),
+        settings: Settings { account_id: env.cloudflare_account_id.clone(), gateway_id: env.cloudflare_gateway_id.clone() },
+    })
+}
