@@ -30,7 +30,7 @@ fn opened(path: str, admin: bool = false) -> str needs { stinger.page.Assets } {
 test "a page stands in the frame with a state of its own" {
     provide { stinger.page.Assets.None } {
         let page = opened("/")
-        for part in ["<title>Count · Demo</title>", "data-page=\"count\" data-wasm=\"/assets/app.wasm\"", "<p>7</p></main>", "data-page=\"stinger.commands\" data-wasm=\"/assets/shell.wasm\"", "data-later"] { assert page.contains(part) }
+        for part in ["<title>Count · Demo</title>", "data-page=\"count\" data-wasm=\"/assets/app.wasm\"", "<p>7</p></main>", "data-page=\"stinger.commands\" data-wasm=\"/assets/shell.wasm\"", "data-later", "<div hidden data-news=\"failed\"><div class=\"toast danger\""] { assert page.contains(part) }
     }
 }
 

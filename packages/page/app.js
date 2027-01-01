@@ -113,11 +113,10 @@ async function request(part, { ticket, method, url, body }) {
   ask(part, { op: 'reply', ticket, status, body: reply })
 }
 
-/** Shows news with the template of the frame, if it has one. */
+/** Shows news after the pattern that the frame has for it, if it has one. */
 function tell({ title, text, failed }) {
-  const template = document.querySelector(`template[data-news="${failed ? 'failed' : 'done'}"]`)
-  if (!template) return
-  const news = template.content.cloneNode(true).firstElementChild
+  const news = document.querySelector(`[data-news="${failed ? 'failed' : 'done'}"]`)?.firstElementChild.cloneNode(true)
+  if (!news) return
   news.querySelector('[data-title]').textContent = title
   const more = news.querySelector('[data-text]')
   text ? more.textContent = text : more.remove()

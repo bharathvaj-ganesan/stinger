@@ -92,7 +92,7 @@ priv fn settings_page(x: Destination, main: html.Attrs, content: html.Html) -> h
 priv fn news_place() -> html.Html {
     html"""
         <section class="toasts" aria-label="News" aria-live="polite" data-news-here></section>
-        <template data-news="done">${news("success", .Done, true)}</template><template data-news="failed">${news("danger", .Alert, false)}</template>
+        <div hidden data-news="done">${news("success", .Done, true)}</div><div hidden data-news="failed">${news("danger", .Alert, false)}</div>
         """
 }
 
