@@ -88,3 +88,14 @@ test "a page lives in the browser from turn to turn" {
     assert turn(Turn { op: "stop", ..send.clone() })?.error == ""
     assert turn(send)?.error == "the page is gone"
 }
+
+@derive(http.Query)
+struct Sieve { show: str = "", q: str = "", page: u64 = 1 }
+
+test "filters make an address, and the same struct reads it" {
+    assert address("/jobs", Sieve {}) == "/jobs?page=1"
+    let path = address("/jobs", Sieve { q: "a&b =", page: 2 })
+    assert path == "/jobs?q=a%26b%20%3D&page=2"
+    let back = http.Query.from_query<Sieve>(path.split("?")[1])?
+    assert back.q == "a&b =" && back.page == 2 && back.show == ""
+}

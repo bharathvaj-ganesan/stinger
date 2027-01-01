@@ -66,7 +66,7 @@ fn prepare(root: str, tools: WasmTools) needs { std.sys.Env, std.sys.Fs, std.sys
 }
 
 fn replace_files(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for name in ["app.css", "app.js", "app.wasm"] { std.sys.Fs.rename("$root/$NEXT/$name", "$root/$WEB/$name")? }
+    for name in WEB_FILES { std.sys.Fs.rename("$root/$NEXT/$name", "$root/$WEB/$name")? }
     std.sys.Fs.make_dir_all("$root/bin")?
     std.sys.Fs.rename("$root/$NEXT/server", "$root/bin/server")?
 }

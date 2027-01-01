@@ -1,10 +1,34 @@
 /// Every resource and page of the app, where it is mounted and who may call it.
 namespace app
 
-@derive(http.Api, stinger.http.Declared)
-service Site {
+/// The pages. A page is declared here once, which makes its route, its place in the sidebar or the
+/// account menu, and its command.
+@derive(http.Api, stinger.http.Declared, stinger.shell.Pages)
+service Screens {
     @http.get(path: "/") @stinger.http.session
-    fn home() -> http.Response fails { http.Answered }
+    @stinger.shell.page(label: "Todos", icon: .Done, primary, words: "tasks list")
+    @http.query_struct(filters)
+    fn todos(filters: Filters) -> http.Response fails { http.Answered }
+}
+
+layer Screens.Live: Screens needs { stinger.page.Assets, sql.Db, stinger.http.Current } {
+    fn todos(filters: Filters) -> http.Response fails { http.Answered } {
+        let todos = todos_of(owner())?
+        stinger.shell.open<Shop, TodosPage>("/", stinger.shell.person()?, TodosPage { todos: stinger.ui.Loaded.ready(todos), filters: filters.clone() })
+    }
+}
+
+/// What the app says about itself to the frame around its pages.
+struct Shop {}
+
+impl stinger.shell.App for Shop {
+    fn shell() -> stinger.shell.Config { .{ brand: "Todos", pages: Screens.pages("") } }
+}
+
+@derive(http.Api)
+service Site {
+    @http.mount(path: "/")
+    fn screens(mut r: http.At<Screens.Http.Routes>) -> http.Response
 
     @http.mount(path: "/api/todos")
     fn todos(mut r: http.At<Todos.Http.Routes>) -> http.Response
@@ -16,11 +40,8 @@ service Site {
     fn accounts(mut r: http.At<stinger.auth.Pages.Http.Routes>) -> http.Response
 }
 
-layer Site.Live: Site needs { Todos, stinger.page.Files, stinger.auth.Pages, stinger.page.Assets, sql.Db, stinger.http.Current } {
-    fn home() -> http.Response fails { http.Answered } {
-        let account = stinger.auth.current_account()?
-        stinger.page.open(TodosPage { email: account.email, todos: todos_of(account.id)? })
-    }
+layer Site.Live: Site needs { Screens, Todos, stinger.page.Files, stinger.auth.Pages } {
+    fn screens(mut r: http.At<Screens.Http.Routes>) -> http.Response { Screens.Http.handle(mut r) }
     fn todos(mut r: http.At<Todos.Http.Routes>) -> http.Response { Todos.Http.handle(mut r) }
     fn files(mut r: http.At<stinger.page.Files.Http.Routes>) -> http.Response { stinger.page.Files.Http.handle(mut r) }
     fn accounts(mut r: http.At<stinger.auth.Pages.Http.Routes>) -> http.Response { stinger.auth.Pages.Http.handle(mut r) }
@@ -30,7 +51,7 @@ layer Site.Live: Site needs { Todos, stinger.page.Files, stinger.auth.Pages, sti
 fn access_rules() -> Vec<stinger.http.Rule> {
     let all: Vec<stinger.http.Rule> = []
     for part in [
-        stinger.http.rules("", Site.Http.contract(), Site.access()),
+        stinger.http.rules("", Screens.Http.contract(), Screens.access()),
         stinger.http.rules("/api/todos", Todos.Http.contract(), Todos.access()),
         stinger.http.rules("/assets", stinger.page.Files.Http.contract(), stinger.page.Files.access()),
         stinger.http.rules("", stinger.auth.Pages.Http.contract(), stinger.auth.Pages.access()),

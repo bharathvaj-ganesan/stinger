@@ -1,0 +1,101 @@
+/// The sidebar, the bar of a small screen and the command menu around a page. The server draws them.
+namespace stinger.shell
+
+/// `main` are the attributes of the element that `content` goes into.
+priv fn frame(at: str, person: Person, c: Config, main: html.Attrs, content: html.Html) -> html.Html needs { stinger.page.Assets } {
+    let pages: Vec<Destination> = [p.clone() for p in c.pages if !p.admin || person.admin]
+    let sections: Vec<Destination> = [x.clone() for x in c.sections if !x.admin || person.admin]
+    let here = sections.find_index({ x => x.holds(at) })
+    let inside = html"<main id=\"content\" tabindex=\"-1\" $main>$content</main>"
+    let body = if here is .Some(i) { with_side("Settings", settings_side(at, c, sections), settings_page(sections[i], main, content)) }
+        else if pages.any({ p => p.full && p.holds(at) }) { inside }
+        else { with_side(c.brand, app_side(at, person, c, pages), inside) }
+    let menu = Commands { entries: entries(c, pages, sections, person.admin) }
+    html"""
+        <a class="skip button" href="#content">Skip to the content</a>
+        $body
+        <div ${stinger.page.part_on_use(menu, "shell.wasm")}>${stinger.page.Page.draw(menu)}</div>
+        ${news_place()}
+        <form id="sign-out" method="post" action="/logout" hidden></form>
+        """
+}
+
+/// On a small screen the side is a drawer. It is a popover, so the browser opens and closes it, and
+/// it works before any script runs.
+priv fn with_side(title: str, side: html.Html, main: html.Html) -> html.Html {
+    html"""
+        <header class="top"><button type="button" class="button quiet icon-only" popovertarget="side" aria-label="Open the navigation">${stinger.ui.icon(.Menu)}</button>
+        <span class="strong grow">$title</span>${menu_button(html.Attrs.new())}</header>
+        <aside class="side" id="side" popover aria-label="Navigation">$side</aside>
+        $main
+        """
+}
+
+/// Opens the command menu.
+priv fn menu_button(more: html.Attrs) -> html.Html {
+    html"<button type=\"button\" class=\"button quiet icon-only\" aria-label=\"Find a page or an action\" aria-haspopup=\"dialog\" $more ${opens_menu()}>${stinger.ui.icon(.Search)}</button>"
+}
+
+priv fn opens_menu() -> html.Attrs { stinger.page.click_in("stinger.commands", Commands.Msg.Open { open: true }) }
+
+/// The one that also has the keys.
+priv fn menu_button_with_keys() -> html.Html { menu_button(stinger.page.shortcut("mod+k", true)) }
+
+priv fn app_side(at: str, person: Person, c: Config, pages: [Destination]) -> html.Html {
+    html"""
+        <div class="side-head"><a class="brand grow" href="${c.home}">${c.brand}</a>${menu_button_with_keys()}</div>
+        <nav class="side-nav" aria-label="Pages">${[nav_link(p, at) for p in pages if p.primary]}</nav>
+        <div class="side-foot">${account_menu(person, pages)}</div>
+        """
+}
+
+priv fn nav_link(d: Destination, at: str) -> html.Html {
+    html"<a class=\"float-row\" href=\"${d.path}\" ${html.attr_if("aria-current", "page", d.holds(at))} ${keys_for(d)}>${stinger.ui.icon(d.icon)}<span class=\"grow\">${d.label}</span></a>"
+}
+
+priv fn keys_for(d: Destination) -> html.Attrs { if d.shortcut == "" { html.Attrs.new() } else { stinger.page.shortcut(d.shortcut) } }
+
+/// Signing out is first and so the farthest from the button, which is below.
+priv fn account_menu(person: Person, pages: [Destination]) -> html.Html {
+    let name = person.called()
+    let others: Vec<html.Html> = [html"<a role=\"menuitem\" class=\"float-row\" href=\"${p.path}\" ${keys_for(p)}>${stinger.ui.icon(p.icon)}<span class=\"grow\">${p.label}</span>${html.when(p.shortcut != "") { keys_of(p.shortcut) }}</a>" for p in pages if !p.primary]
+    html"""
+        <button type="button" class="float-row account" popovertarget="account" aria-haspopup="menu" aria-label="Account of $name"><span class="initial" aria-hidden="true">${initial(name)}</span><span class="grow">$name</span>${stinger.ui.icon(.More)}</button>
+        <div class="float menu" popover role="menu" id="account" aria-label="Account">
+        <button type="submit" form="sign-out" role="menuitem" class="float-row">${stinger.ui.icon(SIGN_OUT)}<span class="grow">Sign out</span></button>
+        <hr class="float-line">
+        <button type="button" role="menuitem" class="float-row" ${opens_menu()}>${stinger.ui.icon(.Search)}<span class="grow">Commands</span>${keys_of("mod+k")}</button>
+        ${html.when(!others.is_empty()) { html"<hr class=\"float-line\">$others" }}</div>
+        """
+}
+
+/// The first letter of a name.
+priv fn initial(name: str) -> str {
+    let first = ""
+    for c in name.chars() { first.push_char(c); break }
+    if first == "" { "?" } else { std.text.upper(first) }
+}
+
+priv fn settings_side(at: str, c: Config, sections: Vec<Destination>) -> html.Html needs { stinger.page.Assets } {
+    let find = Find { at: at.clone(), sections: [Section { label: x.label.clone(), group: x.group.clone(), icon: x.icon.clone(), path: x.path.clone(), words: x.words.clone(), finds: x.finds.clone() } for x in sections] }
+    html"""
+        <div class="side-head"><a class="button quiet grow back" href="${c.home}">${stinger.ui.icon(.ArrowLeft)}<span>Back to ${c.brand}</span></a>${menu_button_with_keys()}</div>
+        <div class="side-part" ${stinger.page.part_on_use(find, "shell.wasm")}>${stinger.page.Page.draw(find)}</div>
+        """
+}
+
+priv fn settings_page(x: Destination, main: html.Attrs, content: html.Html) -> html.Html {
+    html"<main id=\"content\" tabindex=\"-1\">${stinger.ui.page(x.label, html"<div class=\"stack\" $main>$content</div>", text: x.text.clone(), width: .Narrow)}</main>"
+}
+
+/// Where `cmds.say` of a page appears, and how.
+priv fn news_place() -> html.Html {
+    html"""
+        <section class="toasts" aria-label="News" aria-live="polite" data-news-here></section>
+        <div hidden data-news="done">${news("success", .Done, true)}</div><div hidden data-news="failed">${news("danger", .Alert, false)}</div>
+        """
+}
+
+priv fn news(tone: str, icon: stinger.ui.Icon, passes: bool) -> html.Html {
+    html"<div class=\"toast $tone\" ${html.flag("data-passes", passes)}>${stinger.ui.icon(icon)}<div class=\"grow\"><p class=\"strong\" data-title></p><p class=\"meta\" data-text></p></div>${stinger.ui.button("Dismiss", html.Attrs.new().flag("data-closer").flag("data-gone"), look: .Quiet, size: .Tiny, icon: .X, icon_only: true)}</div>"
+}
