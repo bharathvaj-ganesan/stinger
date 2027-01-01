@@ -1,0 +1,213 @@
+namespace stinger.limits
+
+@derive(http.Api, stinger.http.Declared)
+service Demo {
+    @http.get(path: "/free") @stinger.http.public
+    fn free() -> str
+    @http.post(path: "/login") @stinger.http.public
+    fn login() -> str
+    @http.get(path: "/login") @stinger.http.public
+    fn form() -> str
+    @http.get(path: "/files/{id}") @stinger.http.public
+    fn file(id: u64) -> str
+    @http.delete(path: "/files/{id}") @stinger.http.session
+    fn remove(id: u64) -> str
+}
+
+layer Demo.Live: Demo {
+    fn free() -> str { "free" }
+    fn login() -> str { "in" }
+    fn form() -> str { "form" }
+    fn file(id: u64) -> str { "$id" }
+    fn remove(id: u64) -> str { "$id" }
+}
+
+/// The peer that the request names, so that one app sees several.
+layer Peer.Named: Peer { fn address(req: http.Request) -> Option<str> { req.header("Test-Peer") } }
+
+fn access() -> Vec<stinger.http.Rule> { stinger.http.rules("", Demo.Http.contract(), Demo.access()) }
+fn callers() -> Vec<(std.Redacted<str>, stinger.http.Caller)> {
+    [(std.Redacted.new("ada"), .{ id: "ada" }), (std.Redacted.new("bob"), .{ id: "bob" })]
+}
+
+fn from(peer: str, method: http.Method, path: str, token: str = "") -> http.Response needs { http.App } {
+    http.call(method, path, "Test-Peer: $peer${if token == "" { "" } else { "\r\nAuthorization: Bearer $token" }}")
+}
+
+fn header(res: http.Response, name: str) -> str { res.header(name) ?? "none" }
+
+fn login_limit() -> Limit { Limit { name: "login", routes: ["POST /login"], max: 3, window_s: 60 } }
+
+fn advance(s: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(s)) }
+
+fn refuses_over_the_limit() needs { http.App, std.sys.Clock.TestControl } {
+    let ok = from("1.1.1.1", .Post, "/login")
+    assert ok.status == 200
+    assert header(ok, "RateLimit-Limit") == "3"
+    assert header(ok, "RateLimit-Remaining") == "2"
+    assert header(ok, "RateLimit-Reset") == "20"
+    assert from("1.1.1.1", .Post, "/login").status == 200
+    assert header(from("1.1.1.1", .Post, "/login"), "RateLimit-Remaining") == "0"
+
+    let no = from("1.1.1.1", .Post, "/login")
+    assert no.status == 429
+    assert header(no, "Retry-After") == "20"
+    assert header(no, "RateLimit-Limit") == "3"
+    assert header(no, "RateLimit-Remaining") == "0"
+    assert header(no, "RateLimit-Reset") == "60"
+    assert no.content_type == "application/problem+json"
+    assert match no.body { .Text(t) => t.contains("\"code\":\"rate_limited\""), _ => false }
+
+    // Others and other routes are not affected, and a route without a limit has no headers.
+    assert from("2.2.2.2", .Post, "/login").status == 200
+    assert header(from("1.1.1.1", .Get, "/login"), "RateLimit-Limit") == "none"
+    assert from("1.1.1.1", .Get, "/free").status == 200
+
+    advance(19)
+    let later = from("1.1.1.1", .Post, "/login")
+    assert later.status == 429
+    assert header(later, "Retry-After") == "1"
+    advance(1)
+    assert from("1.1.1.1", .Post, "/login").status == 200
+    assert from("1.1.1.1", .Post, "/login").status == 429
+    // All of it is back after a window.
+    advance(60)
+    for _ in 0..3 { assert from("1.1.1.1", .Post, "/login").status == 200 }
+    assert from("1.1.1.1", .Post, "/login").status == 429
+}
+
+test "a limit refuses, tells when to come back, and lets in again" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Nobody, Peer.Named, Client.Behind(trusting([])),
+        Store.Memory(1000), Demo.Live, Demo.Http.App, Limited([login_limit()]), stinger.http.Stack(access(), .{}) } { refuses_over_the_limit() }
+}
+
+fn groups_share_one_count() needs { http.App } {
+    // Both routes of /files and every ID count together.
+    assert from("1.1.1.1", .Get, "/files/1", "ada").status == 200
+    assert from("9.9.9.9", .Delete, "/files/2", "ada").status == 200
+    // Ada is who she is at any address, Bob has his own count, and visitors have one by address.
+    assert from("2.2.2.2", .Get, "/files/3", "ada").status == 429
+    assert from("1.1.1.1", .Get, "/files/1", "bob").status == 200
+    assert from("1.1.1.1", .Get, "/files/1").status == 200
+    assert from("1.1.1.1", .Get, "/files/1").status == 200
+    assert from("1.1.1.1", .Get, "/files/1").status == 429
+    assert from("2001:db8::1", .Get, "/files/1").status == 200
+    assert from("2001:db8::2", .Get, "/files/1").status == 200
+    assert from("2001:db8::3", .Get, "/files/1").status == 429
+    // HEAD follows GET, and requests that no route takes cost nothing.
+    assert from("3.3.3.3", .Head, "/files/1").status == 200
+    assert from("3.3.3.3", .Get, "/files").status == 404
+    assert from("3.3.3.3", .Head, "/files/1").status == 200
+    assert from("3.3.3.3", .Get, "/files/1").status == 429
+}
+
+test "a group counts together, by caller or address" {
+    let files = Limit { name: "files", routes: ["/files/*"], max: 2, window_s: 60, by: .Caller }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Peer.Named, Client.Behind(trusting([])),
+        Store.Memory(1000), Demo.Live, Demo.Http.App, Limited([files]), stinger.http.Stack(access(), .{}) } { groups_share_one_count() }
+}
+
+test "several limits on a route all count, and the closest is shown" {
+    let all = Limit { name: "all", routes: ["/*"], max: 5, window_s: 60 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Nobody, Peer.Named, Client.Behind(trusting([])),
+        Store.Memory(1000), Demo.Live, Demo.Http.App, Limited([all, login_limit()]), stinger.http.Stack(access(), .{}) } {
+        assert header(from("1.1.1.1", .Get, "/free"), "RateLimit-Remaining") == "4"
+        assert header(from("1.1.1.1", .Post, "/login"), "RateLimit-Limit") == "3"
+        for _ in 0..3 { assert from("1.1.1.1", .Get, "/free").status == 200 }
+        assert from("1.1.1.1", .Get, "/free").status == 429
+        assert from("1.1.1.1", .Post, "/login").status == 429
+    }
+}
+
+/// Only says yes or no, as the binding of Cloudflare does.
+layer Store.Terse: Store { fn hit(_limit: Limit, key: str) -> Verdict { Verdict { allowed: key != "address 6.6.6.6" } } }
+
+test "a store that knows only yes and no" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Nobody, Peer.Named, Client.Behind(trusting([])),
+        Store.Terse, Demo.Live, Demo.Http.App, Limited([login_limit()]), stinger.http.Stack(access(), .{}) } {
+        let ok = from("1.1.1.1", .Post, "/login")
+        assert ok.status == 200
+        assert header(ok, "RateLimit-Limit") == "none"
+        let no = from("6.6.6.6", .Post, "/login")
+        assert no.status == 429
+        assert header(no, "Retry-After") == "none"
+    }
+}
+
+fn opens_with(limits: Vec<Limit>) -> str needs { http.App, Store, Client, stinger.http.Current } {
+    try { provide { Limited(limits) } { "answers ${http.call(.Get, "/free").status}" } } catch { BadLimits { reason } => reason }
+}
+
+test "limits that cannot work do not open" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, stinger.http.Current.Live, Peer.Unknown, Client.Behind(trusting([])), Store.Memory(10), Demo.Live, Demo.Http.App } {
+        assert opens_with([login_limit()]) == "answers 200"
+        assert opens_with([login_limit(), login_limit()]) == "Two limits are named login."
+        for route in ["/nowhere", "PUT /login", "post /login", "GET  /login", "/login/*", "", "*"] {
+            assert opens_with([Limit { routes: [route.clone()], ..login_limit() }]) == "Limit login is for $route, which no route matches."
+        }
+        assert opens_with([Limit { max: 0, ..login_limit() }]).contains("needs max from 1")
+        assert opens_with([Limit { window_s: 0, ..login_limit() }]).contains("needs max from 1")
+        assert opens_with([Limit { window_s: std.u64.MAX, ..login_limit() }]).contains("needs max from 1")
+    }
+}
+
+test "memory is bounded, and a full store still limits" {
+    let one = Limit { name: "one", routes: [], max: 1, window_s: 60 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Store.Memory(2) } {
+        assert Store.hit(one, "a").allowed
+        advance(30)
+        assert Store.hit(one, "b").allowed
+        // No room is left: whoever comes now shares one count, and those who are known keep theirs.
+        assert Store.hit(one, "c").allowed
+        assert !Store.hit(one, "d").allowed
+        assert !Store.hit(one, "a").allowed
+        assert !Store.hit(one, "b").allowed
+        // Each limit has its own room.
+        assert Store.hit(Limit { name: "two", ..one.clone() }, "a").allowed
+        // `a` is whole again after its window, so its place goes to a new client.
+        advance(30)
+        assert Store.hit(one, "e").allowed
+        assert !Store.hit(one, "e").allowed
+    }
+}
+
+/// Every other reading of the clock is two seconds earlier, as between threads that wait for a lock.
+layer Clock.Jumpy: std.sys.Clock {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn now() -> u64 { if n.fetch_add(1, .Relaxed) % 2 == 0 { 10_000_000_000 } else { 8_000_000_000 } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "readings of the clock out of order, and impossible limits, do no harm" {
+    let one = Limit { name: "one", routes: [], max: 1, window_s: 60 }
+    provide { Clock.Jumpy, std.sys.Random.Fixed, Store.Memory(1) } {
+        assert Store.hit(one, "a").allowed
+        for _ in 0..4 { assert !Store.hit(one, "a").allowed }
+        assert Store.hit(one, "b").allowed
+        assert !Store.hit(one, "c").allowed
+        for bad in [Limit { max: 0, ..one.clone() }, Limit { window_s: 0, ..one.clone() }, Limit { max: std.u64.MAX, window_s: std.u64.MAX, ..one.clone() }] {
+            assert Store.hit(bad, "a") == Verdict { allowed: false }
+        }
+    }
+}
+
+fn count_allowed(limit: Limit) -> u64 needs { Store } {
+    let n: u64 = 0
+    for _ in 0..200 { if Store.hit(limit, "same").allowed { n += 1 } }
+    n
+}
+
+test "concurrent requests never get more than the limit" {
+    let l = Limit { name: "race", routes: [], max: 100, window_s: 60 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks, Store.Memory(10) } {
+        let total: u64 = 0
+        scope {
+            let racers = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..8 { racers.push_linear(fork { count_allowed(l) }) }
+            for r in move racers { total += r.join_ok() }
+        }
+        assert total == 100
+    }
+}
