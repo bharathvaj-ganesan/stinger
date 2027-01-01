@@ -1,0 +1,36 @@
+/// The kinds of endpoint an app's owner can choose from, by name: the built-in ones and the app's own.
+/// Adapted from Groot's `packages/ai` by Ashik Nesin (MIT).
+namespace stinger.ai
+
+/// A kind an app adds, such as a provider of its own with a fixed address.
+@derive(Eq, Show)
+pub struct KindSpec {
+    /// What an account's record calls it.
+    pub name: str,
+    pub label: str,
+    /// The API its models speak. None leaves the kind to the app: it is listed, and nothing here
+    /// calls it.
+    pub api: Option<Api> = .None,
+    pub base_url: str = "",
+    pub unknown: Option<Size> = .None,
+}
+
+/// An account of this kind: a plain one, at the kind's address unless it has its own. None for a
+/// kind without an API.
+pub fn KindSpec.account(spec: KindSpec, base_url: str = "") -> Option<Account> {
+    let kind: Kind = match spec.api? {
+        .AnthropicMessages => .Anthropic,
+        .OpenaiChat => .OpenaiChat,
+        .OpenaiResponses => .OpenaiResponses,
+        .Gemini => .Gemini,
+    }
+    .Some(Account { kind, base_url: if base_url == "" { spec.base_url.clone() } else { base_url.clone() }, unknown: spec.unknown })
+}
+
+/// An account of the kind with this name, built in or one of `kinds`. None when no such kind can be
+/// called.
+pub fn account_of_kind(name: str, kinds: [KindSpec], base_url: str = "") -> Option<Account> {
+    if (try std.json.decode<Kind>(std.json.encode(name))) is .Ok(kind) { return .Some(Account { kind, base_url: base_url.clone() }) }
+    for spec in kinds { if spec.name == name { return spec.account(base_url) } }
+    .None
+}

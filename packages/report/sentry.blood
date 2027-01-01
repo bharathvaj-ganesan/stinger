@@ -1,0 +1,140 @@
+/// Errors for Sentry, or anything that speaks its envelope protocol.
+namespace stinger.report
+
+pub struct Sentry {
+    /// Where envelopes go, without the key.
+    pub url: str,
+    pub key: std.Redacted<str>,
+    pub environment: str = "",
+    /// The version of the app, such as a commit.
+    pub release: str = "",
+}
+
+/// Reads a DSN, `https://KEY@HOST/PROJECT`. None when it is not one.
+pub fn Sentry.new(dsn: str, environment: str, release: str) -> Option<Sentry> {
+    let parsed: Option<std.url.Url> = try std.url.parse(dsn.trim())
+    let u = parsed?
+    let key = u.userinfo.split(":")[0].clone()
+    let path = without_slashes(u.path)
+    let slash: Option<u64> = try std.text.rfind(path, "/")
+    let at = slash?
+    let project = path[at + 1..path.len()].clone()
+    if !(u.scheme is "http" | "https") || key == "" || u.host == "" || project == "" { return .None }
+    for c in std.bytes.of_str(project) { if c < '0' || c > '9' { return .None } }
+    let port = match u.port { .Some(p) => ":$p", .None => "" }
+    .Some(Sentry {
+        url: "${u.scheme}://${u.host}$port${path[0..at]}/api/$project/envelope/", key: std.Redacted.new(key), environment: environment.clone(), release: release.clone(),
+    })
+}
+
+/// Reads `SENTRY_DSN`, `SENTRY_RELEASE` and `SENTRY_ENVIRONMENT`, which wins over `environment`.
+pub fn Sentry.from_env(environment: str) -> Wanted<Sentry> needs { std.sys.Env } {
+    let dsn = variable("SENTRY_DSN")
+    if dsn == "" { return .Off { reason: "" } }
+    let named = variable("SENTRY_ENVIRONMENT")
+    match Sentry.new(dsn, if named == "" { environment } else { named }, variable("SENTRY_RELEASE")) {
+        .Some(value) => .On { value },
+        .None => .Off { reason: "SENTRY_DSN is not of the form https://KEY@HOST/PROJECT, so no errors are reported." },
+    }
+}
+
+/// Longer texts are cut: Sentry refuses an event that is too large.
+priv const MAX_TEXT: u64 = 8192
+
+/// The id stays the same when the request is sent again, so that Sentry knows it has the event.
+priv fn sentry_request(to: Sentry, batch: Vec<Item>, id: str) -> http.ClientRequest {
+    let event = object_of([])
+    for item in batch { if item is .Record { record } && stinger.log.ErrorRecord.from(record) is .Some(e) { event = event_of(to, e, id) } }
+    let payload = event.encode()
+    let body = "{\"event_id\":\"$id\"}\n{\"type\":\"event\",\"content_type\":\"application/json\",\"length\":${payload.len()}}\n$payload\n"
+    let req = add_header(http.ClientRequest.post(to.url).with_bytes_body(std.bytes.of_str(body)), "Content-Type", "application/x-sentry-envelope")
+    add_header(move req, "X-Sentry-Auth", "Sentry sentry_version=7, sentry_client=stinger/1, sentry_key=${to.key.expose()}")
+}
+
+/// 32 hexadecimal digits.
+priv fn event_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let bytes = std.sys.Random.bytes(16) ?? []
+    while bytes.len() < 16 { bytes.push((std.sys.Clock.now() >> (bytes.len() % 8 * 8) & 255).to_u8()) }
+    std.enc.hex_str(bytes)
+}
+
+priv fn event_of(to: Sentry, e: stinger.log.ErrorRecord, id: str) -> std.json.Value {
+    let message = shortened(e.message)
+    let cause = shortened(e.field("cause") ?? "")
+    let method = e.field("method") ?? ""
+    let route = e.field("route") ?? ""
+    let out: Vec<(str, std.json.Value)> = [
+        ("event_id", text(id)), ("timestamp", std.json.Value.from_f64(e.at.to_f64() / 1000.0)), ("platform", text("other")), ("level", text("error")),
+        ("logger", text(e.target)),
+        // Sentry shows the type as the title and the value below it.
+        ("exception", object_of([("values", list_of([object_of([("type", text(if route == "" { cut(message, 200) } else { "$method $route" })), ("value", text(if cause == "" { message } else { cause }))])]))])),
+        ("fingerprint", list_of([text(part) for part in grouping(e)])),
+    ]
+    if to.environment != "" { out.push(("environment", text(to.environment))) }
+    if to.release != "" { out.push(("release", text(to.release))) }
+    if route != "" {
+        out.push(("transaction", text("$method $route")))
+        out.push(("request", object_of([("method", text(method)), ("url", text(shortened(e.field("path") ?? "")))])))
+    }
+    if e.field("caller") is .Some(caller) && caller != "" { out.push(("user", object_of([("id", text(caller))]))) }
+    let tags: Vec<(str, std.json.Value)> = []
+    let extra: Vec<(str, std.json.Value)> = []
+    for f in e.fields {
+        match f.name {
+            "request_id" | "status" => tags.push((f.name.clone(), text(f.value))),
+            "cause" | "method" | "route" | "path" | "caller" => (),
+            _ => extra.push((f.name.clone(), text(shortened(f.value)))),
+        }
+    }
+    if tags.len() > 0 { out.push(("tags", object_of(tags))) }
+    if extra.len() > 0 { out.push(("extra", object_of(extra))) }
+    if e.steps.len() > 0 {
+        out.push(("breadcrumbs", object_of([("values", list_of([object_of([
+            ("timestamp", std.json.Value.from_f64(s.at.to_f64() / 1000.0)), ("category", text(s.source)), ("message", text(s.message)),
+            ("data", object_of([(d.name.clone(), text(d.value)) for d in s.data])),
+        ]) for s in e.steps]))])))
+    }
+    object_of(out)
+}
+
+/// What makes two errors the same: where they came from, and their words without numbers and ids.
+/// Blood has no stack trace to go by, and without this all failed requests would be one.
+priv fn grouping(e: stinger.log.ErrorRecord) -> Vec<str> {
+    [e.target.clone(), same_words(e.message), "${e.field("method") ?? ""} ${e.field("route") ?? ""}", e.field("status") ?? "", same_words(e.field("cause") ?? "")]
+}
+
+/// Words with a digit in them become `#`.
+priv fn same_words(all: str) -> str {
+    let words = cut(all, 300)
+    let out = ""
+    let b: [u8] = words
+    let from: u64 = 0
+    let digit = false
+    for i in 0..=b.len() {
+        // Everything beyond ASCII counts as part of a word, which keeps characters whole.
+        let inside = i < b.len() && (std.text.is_ascii_alnum(b[i]) || b[i] == '-' || b[i] == '_' || b[i] >= 128)
+        if inside { digit = digit || (b[i] >= '0' && b[i] <= '9'); continue }
+        out.push(if digit { "#" } else { words[from..i] })
+        if i < b.len() { out.push(words[i..i + 1]) }
+        from = i + 1
+        digit = false
+    }
+    out
+}
+
+priv fn shortened(words: str) -> str {
+    if words.len() <= MAX_TEXT { words.clone() } else { "${cut(words, MAX_TEXT)}…" }
+}
+
+priv fn cut(words: str, most: u64) -> str { words[0..std.text.floor_char_boundary(words, std.num.min(words.len(), most))].clone() }
+
+/// Sentry says with any answer what it wants no more of for a while, as `60:error;default:scope, ...`.
+priv fn sentry_outcome(response: http.ClientResponse) -> Outcome {
+    let pause: u64 = 0
+    for limit in (response.headers.get("x-sentry-rate-limits") ?? "").split(",") {
+        let parts = limit.trim().split(":")
+        let kinds = if parts.len() > 1 { parts[1].clone() } else { "" }
+        if kinds == "" || kinds.split(";").contains("error") { pause = std.num.max(pause, (std.num.parse_u64(parts[0]) ?? 0).saturating_mul(1000)) }
+    }
+    .Sent { refused: 0, pause_ms: std.num.min(pause, 3_600_000) }
+}

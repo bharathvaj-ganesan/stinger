@@ -1,0 +1,126 @@
+/// What needs sockets: Blood's MCP client against a server, and the fetching of documents.
+namespace stinger.mcp
+
+/// Two documents and ways to answer badly, beside the app.
+layer Sites: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        match std.text.from_utf8_lossy(req.path()) {
+            "/good.json" => http.Response.ok("{}"),
+            "/full.json" => http.Response.ok("x".repeat(DOCUMENT_BYTES)),
+            "/long.json" => http.Response.ok("x".repeat(DOCUMENT_BYTES + 1)),
+            "/moved.json" => http.Response.empty(302).with_header("Location", "/good.json"),
+            "/gone.json" => http.Response.text(404, "{}"),
+            _ => http.App.handle(mut req),
+        }
+    }
+}
+
+fn fetched(url: str, within_ms: u64 = 5000) -> str needs { http.Client } {
+    match try read_document(url, within_ms) { .Ok(text) => "${text.len()}", .Err(_) => "refused" }
+}
+
+/// Uses the tools as an MCP client does, and returns what it learned.
+fn use_live(base: str, key: str, mode: mcp.client.ProtocolMode) -> str needs { http.Client, std.sys.Clock } {
+    try {
+        let c = mcp.http.Client.connect(mcp.http.Client.Config {
+            endpoint: "$base/mcp", bearer: .Some(key.clone()), client: mcp.client.Client.Config { mode, ..mcp.client.Client.Config.new("live", "1") },
+        })?
+        let tools = c.list_tools()?
+        let out = "${c.protocol_version() ?? "?"} ${tools.len()}"
+        if c.call_tool("list_notes", .Some(mcp.JsonObject.parse("{\"limit\":1}")?))? is .Complete { result } {
+            if result.content[0] is .Text { text } { out.push(" $text") }
+        }
+        c.close()
+        out
+    } catch { mcp.http.Client.Error { inner, .. } => inner.message, mcp.Error { message, .. } => message }
+}
+
+fn talk_live(base: str, key: str) -> Vec<str> needs { http.Client, std.sys.Clock } {
+    let note = "[{\"id\":0,\"title\":\"n0\",\"owner\":\"ada\",\"tag\":null}]"
+    [
+        use_live(base, key, .Auto).replace(note, "ok"), use_live(base, key, .Legacy).replace(note, "ok"), use_live(base, "wrong", .Auto),
+        fetched("$base/good.json"), fetched("$base/full.json"), fetched("$base/long.json"), fetched("$base/moved.json"), fetched("$base/gone.json"),
+    ]
+}
+
+@timeout(ms: 60000)
+test "a client over a socket, and documents that are refused" {
+    provide {
+        stinger.http.TestHost, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, tls.Disabled,
+        http.LiteralLookup, sql.sqlite.Memory,
+    } { provide {
+        http.ClientFetch(.{ allow_http: true, allow_private_ips: true }), stinger.db.TestDb(schema()),
+        People.Two, Documents.None, Limits.None, AllTools,
+    } { provide {
+        Auth(settings()), Protocol.Live(settings()), Connections.Live(settings()), App.Live, App.Http.App,
+        stinger.http.Stack(app_rules(), .{}), Front(settings()), Sites,
+        http.Exchange.FromApp, http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, http.Ticker.None,
+    } {
+        let key = new_key("ada")?.secret
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200 })?
+        defer handle.release()
+        let base = "http://127.0.0.1:${server.port()}"
+        scope {
+            let client = fork {
+                defer handle.shutdown()
+                talk_live(base, key)
+            }
+            let ended = try { server.run()?; "stopped" } catch { std.sys.IoError { kind, .. } => "$kind", e => "$e" }
+            let heard = client.join_ok()
+            assert ended == "stopped"
+            assert heard[0] == "2026-07-28 3 ok"
+            assert heard[1] == "2025-11-25 3 ok"
+            assert !heard[2].contains("ok")
+            assert heard.slice(3, 8) == ["2", "65536", "refused", "refused", "refused"]
+        }
+        // Nobody accepts this connection, so no answer ever comes.
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK)), 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move silent)
+        assert fetched("http://127.0.0.1:${std.sys.Net.local_port(silent)?}/good.json", 50) == "refused"
+    } } }
+}
+
+/// Counts connections, and makes none.
+layer Refused(tried: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<u64, ()>(tried) { mut n => n += 1 }
+        fail std.sys.io(.NotFound, "$addr")
+    }
+    ..
+}
+
+fn count(tried: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 { std.sync.Shared.with_mutex<u64, u64>(tried) { mut n => n } }
+
+/// A name server that a stranger controls: the name says the addresses.
+layer Names: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        match host {
+            "public.example" => ["93.184.215.14"],
+            "private.example" => ["10.0.0.7"],
+            "mixed.example" => ["93.184.215.14", "192.168.1.1"],
+            "metadata.example" => ["169.254.169.254"],
+            "loop.example" => ["127.0.0.1"],
+            "six.example" => ["::1"],
+            "mapped.example" => ["::ffff:10.0.0.7"],
+            "unique.example" => ["fd00::1"],
+            _ => fail http.FetchError.NoAddress { host: host.clone() },
+        }
+    }
+}
+
+test "documents are fetched only over HTTPS and only from public addresses" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Unaudited, Names } {
+        let tried = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move tried)
+        provide { Refused(tried) } { provide { Documents.Web } {
+            for host in ["private", "mixed", "metadata", "loop", "six", "mapped", "unique", "missing"] {
+                assert (try Documents.fetch("https://$host.example/mcp.json")) is .Err(_)
+            }
+            assert (try Documents.fetch("http://public.example/mcp.json")) is .Err(_)
+            assert count(tried) == 0
+            assert (try Documents.fetch("https://public.example/mcp.json")) is .Err(_)
+            assert count(tried) > 0
+        } }
+    }
+}

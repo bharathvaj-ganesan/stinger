@@ -1,0 +1,117 @@
+/// The consent page, keys and connected apps, as the pages of the app call them.
+namespace stinger.mcp
+
+fn the_consent_page_is_answered() needs { http.App, std.sys.Clock.TestControl } fails { std.json.Bad, mcp.oauth.Error } {
+    let client = join_native(["http://localhost/callback", "https://site.example/back", "cursor://good.example/callback"])?
+    for (uri, host, loopback) in [
+        ("http://localhost:4567/callback", "localhost:4567", true), ("https://site.example/back", "site.example", false),
+        // The host of a private address says nothing, so only its scheme is shown.
+        ("cursor://good.example/callback", "cursor", false),
+    ] {
+        let id = param_of(open_page(native_url(client, uri)), "request")
+        let shown = std.json.decode<Consent>(body_of(page(.Get, "/api/mcp/requests/$id", "ada")))?
+        assert shown == Consent {
+            id, client_id: client.clone(), client_name: "Test Client", publisher: .None, client_uri: .None, logo_uri: .None,
+            scopes: [Scope { name: "mcp", description: "Use this app's tools as you" }], return_host: host.clone(), loopback,
+        }
+    }
+
+    let fresh = open_page(ask_url(client, "https://site.example/back", s256("v"))?)
+    let id = param_of(fresh, "request")
+    let path = "/api/mcp/requests/$id"
+    assert http.call(.Get, path).status == 401
+    // Another site cannot answer for the person.
+    for headers in ["X: y", "Origin: https://evil.example", "Origin: null", "Sec-Fetch-Site: cross-site\r\nOrigin: $ORIGIN", "Sec-Fetch-Site: same-site", "Sec-Fetch-Site: none"] {
+        for (method, target, body) in [
+            (http.Method.Post, path.clone(), "{\"approve\":true}"), (http.Method.Post, "/api/mcp/keys", "{\"name\":\"k\"}"),
+            (http.Method.Delete, "/api/mcp/keys/x", ""), (http.Method.Delete, "/api/mcp/connections/x", ""),
+        ] {
+            let res = http.call(method, target, "Cookie: session=ada\r\n$headers", body)
+            assert res.status == 403
+            assert std.json.decode<stinger.http.Problem>(body_of(res))?.code == "cross_site_request"
+        }
+    }
+    // A denial goes back to the client, and a request is answered once.
+    let back = answer_page(id, false)?
+    assert mcp.oauth.validate_callback(back, "s t&a=te", ORIGIN, true)? is .Denied { .. }
+    assert param_of(back, "error") == "access_denied"
+    assert page(.Post, path, "ada", "{\"approve\":true}").status == 404
+    assert page(.Get, path, "ada").status == 404
+
+    // An older browser says only the origin.
+    let old = param_of(open_page(ask_url(client, "https://site.example/back", s256("v"))?), "request")
+    assert http.call(.Post, "/api/mcp/requests/$old", "Host: app.example.com\r\nCookie: session=ada\r\nOrigin: $ORIGIN", "{\"approve\":true}").status == 200
+
+    let late = param_of(open_page(ask_url(client, "https://site.example/back", s256("v"))?), "request")
+    std.sys.Clock.Test.advance(std.time.seconds(REQUEST_SECONDS))
+    assert page(.Get, "/api/mcp/requests/$late", "ada").status == 404
+    assert page(.Post, "/api/mcp/requests/$late", "ada", "{\"approve\":true}").status == 404
+}
+
+fn keys_of(who: str) -> Vec<Key> needs { http.App } fails { std.json.Bad } { std.json.decode<Vec<Key>>(body_of(page(.Get, "/api/mcp/keys", who)))? }
+
+fn keys_are_managed() needs { http.App, sql.Db, std.sys.Clock.TestControl } fails { std.json.Bad, sql.Error } {
+    assert std.json.decode<ServerInfo>(body_of(page(.Get, "/api/mcp/server", "ada")))? == ServerInfo { url: ENDPOINT, issuer: ORIGIN }
+    let made = page(.Post, "/api/mcp/keys", "ada", "{\"name\":\" Laptop \",\"expires_in_days\":1}")
+    assert made.status == 201
+    let first = std.json.decode<NewKey>(body_of(made))?
+    assert first.key.name == "Laptop"
+    assert first.key.expires_at == .Some("1970-01-02T00:00:00Z")
+    assert first.secret.starts_with(first.key.prefix)
+    assert first.key.prefix.len() == KEY_PREFIX.len() + 4
+    assert keys_of("ada")? == [first.key.clone()]
+    // The secret is not stored.
+    assert sql"SELECT count(*) FROM mcp_keys WHERE key_hash = ${hash(first.secret)}".scalar<i64>()? == 1
+
+    std.sys.Clock.Test.advance(std.time.seconds(60))
+    let second = new_key("ada")?
+    assert ask(second.secret).status == 200
+    let listed = keys_of("ada")?
+    assert [k.id.clone() for k in listed] == [second.key.id.clone(), first.key.id.clone()]
+    assert listed[0].last_used_at == .Some("1970-01-01T00:01:00Z")
+    assert listed[1].last_used_at is .None
+
+    // Keys belong to their owner.
+    assert keys_of("root")?.is_empty()
+    assert page(.Delete, "/api/mcp/keys/${second.key.id}", "root").status == 404
+    assert ask(second.secret).status == 200
+    assert page(.Delete, "/api/mcp/keys/${second.key.id}", "ada").status == 204
+    assert ask(second.secret).status == 401
+    assert ask(first.secret).status == 200
+    std.sys.Clock.Test.advance(std.time.seconds(86_400 - 60))
+    assert ask(first.secret).status == 401
+
+    for body in ["{\"name\":\" \"}", "{\"name\":\"${"x".repeat(101)}\"}", "{\"name\":\"x\",\"expires_in_days\":0}", "{\"name\":\"x\",\"expires_in_days\":4000}", "{}"] {
+        assert page(.Post, "/api/mcp/keys", "ada", body).status == 422
+    }
+    for _ in 1..MAX_KEYS { let _ = new_key("ada")? }
+    assert page(.Post, "/api/mcp/keys", "ada", "{\"name\":\"x\"}").status == 409
+}
+
+fn accounts_are_forgotten() needs { http.App, sql.Db, People } fails { std.json.Bad, mcp.oauth.Error, sql.Error } {
+    let f = flow()?
+    let gone = flow()?
+    let apps = std.json.decode<Vec<Connection>>(body_of(page(.Get, "/api/mcp/connections", "ada")))?
+    assert apps.len() == 2
+    assert apps[0].client_name == "Test Client"
+    assert apps[0].scopes == ["mcp"]
+    // Disconnecting ends the access and the refresh token of that app at once.
+    let mine = apps.filter { a => a.client_id == gone.client.client_id }[0].id.clone()
+    assert page(.Delete, "/api/mcp/connections/$mine", "root").status == 404
+    assert page(.Delete, "/api/mcp/connections/$mine", "ada").status == 204
+    assert ask(gone.tokens.access_token).status == 401
+    assert refusal(form("/oauth/token", refresh_form(gone.client, refresh_of(gone))?)) == "400 invalid_grant"
+    assert ask(f.tokens.access_token).status == 200
+
+    // A deleted account has no access even before its rows are gone.
+    let code = get_code(f.client.client_id, f.redirect_uri, f.pkce)?
+    let key = new_key("ada")?.secret
+    People.remove("ada")
+    assert ask(key).status == 401
+    assert ask(f.tokens.access_token).status == 401
+    assert refusal(form("/oauth/token", refresh_form(f.client, refresh_of(f))?)) == "400 invalid_grant"
+    assert refusal(form("/oauth/token", token_form(f.client, f.redirect_uri, f.pkce, code)?)) == "400 invalid_grant"
+    let _ = new_key("root")?
+    forget("ada")?
+    assert sql"SELECT (SELECT count(*) FROM mcp_keys) + (SELECT count(*) FROM mcp_codes) + (SELECT count(*) FROM mcp_grants)".scalar<i64>()? == 1
+}

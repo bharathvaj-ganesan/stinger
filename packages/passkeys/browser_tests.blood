@@ -1,0 +1,258 @@
+/// The script in headless Chrome against the real server, with the virtual authenticator of the
+/// DevTools protocol in place of a finger. Without Chrome the test is skipped.
+namespace stinger.passkeys
+
+@derive(http.Api, stinger.http.Declared)
+service TestPage {
+    @http.get(path: "/") @stinger.http.public
+    fn show() -> http.Response
+
+    /// The same with a field that offers passkeys.
+    @http.get(path: "/field") @stinger.http.public
+    fn show_field() -> http.Response
+}
+
+layer TestPage.Live: TestPage {
+    fn show() -> http.Response { test_page("") }
+    fn show_field() -> http.Response { test_page("<input id=\"email\" autocomplete=\"username webauthn\">") }
+}
+
+fn test_page(field: str) -> http.Response {
+    http.Response.text(200, """
+        <!DOCTYPE html><title>Passkeys</title>
+        $field
+        <button type="button" id="sign-in" data-passkey="sign-in" data-next="/?signed-in">Sign in</button>
+        <form data-passkey="register" data-next="/?registered"><input name="name" value="Laptop"><button id="add">Add</button></form>
+        <p id="message" data-passkey-message role="alert"></p>
+        <script type="module" src="${script_url("/passkeys/ceremony")}"></script>
+        """).with_content_type("text/html; charset=utf-8")
+        // Nothing inline runs under this, as on the pages of stinger.page.
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'")
+}
+
+@derive(http.Api)
+service TestSite {
+    @http.mount(path: "/")
+    fn pages(mut r: http.At<TestPage.Http.Routes>) -> http.Response
+    @http.mount(path: "/passkeys")
+    fn passkeys(mut r: http.At<Passkeys.Http.Routes>) -> http.Response
+    @http.mount(path: "/passkeys/ceremony")
+    fn ceremonies(mut r: http.At<Ceremonies.Http.Routes>) -> http.Response
+}
+
+layer TestSite.Live: TestSite needs { TestPage, Passkeys, Ceremonies } {
+    fn pages(mut r: http.At<TestPage.Http.Routes>) -> http.Response { TestPage.Http.handle(mut r) }
+    fn passkeys(mut r: http.At<Passkeys.Http.Routes>) -> http.Response { Passkeys.Http.handle(mut r) }
+    fn ceremonies(mut r: http.At<Ceremonies.Http.Routes>) -> http.Response { Ceremonies.Http.handle(mut r) }
+}
+
+fn site_rules() -> Vec<stinger.http.Rule> {
+    let rules = test_rules()
+    rules.append_cloned(stinger.http.rules("", TestPage.Http.contract(), TestPage.access()))
+    rules
+}
+
+/// Believes the cookie that [[SignIn.Test]] sets.
+layer Auth.Cookie: stinger.http.Auth {
+    fn identify(req: http.Request) -> Option<stinger.http.Caller> fails { stinger.http.AuthUnavailable } {
+        match http.Cookie.get(req.header("Cookie") ?? "", "session") { .Some(id) => .Some(.{ id }), .None => .None }
+    }
+}
+
+fn find_chrome() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for path in [std.sys.Env.var("CHROME") ?? "", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"] {
+        if path != "" && (std.sys.Fs.exists(path) ?? false) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// One tab over the DevTools protocol.
+struct Tab { socket: http.WsConn, session: str = "", last: u64 = 0 }
+
+fn hang_up(move t: Tab) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Tab { socket, .. } = move t
+    socket.abort()
+}
+
+fn soon(seconds: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + seconds * 1_000_000_000 }
+
+/// Sends a command and returns the answer to it as JSON.
+fn Tab.ask(mut t: Tab, method: str, params: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError, std.json.Bad } {
+    t.last += 1
+    let session = if t.session == "" { "" } else { ",\"sessionId\":\"${t.session}\"" }
+    t.socket.send_text("{\"id\":${t.last},\"method\":\"$method\",\"params\":$params$session}", soon(20))?
+    while true {
+        match t.socket.next_event(soon(20))? {
+            .Some(.Message(.Text(text))) => if std.json.Cursor.new(text).opt_u64("id")? == .Some(t.last) { return text },
+            .Some(.Closed(_)) | .None => return "{}",
+            _ => (),
+        }
+    }
+    "{}"
+}
+
+/// The value of a JavaScript expression as text, or "" while the page is changing.
+fn Tab.run(mut t: Tab, code: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError, std.json.Bad } {
+    let answer = t.ask("Runtime.evaluate", "{\"awaitPromise\":true,\"returnByValue\":true,\"expression\":${std.json.encode<str>("Promise.resolve($code).then(String)")}}")?
+    let value: Option<str> = try { std.json.Cursor.new(answer).field("result")?.field("result")?.field("value")?.as_str()? }
+    value ?? ""
+}
+
+/// What a step found instead. A failed `assert` would end the program and leave Chrome behind.
+@derive(Show)
+struct Unexpected { value: str, wanted: str }
+
+fn check_that(value: str, wanted: str) fails { Unexpected } { if value != wanted { fail Unexpected { value: value.clone(), wanted: wanted.clone() } } }
+
+/// Waits for an expression to become `wanted`.
+fn Tab.until(mut t: Tab, code: str, wanted: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError, std.json.Bad, Unexpected } {
+    let end = soon(20)
+    while true {
+        let value = t.run(code)?
+        if value == wanted { return }
+        if std.sys.Clock.now() > end { check_that(value, wanted)? }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+const WHERE: str = "document.readyState === 'complete' && location.pathname + location.search"
+const MESSAGE: str = "document.querySelector('#message').textContent"
+
+fn Tab.open(mut t: Tab, url: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError, std.json.Bad, Unexpected } {
+    let _ = t.ask("Page.navigate", "{\"url\":\"$url\"}")?
+    t.until("document.readyState === 'complete' && location.href", url)?
+}
+
+fn the_passkey() -> Row needs { sql.Db } fails { Unexpected } {
+    match try sql"SELECT * FROM passkeys_credentials".query_one<Row>() { .Ok(row) => row, .Err(e) => fail Unexpected { value: "$e", wanted: "one passkey" } }
+}
+
+fn both_ceremonies(mut t: Tab, base: str) needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { http.WsConnError, std.json.Bad, Unexpected } {
+    let target = t.ask("Target.createTarget", "{\"url\":\"about:blank\"}")?
+    let id = std.json.Cursor.new(target).field("result")?.field("targetId")?.as_str()?
+    let attached = t.ask("Target.attachToTarget", "{\"targetId\":\"$id\",\"flatten\":true}")?
+    t.session = std.json.Cursor.new(attached).field("result")?.field("sessionId")?.as_str()?
+    let _ = t.ask("Page.enable", "{}")?
+    let _ = t.ask("WebAuthn.enable", "{}")?
+    let added = t.ask("WebAuthn.addVirtualAuthenticator", """
+        {"options":{"protocol":"ctap2","transport":"internal","hasResidentKey":true,"hasUserVerification":true,"isUserVerified":true,"automaticPresenceSimulation":true}}
+        """)?
+    let device = std.json.Cursor.new(added).field("result")?.field("authenticatorId")?.as_str()?
+
+    // Nobody is signed in.
+    t.open("$base/?start")?
+    let _ = t.run("document.querySelector('#add').click()")?
+    t.until(MESSAGE, "This needs a signed-in caller.")?
+
+    // Registration, by submitting the form.
+    let _ = t.run("document.cookie = 'session=ada; path=/'")?
+    let _ = t.run("document.querySelector('#add').click()")?
+    t.until(WHERE, "/?registered")?
+    let row = the_passkey()?
+    check_that("${row.account_id} ${row.name} ${row.transports} ${row.last_used_at is .None}", "ada Laptop internal true")?
+
+    // The device has a passkey for this account already.
+    let _ = t.run("document.querySelector('#add').click()")?
+    t.until(MESSAGE, "This passkey is already registered to your account.")?
+
+    // Signing in, for someone the server does not know yet.
+    let sign_out = "document.cookie = 'session=; path=/; max-age=0'"
+    let _ = t.run(sign_out)?
+    t.open("$base/?again")?
+    check_that(t.run("document.cookie")?, "")?
+    let _ = t.run("document.querySelector('#sign-in').click()")?
+    t.until(WHERE, "/?signed-in")?
+    check_that(t.run("document.cookie")?, "session=ada")?
+    let used = the_passkey()?
+    check_that("${used.counter > row.counter} ${used.last_used_at is .Some(_)}", "true true")?
+
+    // The field offers the passkey without a click.
+    let _ = t.run(sign_out)?
+    t.open("$base/?once-more")?
+    let _ = t.ask("Page.navigate", "{\"url\":\"$base/field\"}")?
+    t.until(WHERE, "/?signed-in")?
+    check_that(t.run("document.cookie")?, "session=ada")?
+
+    // The person is not who the device knows.
+    t.open("$base/?stranger")?
+    let _ = t.ask("WebAuthn.setUserVerified", "{\"authenticatorId\":\"$device\",\"isUserVerified\":false}")?
+    let _ = t.run("document.querySelector('#sign-in').click()")?
+    t.until(MESSAGE, "The passkey request was cancelled or timed out. Please try again.")?
+    let _ = t.ask("WebAuthn.setUserVerified", "{\"authenticatorId\":\"$device\",\"isUserVerified\":true}")?
+
+    // The device still has a passkey that the server has not. A click also ends the offer of a
+    // field that waits, because a browser does one of them at a time.
+    check_that("${(try sql"DELETE FROM passkeys_credentials".exec()) is .Ok(1)}", "true")?
+    let _ = t.run("document.querySelector('#sign-in').click()")?
+    t.until(MESSAGE, "This passkey could not be verified. Try another one or use your password.")?
+    let _ = t.ask("WebAuthn.setAutomaticPresenceSimulation", "{\"authenticatorId\":\"$device\",\"enabled\":false}")?
+    t.open("$base/field")?
+    while (sql"SELECT count(*) FROM passkeys_challenges".scalar<i64>() ?? 0) == 0 { std.sys.Clock.sleep(std.time.millis(25)) }
+    let _ = t.ask("WebAuthn.setAutomaticPresenceSimulation", "{\"authenticatorId\":\"$device\",\"enabled\":true}")?
+    let _ = t.run("document.querySelector('#sign-in').click()")?
+    t.until(MESSAGE, "This passkey could not be verified. Try another one or use your password.")?
+}
+
+/// Goes through everything, stops the server and returns what went wrong.
+fn drive(tools: str, base: str) -> str
+    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals.TestControl, tls.Tls } {
+    defer std.sys.Signals.Test.inject(.Term)
+    try {
+        let tab = Tab { socket: http.WsConn.connect(tools, [], .None, .{ allow_insecure: true, allow_private_ips: true })? }
+        defer hang_up(move tab)
+        both_ceremonies(mut tab, base)?
+        ""
+    } catch {
+        Unexpected { value, wanted } => "`$value` instead of `$wanted`",
+        std.json.Bad { .. } => "an answer of Chrome was not understood",
+        http.WsConnError.Protocol(e) => "$e",
+        http.WsConnError.Transport(_) => "Chrome did not answer",
+    }
+}
+
+@timeout(ms: 120000)
+test "both ceremonies in Chrome" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { tls.Disabled, http.LiteralLookup, std.sys.Signals.Test, crypto.awslc.Sys, crypto.awslc.Live } {
+        let .Some(chrome) = find_chrome() else {
+            std.test.skip("Chrome was not found. Set CHROME to its path.")
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("stinger-passkeys")?
+        defer dir.close() ?? ()
+        // Passkeys belong to an origin, which is known only with the port, so find a free one first.
+        let (probe, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
+        let port = probe.port()
+        handle.release()
+        probe.close()
+        let base = "http://localhost:$port"
+        let party = RelyingParty.new("Example", base)?
+
+        // Without the mock, Chrome on a Mac may wait for someone to open the keychain before it loads anything.
+        let args: Vec<str> = ["--headless=new", "--remote-debugging-port=0", "--user-data-dir=${dir.path()}", "--use-mock-keychain", "--no-first-run", "--no-default-browser-check", "about:blank"]
+        if std.sys.Env.var("CI") is .Some(_) { args.push("--no-sandbox") }
+        let browser = std.sys.spawn_io(std.sys.Command { args, ..std.sys.command(chrome) }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer browser.abort()
+        // Chrome writes its port and path here when it is ready.
+        let file = dir.join("DevToolsActivePort")?
+        let ready = std.test.wait_until(std.time.seconds(30), std.time.millis(25), { => (std.sys.Fs.read_text(file) ?? "").lines().len() >= 2 })
+        check_that("Chrome started: $ready", "Chrome started: true")?
+        let lines = std.sys.Fs.read_text(file)?.lines()
+        provide { stinger.http.Streams.None, stinger.http.Current.Live, SignIn.Test, std.Log.Null, Auth.Cookie, sql.sqlite.Memory } {
+            let _ = sql.migrate(tables())?
+            provide { Ceremonies.Sql(party), Passkeys.Sql, TestPage.Live, TestSite.Live, TestSite.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(site_rules(), .{}) } {
+                let wrong = ""
+                scope {
+                    let went = fork { drive("ws://127.0.0.1:${lines[0]}${lines[1]}", base) }
+                    defer { wrong = went.join_ok() }
+                    stinger.http.serve(port, workers: 4)?
+                }
+                if wrong != "" { std.sys.Stdio.eprintln("In Chrome: $wrong") }
+                check_that(wrong, "")?
+            }
+        }
+    } }
+}

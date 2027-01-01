@@ -1,0 +1,167 @@
+/// Takes what an app logs, off the path of its requests, to the places that are configured.
+namespace stinger.report
+
+/// Where to send. What is None is off, and costs nothing.
+pub struct Settings {
+    pub logs: Option<Otlp> = .None,
+    pub errors: Option<Sentry> = .None,
+    pub notes: Option<Pushover> = .None,
+    /// Send a note when the server starts to listen.
+    pub note_start: bool = false,
+    /// Shown in that note.
+    pub environment: str = "",
+    /// How long the app waits at the end for what is still queued.
+    pub flush_ms: u64 = 5_000,
+}
+
+/// What the environment asks for, and what it asked for in vain, for the log: a variable that is set
+/// wrong turns its part off and never keeps the app from starting. The note about the start is for
+/// `environment` "production" only.
+pub fn Settings.from_env(app_name: str, environment: str) -> (Settings, Vec<str>) needs { std.sys.Env } {
+    let out = Settings { environment: environment.clone(), note_start: environment == "production" }
+    let problems: Vec<str> = []
+    match Otlp.from_env(app_name) { .On { value } => out.logs = .Some(value), .Off { reason } => if reason != "" { problems.push(reason) } }
+    match Sentry.from_env(environment) { .On { value } => out.errors = .Some(value), .Off { reason } => if reason != "" { problems.push(reason) } }
+    match Pushover.from_env() { .On { value } => out.notes = .Some(value), .Off { reason } => if reason != "" { problems.push(reason) } }
+    (out, problems)
+}
+
+/// The transport for these places. Their addresses come from the owner and not from users, so private
+/// ones are allowed, and plain HTTP where an address asks for it, as a collector on the same machine
+/// does. Use it around [[with_reports]] only.
+pub fn Settings.client(s: Settings) -> http.ClientReactorConfig {
+    let plain = (s.logs is .Some(to) && to.url.starts_with("http://")) || (s.errors is .Some(at) && at.url.starts_with("http://"))
+    http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(plain)
+}
+
+/// The queues. Make one when the app starts, and `close` it at the very end.
+pub struct Reports { priv settings: Settings, priv logs: Lane, priv errors: Lane, priv notes: Lane }
+
+pub fn Reports.new(settings: Settings) -> Reports {
+    Reports { settings: settings.clone(), logs: open_lane("logs", 2048), errors: open_lane("errors", 100), notes: open_lane("notes", 16) }
+}
+
+pub fn Reports.close(move r: Reports) {
+    let Reports { logs, errors, notes, .. } = move r
+    close_lane(move logs)
+    close_lane(move errors)
+    close_lane(move notes)
+}
+
+/// Sends a note in a moment. Without keys it does nothing.
+pub fn Reports.note(r: Reports, note: Note) { if r.settings.notes is .Some(_) { offer(r.notes, .Note { note: note.clone() }) } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LaneStats { pub queued: u64, pub sent: u64, pub dropped: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Stats { pub logs: LaneStats, pub errors: LaneStats, pub notes: LaneStats }
+
+/// What was sent and what was lost since the start, for a page that shows the app's health.
+pub fn Reports.stats(r: Reports) -> Stats { Stats { logs: stats_of(r.logs), errors: stats_of(r.errors), notes: stats_of(r.notes) } }
+
+priv fn stats_of(lane: Lane) -> LaneStats { let c = counts_of(lane); LaneStats { queued: lane.queue.len(), sent: c.sent, dropped: c.dropped } }
+
+/// Queues every record from `least` up, and passes it on. Put it left of `stinger.log.WithSteps` and
+/// `stinger.log.Redact` in `provide`, so that it gets the records without secrets, and only inside
+/// [[with_reports]], whose worker must not log into it.
+pub layer Collect(reports: Reports, least: std.log.Level): std.Log needs { std.Log, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool { wants(reports, level, least) || std.Log.enabled(level, target) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        collect(reports, least, level, target, ctx, msg, fields)
+        std.Log.emit(level, target, ctx, msg, fields)
+    }
+    ..
+}
+
+priv fn rank(level: std.log.Level) -> u64 { match level { .Trace => 0, .Debug => 1, .Info => 2, .Warn => 3, .Error => 4 } }
+
+priv fn wants(r: Reports, level: std.log.Level, least: std.log.Level) -> bool {
+    (r.settings.logs is .Some(_) && rank(level) >= rank(least)) || (r.settings.errors is .Some(_) && level is .Error)
+}
+
+priv fn collect(r: Reports, least: std.log.Level, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) needs { std.sys.Clock } {
+    if r.settings.note_start && target == "stinger.http" && msg == "listening" { r.note(start_note(r.settings, fields)) }
+    if !wants(r, level, least) { return }
+    let record = std.log.Record {
+        kind: .Event, level, target: target.clone(), ts_ns: std.sys.Clock.wall().ns, ctx, parent_id: .None, msg: msg.clone(), fields: std.log.own_fields(fields), status: .Unset,
+    }
+    if r.settings.errors is .Some(_) && level is .Error { offer(r.errors, .Record { record: record.clone() }) }
+    if r.settings.logs is .Some(_) && rank(level) >= rank(least) { offer(r.logs, .Record { record }) }
+}
+
+priv fn start_note(settings: Settings, fields: [std.log.Field]) -> Note {
+    let port = ""
+    for f in std.log.own_fields(fields) { if f.key == "port" && f.value is .Uint(n) { port = " on port $n" } }
+    Note { title: "Server started", message: "Server is running$port in ${settings.environment} mode" }
+}
+
+/// Runs the app, and beside it a worker for each place that is configured. When the app returns, what
+/// is queued is sent, but for no longer than `Settings.flush_ms`; the rest is dropped and counted.
+///
+/// The `http.Client` and the `std.Log` provided around it are the workers' own. The log must write
+/// without [[Collect]], or the reports would report themselves:
+///
+///     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{}), ..., http.Client.Live } {
+///         stinger.report.with_reports(reports) { =>
+///             provide { stinger.report.Collect(reports, .Info), stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact } { ... }
+///         }?
+///     }
+@inline
+pub fn with_reports<R>(reports: Reports, body: || -> R from { body } fails E) -> R
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Signals, std.Log, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    // Before the first thread: on Linux, a thread that is older than the handler lets a signal end
+    // the process.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    defer settle_all(reports)
+    scope {
+        let logs = fork { send_logs(reports) }
+        let errors = fork { send_errors(reports) }
+        let notes = fork { send_notes(reports) }
+        defer finish(reports, move logs, move errors, move notes)
+        body()?
+    }
+}
+
+priv fn send_logs(r: Reports) needs { http.Client, std.sys.Clock, std.sys.Random, std.Log } {
+    if r.settings.logs is .Some(to) { work(r.logs, .Logs { to: to.clone() }) }
+}
+
+priv fn send_errors(r: Reports) needs { http.Client, std.sys.Clock, std.sys.Random, std.Log } {
+    if r.settings.errors is .Some(to) { work(r.errors, .Errors { to: to.clone() }) }
+}
+
+priv fn send_notes(r: Reports) needs { http.Client, std.sys.Clock, std.sys.Random, std.Log } {
+    if r.settings.notes is .Some(to) { work(r.notes, .Notes { to: to.clone() }) }
+}
+
+priv fn finish(r: Reports, move logs: std.tasks.Task<(), std.tasks.NoError>, move errors: std.tasks.Task<(), std.tasks.NoError>, move notes: std.tasks.Task<(), std.tasks.NoError>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now().saturating_add(r.settings.flush_ms * 1_000_000)
+    stop(r.logs, until)
+    stop(r.errors, until)
+    stop(r.notes, until)
+    end_by(move logs, until)
+    end_by(move errors, until)
+    end_by(move notes, until)
+}
+
+priv fn stop(lane: Lane, until: u64) {
+    count(lane, { mut c => c.until = std.num.max(until, 1) })
+    lane.queue.close()
+}
+
+/// Counts what nobody will send any more, once the workers are gone.
+priv fn settle_all(r: Reports) needs { std.Log } {
+    settle(r.logs)
+    settle(r.errors)
+    settle(r.notes)
+    let lost = counts_of(r.logs).dropped + counts_of(r.errors).dropped + counts_of(r.notes).dropped
+    if lost > 0 { std.Log.log(.Warn, "stinger.report", "not everything was sent", [.Uint("dropped", lost)]) }
+}
+
+/// Waits for a worker, and breaks it off when its time is up, in the middle of a request if need be.
+priv fn end_by(move task: std.tasks.Task<(), std.tasks.NoError>, until: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    while !task.is_finished() && std.sys.Clock.now() < until { std.tasks.sleep(std.time.millis(5)) ?? () }
+    if task.is_finished() { task.join_ok() } else { task.cancel() }
+}

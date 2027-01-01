@@ -1,0 +1,78 @@
+/// What a person may do to a job. [[Action]] says in which state.
+namespace stinger.jobs
+
+@derive(Eq, Show)
+priv enum Refused {
+    NotFound,
+    NotAllowed { action: Action, state: State },
+    /// Another job with the same singleton key waits or runs.
+    KeyTaken,
+    NotRegistered { name: str },
+    Unfit { field: str, error: str },
+    Database { cause: sql.Error },
+}
+
+priv fn asked<T>(move answer: Result<T, sql.Error>) -> T fails { Refused } {
+    match move answer { .Ok(value) => value, .Err(cause) => fail if cause is .UniqueViolation { Refused.KeyTaken } else { Refused.Database { cause } } }
+}
+
+@derive(sql.Row)
+priv struct Stored { name: str, input: str, state: State, priority: i64, retries: i64, retry_delay_seconds: i64, timeout_seconds: i64 }
+
+impl sql.FromVal for State {
+    fn from_val(v: sql.Val) -> State fails { sql.Error } {
+        match v { .Text(t) => State.parse(t) ?? fail sql.Error.Decode, _ => fail sql.Error.Decode }
+    }
+}
+
+/// Retries, resumes, cancels or deletes a job. The update names the states it is allowed from, so a
+/// job that moved on meanwhile is left alone.
+priv fn act(id: str, action: Action)
+    needs { Registry, sql.Db, std.sys.Clock, std.sys.Random, Wake } fails { Refused } {
+    let now = now_ms()
+    if action is .Retry | .Resume {
+        let job = stored(id)?
+        // Checked first, because a wrong state says more than a job that is gone from the program.
+        if !action.is_allowed(job.state) { fail Refused.NotAllowed { action, state: job.state } }
+        runnable(job.name, job.input)?
+    }
+    let states: Vec<str> = [s.text() for s in action.allowed_from()]
+    let allowed = sql"id = $id AND state IN ${sql.list(states)}"
+    let change = match action {
+        .Retry => sql"UPDATE jobs_queue SET state = 'created', run_at = $now, started_at = NULL, finished_at = NULL, error = NULL WHERE $allowed",
+        .Resume => sql"UPDATE jobs_queue SET state = 'created', run_at = $now, started_at = NULL, finished_at = NULL WHERE $allowed",
+        .Cancel => sql"UPDATE jobs_queue SET state = 'cancelled', finished_at = $now, deadline_at = NULL WHERE $allowed",
+        .Delete => sql"DELETE FROM jobs_queue WHERE $allowed",
+        .Rerun => { let _ = rerun(id)?; return },
+    }
+    if asked(try change.exec())? == 0 { fail Refused.NotAllowed { action, state: stored(id)?.state } }
+    if action is .Retry | .Resume { Wake.notify() }
+}
+
+/// Queues a copy of a finished job with its settings, and returns the ID of the copy.
+priv fn rerun(id: str) -> str
+    needs { Registry, sql.Db, std.sys.Clock, std.sys.Random, Wake } fails { Refused } {
+    let job = stored(id)?
+    if !Action.Rerun.is_allowed(job.state) { fail Refused.NotAllowed { action: .Rerun, state: job.state } }
+    runnable(job.name, job.input)?
+    let kind = Kind {
+        name: job.name.clone(), priority: job.priority, retries: job.retries.to_u64(),
+        retry_delay_seconds: job.retry_delay_seconds.to_u64(), timeout_seconds: job.timeout_seconds.to_u64(),
+    }
+    asked(try insert(kind, job.input, Options {}))?
+}
+
+priv fn stored(id: str) -> Stored needs { sql.Db } fails { Refused } {
+    let found = asked(try sql"SELECT name, input, state, priority, retries, retry_delay_seconds, timeout_seconds FROM jobs_queue WHERE id = $id".query_opt<Stored>())?
+    match move found { .Some(job) => job, .None => fail Refused.NotFound }
+}
+
+/// Refuses work that could only wait for ever or fail.
+priv fn runnable(name: str, input: str) -> Kind needs { Registry } fails { Refused } {
+    let .Some(kind) = Registry.find(name) else { fail Refused.NotRegistered { name: name.clone() } }
+    match Registry.check(name, input) {
+        .Fits => kind,
+        .Unknown => fail Refused.NotRegistered { name: name.clone() },
+        .Invalid { field, error } => fail Refused.Unfit { field, error },
+    }
+}

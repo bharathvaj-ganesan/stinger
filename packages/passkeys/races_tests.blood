@@ -1,0 +1,84 @@
+/// Two requests at once, on connections of their own to a database that really commits.
+namespace stinger.passkeys
+
+struct Sent { method: http.Method, path: str, account: str = "", body: str = "" }
+
+/// Sends both at the same time and returns what came back, sorted.
+fn both(first: Sent, second: Sent) -> Vec<str> needs { http.App, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    scope {
+        let a = fork { said(send(first.method, first.path, first.account, first.body)) }
+        let b = fork { said(send(second.method, second.path, second.account, second.body)) }
+        out.push(a.join_ok())
+        out.push(b.join_ok())
+    }
+    out.sort()
+    out
+}
+
+fn logging_in(answer: LoginResponse) -> Sent { Sent { method: .Post, path: "/ceremony/login/finish", body: std.json.encode(answer) } }
+
+/// Races are won by chance, so every one of them runs a number of times.
+fn races() needs { http.App, sql.Db, crypto.Crypto, std.tasks.Tasks } fails { std.json.Bad, crypto.Error, std.Malformed, sql.Error } {
+    for round in 0..25 {
+        let _ = sql"DELETE FROM passkeys_credentials".exec()?
+        let d = device("ada", 1, "ada-one")
+
+        // One credential for two accounts: it belongs to whoever is first.
+        let made = both(
+            Sent { method: .Post, path: "/ceremony/register/finish", account: "ada", body: std.json.encode(NewPasskey { response: d.register(registration_challenge("ada")?)? }) },
+            Sent { method: .Post, path: "/ceremony/register/finish", account: "bob", body: std.json.encode(NewPasskey { response: d.register(registration_challenge("bob")?)? }) },
+        )
+        assert made == ["201 ", "409 already_registered"]
+        d.user_handle = user_handle(if list("ada")?.is_empty() { "bob" } else { "ada" })
+
+        // One answer sent twice.
+        d.counter = 2
+        let answer = d.log_in(login_challenge()?)?
+        assert both(logging_in(answer), logging_in(answer)) == ["200 ", "400 challenge_expired"]
+
+        // Two copies of a device that count alike, each with a challenge of its own.
+        d.counter = 3
+        assert both(logging_in(d.log_in(login_challenge()?)?), logging_in(d.log_in(login_challenge()?)?)) == ["200 ", "401 passkey_refused"]
+
+        // The last two passkeys, deleted at once.
+        let _ = sql"DELETE FROM passkeys_credentials".exec()?
+        let one = add("ada", device("ada", 2, "two-$round"))?
+        let two = add("ada", device("ada", 3, "three-$round"))?
+        assert both(Sent { method: .Delete, path: "/${one.id}", account: "ada" }, Sent { method: .Delete, path: "/${two.id}", account: "ada" }) == ["204 ", "409 last_passkey"]
+        assert list("ada")?.len() == 1
+    }
+}
+
+@timeout(ms: 60000)
+test "races on sqlite" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live } {
+        let dir = std.r#test.TempDir.with_prefix("stinger-passkeys")?
+        defer dir.close() ?? ()
+        let file = dir.join("app.db")?
+        provide { std.sys.Clock.Test, App, sql.sqlite.Open(file, .{ readers: 2 }), stinger.http.Auth.Tokens(callers()) } {
+            let _ = sql.migrate(tables())?
+            provide { Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(test_rules(), .{}) } { races()? }
+        }
+    }
+}
+
+@tag("postgres") @timeout(ms: 60000)
+test "races on postgres" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, crypto.awslc.Sys, crypto.awslc.Live } {
+        let name = "stinger_passkeys_${std.sys.Process.pid()}"
+        let server = sql.pg.Pool.open_url(server_url())?
+        defer server.close()
+        provide { sql.pg.Pooled(server) } {
+            let _ = sql.exec("CREATE DATABASE $name", [])?
+            defer { let _ = (try sql.exec("DROP DATABASE $name WITH (FORCE)", [])).ok() }
+            let parts = server_url().split("/")
+            let pool = sql.pg.Pool.open_url("${std.text.join(parts.slice(0, parts.len() - 1), "/")}/$name")?
+            defer pool.close()
+            provide { std.sys.Clock.Test, App, sql.pg.Pooled(pool), stinger.http.Auth.Tokens(callers()) } {
+                let _ = sql.migrate(tables())?
+                provide { Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(test_rules(), .{}) } { races()? }
+            }
+        }
+    }
+}

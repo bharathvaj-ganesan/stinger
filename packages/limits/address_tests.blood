@@ -1,0 +1,71 @@
+namespace stinger.limits
+
+fn trusting(entries: Vec<str>) -> Proxies { Proxies.parse(entries) ?? Proxies { ranges: [] } }
+
+/// The client of a request from `peer` with this forwarding header.
+fn client(peer: str, forwarded: str, trusted: Proxies) -> str {
+    client_address(peer, [h.trim() for h in forwarded.split(",") if !h.trim().is_empty()], trusted)
+}
+
+test "a forwarding header counts only from a trusted proxy" {
+    let none = trusting([])
+    let proxies = trusting(["10.0.0.0/8", "192.0.2.7", "fd00::/8"])
+    assert client("203.0.113.9", "1.2.3.4", none) == "203.0.113.9"
+    assert client("203.0.113.9", "1.2.3.4", proxies) == "203.0.113.9"
+    assert client("10.1.2.3", "1.2.3.4", proxies) == "1.2.3.4"
+    assert client("::ffff:10.1.2.3", "1.2.3.4", proxies) == "1.2.3.4"
+    assert client("fd00::1", "2001:DB8::0:1", proxies) == "2001:db8::1"
+    assert client("10.1.2.3", "", proxies) == "10.1.2.3"
+    // The client wrote the first hop itself. Only what trusted proxies appended is true.
+    assert client("10.1.2.3", "9.9.9.9, 1.2.3.4, 192.0.2.7", proxies) == "1.2.3.4"
+    assert client("10.1.2.3", "9.9.9.9, ::ffff:1.2.3.4, ::ffff:10.0.0.1", proxies) == "1.2.3.4"
+    // With trusted hops only, the first one is the client.
+    assert client("10.1.2.3", "10.0.0.5, 10.0.0.6", proxies) == "10.0.0.5"
+    // Text that is no address names nobody, and what stands before it is not believed.
+    for bad in ["unknown", "1.2.3.4:5678", "[2001:db8::1]:80", "01.2.3.4", "1.2.3"] {
+        assert client("10.1.2.3", "9.9.9.9, $bad", proxies) == "10.1.2.3"
+        assert client("10.1.2.3", "9.9.9.9, $bad, 10.0.0.6", proxies) == "10.0.0.6"
+    }
+    assert client("/run/app.sock", "1.2.3.4", proxies) == "/run/app.sock"
+}
+
+test "proxy ranges are checked" {
+    let all = Proxies.parse(private_networks())?
+    for inside in ["127.9.9.9", "10.255.0.1", "172.31.255.255", "192.168.1.1", "::1", "fdff::1"] { assert client(inside, "1.2.3.4", all) == "1.2.3.4" }
+    for outside in ["128.0.0.1", "11.0.0.1", "172.32.0.0", "192.169.0.1", "::2", "fe00::1"] { assert client(outside, "1.2.3.4", all) == outside }
+    assert client("8.8.8.8", "1.2.3.4", trusting(["0.0.0.0/0"])) == "1.2.3.4"
+    // IPv4 ranges do not take in IPv6.
+    assert client("2001:db8::1", "1.2.3.4", trusting(["0.0.0.0/0"])) == "2001:db8::1"
+    for entry in ["", "proxy.internal", "10.0.0.0/33", "10.0.0.0/08", "10.0.0.0/", "10.0.0.0/+8", "10.0.0.0/8/8", "10.0.0.1/8", "::ffff:10.0.0.0/8", "fd00::/129", "*"] {
+        assert (try Proxies.parse([entry.clone()])) is .Err(_)
+    }
+}
+
+test "an IPv6 host counts as its network" {
+    assert network_of("2001:db8:1:2:aaaa:bbbb:cccc:dddd") == network_of("2001:db8:1:2::1")
+    assert network_of("2001:db8:1:2::1") == "2001:db8:1:2::/64"
+    assert network_of("2001:db8:1:3::1") != network_of("2001:db8:1:2::1")
+    assert network_of("1.2.3.4") == "1.2.3.4"
+    assert network_of("::ffff:1.2.3.4") == "1.2.3.4"
+}
+
+layer Address.App: http.App needs { Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.ok(Client.address(req) ?? "nobody") }
+}
+
+fn seen(headers: str) -> str needs { http.App } { match http.call(.Get, "/", headers).body { .Text(t) => t.clone(), _ => "" } }
+
+test "all forwarding lines count, in their order" {
+    provide { Peer.Fixed("127.0.0.1"), Client.Behind(trusting(["127.0.0.1"])), Address.App } {
+        assert seen("") == "127.0.0.1"
+        assert seen("X-Forwarded-For: 1.1.1.1") == "1.1.1.1"
+        // The first line is what the client sent, and the second what the proxy added.
+        assert seen("X-Forwarded-For: 6.6.6.6\r\nAccept: */*\r\nx-forwarded-for: 7.7.7.7 ,2.2.2.2") == "2.2.2.2"
+        assert seen("X-Forwarded-For: 6.6.6.6\r\nX-Forwarded-For: ,, ") == "6.6.6.6"
+        assert seen("X-Forwarded-Form: 6.6.6.6") == "127.0.0.1"
+    }
+    // Outside a server nobody sent the request.
+    provide { Peer.Socket, Client.Behind(trusting(["127.0.0.1"])), Address.App } { assert seen("X-Forwarded-For: 1.1.1.1") == "nobody" }
+    provide { Peer.Unknown, Client.Behind(trusting(["127.0.0.1"])), Address.App } { assert seen("X-Forwarded-For: 1.1.1.1") == "nobody" }
+}

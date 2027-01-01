@@ -1,0 +1,140 @@
+/// Classifiers on Cloudflare's Workers AI: models that answer set questions with probabilities, and
+/// write nothing.
+/// The wire format is adapted from pi-ai by Earendil Inc. (MIT).
+namespace stinger.ai
+
+pub enum Question {
+    /// Which of these fits, each with what speaks for it.
+    Choice { instructions: str, options: Vec<(str, str)> },
+    /// How far along these steps, from the lowest.
+    Score { instructions: str, steps: Vec<str> },
+    /// Whether something is so.
+    YesNo { instructions: str, yes: str, no: str },
+}
+
+/// What is judged, and what is asked about it.
+pub struct Case {
+    /// An object with everything the model should know.
+    pub state: std.json.Value,
+    /// Each question with the name its answer gets.
+    pub questions: Vec<(str, Question)>,
+    /// Images to judge along with it.
+    pub images: Vec<Part> = [],
+    pub limits: Limits = Limits {},
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Judged {
+    Choice { choice: str, probabilities: Map<str, f64>, confidence: f64 },
+    Score { score: f64, confidence: f64 },
+    /// How likely a yes is, from 0 to 1.
+    YesNo { probability: f64 },
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Verdict { pub answers: Map<str, Judged>, pub usage: Usage = Usage {} }
+
+/// The classifiers of Workers AI that pi-ai knew on 2027-01-01, with their names there. Cloudflare
+/// publishes no list.
+pub const CLASSIFIERS: [str; 6] = [
+    "@cf/cloudflare/clef-2", "@cf/cloudflare/clef", "@cf/cloudflare/clef-flash", "@cf/cloudflare/clef-omni", "typesafe/jev", "typesafe/jev-1.14.0",
+]
+
+/// Puts questions to a classifier on a Cloudflare AI Gateway account.
+pub fn classify(model: Model, case: Case) -> Verdict needs { Models } fails { Failure } { Models.classify(model, case)? }
+
+priv fn is_clef(id: str) -> bool { id.starts_with("@cf/cloudflare/clef") }
+
+/// The images as the model takes them: Clef a list of data URLs, the others named assets.
+priv fn images_of(model: Model, case: Case) -> Vec<std.json.Value> fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    for part in case.images {
+        let .File { media_type, data } = part else { fail Failure { kind: .Rejected, reason: "Text belongs in the state.", model: model.id.clone() } }
+        let known = media_type == "image/png" || media_type == "image/jpeg" || (is_clef(model.id) && media_type == "image/webp")
+        if !known { fail Failure { kind: .Unreadable, reason: "The classifier does not read $media_type.", model: model.id.clone() } }
+        out.push(if is_clef(model.id) { data_url(media_type, data) } else {
+            object_of([("type", text("image")), ("format", text(media_type[6..media_type.len()].clone())), ("data_base64", text(data))])
+        })
+    }
+    out
+}
+
+priv fn classifier_body(model: Model, case: Case) -> std.json.Value fails { Failure } {
+    let questions: Vec<(str, std.json.Value)> = []
+    for pair in case.questions {
+        questions.push((pair.0.clone(), match pair.1 {
+            .Choice { instructions, options } => object_of([("type", text("choice")), ("instructions", text(instructions)),
+                ("criteria", object_of([(o.0.clone(), text(o.1)) for o in options]))]),
+            .Score { instructions, steps } => object_of([("type", text("score")), ("instructions", text(instructions)), ("criteria", list_of([text(s) for s in steps]))]),
+            // A "noul" is what the format calls a yes or no with a probability.
+            .YesNo { instructions, yes, no } => object_of([("type", text("noul")), ("instructions", text(instructions)),
+                ("criteria", object_of([("true", text(yes)), ("false", text(no))]))]),
+        }))
+    }
+    let state = case.state.clone()
+    let input: Vec<(str, std.json.Value)> = [("questions", object_of(questions))]
+    let images = images_of(model, case)?
+    if images.len() > 0 {
+        if is_clef(model.id) { input.push(("images", list_of(images))) } else {
+            let names = [text("<image-${i + 1}>") for i in 0..images.len()]
+            input.push(("assets", object_of([("<image-${i + 1}>", images[i].clone()) for i in 0..images.len()])))
+            names.push(state)
+            state = list_of(names)
+        }
+    }
+    input.push(("state", state))
+    object_of([("model", text(model.id)), ("input", object_of(input))])
+}
+
+priv fn classify_live(model: Model, case: Case) -> Verdict needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let account = model.account
+    let wrong = Failure { kind: .Rejected, reason: "Classifiers need a Cloudflare AI Gateway account.", model: model.id.clone() }
+    if !(account.kind is .CloudflareAiGateway) || account.settings.account_id == "" { fail wrong }
+    let url = "https://api.cloudflare.com/client/v4/accounts/"
+    std.url.encode_component(mut url, account.settings.account_id)
+    url.push("/ai/run")
+    let req = http.ClientRequest.post(url).with_json_body(classifier_body(model, case)?.encode())
+    // Cloudflare's own API wants the token, and the gateway wants it again.
+    let token: Option<str> = match account.key { .Some(key) => .Some(key.expose().trim()), .None => .None }
+    if token is .Some(secret) { req = req.with_header("Authorization", "Bearer $secret") ?? fail told(bad_header(), account, model.id) }
+    req = req.with_header("cf-aig-gateway-id", account.settings.gateway_id) ?? fail told(bad_header(), account, model.id)
+    let value = fetch(account, .OpenaiChat, req, case.limits, model.id)?
+    read_verdict(value, case) catch { failure => fail told(failure, account, model.id) }
+}
+
+priv fn bad_header() -> Failure { Failure.new(.Authentication, "The key or a setting holds characters that a header cannot.") }
+
+priv fn read_verdict(value: std.json.Value, case: Case) -> Verdict fails { Failure } {
+    if value.get_view("success") is .Some(ok) && ok.as_bool() == .Some(false) {
+        let words = joined(value, "errors", "message")
+        fail Failure.new(.Overloaded, if words == "" { "The run failed." } else { words })
+    }
+    let result = inside(value, "result")
+    if result.get_view("answers") is .None {
+        // Some models wrap the output once more.
+        if str_at(result, "state") != "Completed" { fail Failure.new(.Overloaded, "The run did not complete: ${str_at(result, "state")}") }
+        result = inside(result, "result")
+    }
+    let given = inside(result, "answers")
+    let out = Verdict { answers: Map.new<str, Judged>(), usage: responses_usage(inside(result, "usage")) }
+    for pair in case.questions {
+        let answer = inside(given, pair.0)
+        let bad = Failure.new(.InvalidOutput, "There is no proper answer to ${pair.0}.")
+        let judged: Judged = match (pair.1, str_at(answer, "type")) {
+            (.Choice { .. }, "choice") => {
+                let all = Map.new<str, f64>()
+                let odds = inside(answer, "probabilities")
+                if odds is .Object { keys, .. } { for i in 0..keys.len() { all.insert(keys.get(i).clone(), real_at(odds, keys.get(i)) ?? fail bad) } }
+                .Choice { choice: str_at(answer, "choice"), probabilities: all, confidence: real_at(answer, "confidence") ?? fail bad }
+            },
+            (.Score { .. }, "score") => .Score { score: real_at(answer, "score") ?? fail bad, confidence: real_at(answer, "confidence") ?? fail bad },
+            (.YesNo { .. }, "noul") => .YesNo { probability: real_at(answer, "noul") ?? fail bad },
+            _ => fail bad,
+        }
+        out.answers.insert(pair.0.clone(), judged)
+    }
+    out
+}
+
+priv fn real_at(value: std.json.Value, key: str) -> Option<f64> { match value.get_view(key) { .Some(v) => v.as_f64(), .None => .None } }

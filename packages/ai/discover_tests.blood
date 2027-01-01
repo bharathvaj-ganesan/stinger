@@ -1,0 +1,100 @@
+/// Embeddings, lists of models, and what answers at an address.
+namespace stinger.ai
+
+fn json(status: u16, body: str) -> http.StubReply { answered_as(status, "application/json", body) }
+
+test "embeddings come back in the order of the texts" {
+    let body = "{\"object\":\"list\",\"data\":[{\"index\":1,\"embedding\":[3,4.5]},{\"index\":0,\"embedding\":[1,2]}],\"model\":\"m\",\"usage\":{\"prompt_tokens\":2}}"
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(json(200, body))), Models.Live } {
+        assert embed(Account.new(.OpenaiChat, "k"), ["a", "b"])? == [[1.0, 2.0], [3.0, 4.5]]
+        assert at(sent(), "input") == "[\"a\",\"b\"]" && at(sent(), "model") == "\"text-embedding-3-small\"" && header("Authorization") == "Bearer k"
+        assert embed(Account.new(.OpenaiChat, "k"), [])? == [] && http.ClientStubCtrl.request_count() == 1
+        // One vector too few or too many is no answer.
+        assert (try embed(Account.new(.OpenaiChat, "k"), ["a"])) is .Err(f) && f.kind == .InvalidOutput
+        assert (try embed(Account.new(.Anthropic, "k"), ["a"])) is .Err(f) && f.kind == .Rejected
+        let tiny = Account { kind: .TinyAiGateway, base_url: "http://gw" }
+        let _ = embed(tiny, ["a", "b"])?
+        assert at(sent(2), "model") == "\"openai/text-embedding-3-small\"" && http.ClientStubCtrl.requests()[2].url == "http://gw/v1/embeddings"
+        let cloudflare = Account { kind: .CloudflareAiGateway, settings: Settings { account_id: "a", gateway_id: "g" } }
+        let _ = embed(cloudflare, ["a", "b"], "openai/text-embedding-3-large")?
+        assert at(sent(3), "model") == "\"text-embedding-3-large\"" && http.ClientStubCtrl.requests()[3].url == "https://gateway.ai.cloudflare.com/v1/a/g/openai/embeddings"
+    }
+    for bad in ["{}", "[]", "{\"data\":[{\"index\":0,\"embedding\":[1]},{\"index\":0,\"embedding\":[1]}]}", "{\"data\":[{\"embedding\":\"AAAA\"}]}"] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(json(200, bad))), Models.Live } {
+            assert (try embed(Account.new(.OpenaiChat, "k"), ["a", "b"])) is .Err(f) && f.kind == .InvalidOutput
+        }
+    }
+}
+
+fn target(url: str, reply: http.StubReply) -> http.StubRoute { http.StubRoute.any(.Url { url: url.clone() }, reply.clone()) }
+
+test "the models of an account" {
+    let anthropic = "https://api.anthropic.com/v1/models?limit=1000"
+    let google = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+    let routes: Vec<http.StubRoute> = [
+        target(anthropic, json(200, "{\"data\":[{\"type\":\"model\",\"id\":\"claude-haiku-4-5\",\"display_name\":\"Haiku\"}],\"has_more\":true,\"last_id\":\"a/b\"}")),
+        target("$anthropic&after_id=a%2Fb", json(200, "{\"data\":[{\"id\":\"claude-next-9\"},{\"id\":5}],\"has_more\":false,\"last_id\":\"x\"}")),
+        target(google, json(200, "{\"models\":[{\"name\":\"models/gemini-3.6-flash\",\"displayName\":\"Flash\",\"inputTokenLimit\":9,\"outputTokenLimit\":8,\"supportedGenerationMethods\":[\"generateContent\"]},{\"name\":\"models/embed\",\"supportedGenerationMethods\":[\"embedContent\"]}],\"nextPageToken\":\"t\"}")),
+        target("$google&pageToken=t", json(200, "{\"models\":[]}")),
+        target("https://openrouter.ai/api/v1/models", json(200, "{\"data\":[{\"id\":\"z/new\",\"name\":\"New\",\"context_length\":5000,\"top_provider\":{\"max_completion_tokens\":9000},\"architecture\":{\"input_modalities\":[\"text\",\"image\"]},\"supported_parameters\":[\"tools\",\"reasoning\"]}]}")),
+        target("http://gw/v1/models", json(200, "{\"data\":[{\"id\":\"smart\",\"object\":\"model\",\"owned_by\":\"tiny-ai-gateway\",\"upstream\":\"anthropic/claude-opus-5-5\",\"format\":\"anthropic\"},{\"id\":\"openai/gpt-5.5\",\"owned_by\":\"openai\",\"upstream\":\"openai/gpt-5.5\",\"format\":\"openai\"}]}")),
+    ]
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig { routes }) } {
+        let claudes = list_models(Account.new(.Anthropic, "k"))?
+        assert [m.id.clone() for m in claudes] == ["claude-haiku-4-5", "claude-next-9"]
+        assert claudes[0].facts.name == "Haiku" && claudes[0].facts.known && !claudes[1].facts.known
+        let geminis = list_models(Account.new(.Gemini, "k"))?
+        assert geminis.len() == 1 && geminis[0].id == "gemini-3.6-flash" && geminis[0].facts.context == 9 && geminis[0].facts.max_output == 8
+        let routed = list_models(Account { kind: .OpenaiChat, base_url: "https://openrouter.ai/api/v1" })?[0].facts
+        assert routed.name == "New" && routed.context == 5000 && routed.max_output == 5000 && routed.images && routed.reasoning
+        // An alias is described by the model behind it, and reaches it on its API.
+        let tiny = Account { kind: .TinyAiGateway, base_url: "http://gw" }
+        let own = list_models(tiny)?
+        assert own[0].id == "smart" && own[0].facts.name == "smart" && own[0].facts.context == 1_000_000 && own[0].api == .Some(.AnthropicMessages)
+        assert own[1].api is .None && own[1].facts.known
+
+        let detected = detect("http://gw/")?
+        assert detected.account.kind == .TinyAiGateway && detected.models == own
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let listed = list_models(Account { kind: .CloudflareAiGateway, settings: Settings { account_id: "a", gateway_id: "g" } })?
+        assert listed.len() > 20 && http.ClientStubCtrl.request_count() == 0
+        for m in listed { if m.id.starts_with("claude") { assert !m.id.contains(".") } }
+    }
+}
+
+test "an endless list ends" {
+    let page = json(200, "{\"data\":[{\"id\":\"m\"}],\"has_more\":true,\"last_id\":\"same\"}")
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(page)) } {
+        assert list_models(Account.new(.Anthropic, "k"))?.len() == 50
+    }
+}
+
+test "what answers at an address" {
+    let list = json(200, "{\"data\":[{\"id\":\"m\"}]}")
+    let missing = json(404, "{}")
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig { routes: [target("http://a/v1/models", list)], default_reply: .Some(missing.clone()) }) } {
+        let found = detect("http://a")?
+        assert found.account.kind == .OpenaiChat && found.account.base_url == "http://a/v1" && found.models.len() == 1
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig { routes: [target("http://a/v1/models?limit=1000", list)], default_reply: .Some(missing) }) } {
+        assert detect("http://a/v1", .Some(std.Redacted.new("k")))?.account.kind == .Anthropic
+        assert header("x-api-key", http.ClientStubCtrl.request_count() - 1) == "k"
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig { routes: [target("http://a/v1/models", json(401, "{}"))], default_reply: .Some(json(404, "{}")) }) } {
+        assert (try detect("http://a")) is .Err(f) && f.kind == .Authentication
+    }
+}
+
+test "templates lead somewhere" {
+    for t in templates() { assert t.label != "" && (t.base_url == "") == (t.kind is .CloudflareAiGateway) && t.private == t.base_url.contains("localhost") }
+}
+
+test "check says how long one word takes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(CLAUDE_STREAM))), Models.Live } {
+        std.sys.Clock.Test.set_step(std.time.millis(5))
+        assert check(claude())? > 0
+        assert at(sent(), "max_tokens") == "16"
+    }
+}

@@ -21,3 +21,11 @@ pub fn schema_1() -> str {
         CREATE TABLE setup (key TEXT PRIMARY KEY);
         """
 }
+
+/// What a person sees of each session.
+pub fn schema_2() -> str {
+    """
+        ALTER TABLE sessions ADD COLUMN device TEXT NOT NULL DEFAULT '';
+        ALTER TABLE sessions ADD COLUMN last_seen_at BIGINT NOT NULL DEFAULT 0;
+        """
+}

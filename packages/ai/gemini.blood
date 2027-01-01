@@ -1,0 +1,146 @@
+/// Google's Generative AI API.
+/// What differs between its generations is adapted from pi-ai by Earendil Inc. (MIT).
+namespace stinger.ai
+
+priv fn gemini_body(ask: Ask, req: Request) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("contents", gemini_contents(ask, req))]
+    if req.system != "" { out.push(("systemInstruction", object_of([("parts", list_of([object_of([("text", text(req.system))])]))]))) }
+    if req.tools.len() > 0 {
+        out.push(("tools", list_of([object_of([("functionDeclarations", list_of([object_of([
+            ("name", text(tool.name)), ("description", text(tool.description)), ("parametersJsonSchema", tool.schema.clone()),
+        ]) for tool in req.tools]))])])))
+        let config: Vec<(str, std.json.Value)> = [("mode", text(match req.choice { .Auto => "AUTO", .None => "NONE", .Required | .Named { .. } => "ANY" }))]
+        if req.choice is .Named { name } { config.push(("allowedFunctionNames", list_of([text(name)]))) }
+        out.push(("toolConfig", object_of([("functionCallingConfig", object_of(config))])))
+    }
+    let config: Vec<(str, std.json.Value)> = []
+    if req.max_tokens is .Some(n) { config.push(("maxOutputTokens", number(n))) }
+    if req.temperature is .Some(t) && ask.facts.temperature { config.push(("temperature", std.json.Value.from_f64(t))) }
+    if req.effort is .Some(wanted) && ask.facts.reasoning {
+        // The 2.5 models take a budget of tokens, the later ones a level.
+        let level: Option<Effort> = if ask.facts.reasoning_budget && ask.facts.efforts.len() == 0 { .None } else { fit_effort(ask.facts, wanted) }
+        config.push(("thinkingConfig", object_of([("includeThoughts", yes()), if level is .Some(effort) {
+            ("thinkingLevel", text(word_of(effort).upper()))
+        } else {
+            ("thinkingBudget", number(match wanted { .Minimal => 512, .Low => 2048, .Medium => 8192, .High | .Xhigh | .Max => 24_576 }))
+        }])))
+    }
+    if config.len() > 0 { out.push(("generationConfig", object_of(config))) }
+    object_of(out)
+}
+
+priv fn gemini_contents(ask: Ask, req: Request) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let named = gemini_generation(ask.route.id) >= 3
+    for message in req.messages {
+        let (role, parts) = match message {
+            .User { parts } => ("user", gemini_parts(parts)),
+            .Assistant { blocks, api, model } => ("model", gemini_answer(blocks, ask.wrote(api, model) && !ask.no_thoughts, named)),
+            .Tools { results } => {
+                let parts: Vec<std.json.Value> = []
+                let files: Vec<Part> = []
+                for r in results {
+                    let fields: Vec<(str, std.json.Value)> = [
+                        ("name", text(r.name)), ("response", object_of([(if r.is_error { "error" } else { "output" }, text(text_of(r.parts)))])),
+                    ]
+                    if named { fields.push(("id", text(safe_id(r.call_id)))) }
+                    parts.push(object_of([("functionResponse", object_of(fields))]))
+                    for part in r.parts { if part is .File { .. } { files.push(part.clone()) } }
+                }
+                for file in gemini_parts(files) { parts.push(file.clone()) }
+                ("user", parts)
+            },
+        }
+        if parts.len() > 0 { out.push(object_of([("role", text(role)), ("parts", list_of(parts))])) }
+    }
+    list_of(out)
+}
+
+priv fn gemini_parts(parts: Vec<Part>) -> Vec<std.json.Value> {
+    [match part {
+        .Text { text: words } => object_of([("text", text(words))]),
+        .File { media_type, data } => object_of([("inlineData", object_of([("mimeType", text(media_type)), ("data", text(data))]))]),
+    } for part in parts]
+}
+
+priv fn gemini_answer(blocks: Vec<Block>, same: bool, named: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for block in blocks {
+        let (fields, signature): (Vec<(str, std.json.Value)>, str) = match block {
+            // A part without text can carry the signature.
+            .Text { text: words, signature } => if words == "" && !same { continue } else { ([("text", text(words))], signature.clone()) },
+            .Thinking { text: words, signature, .. } => if !same { continue } else { ([("text", text(words)), ("thought", yes())], signature.clone()) },
+            .Call { call } => {
+                let fields: Vec<(str, std.json.Value)> = [("name", text(call.name)), ("args", arguments_of(call.arguments))]
+                if named { fields.push(("id", text(safe_id(call.id)))) }
+                ([("functionCall", object_of(fields))], call.signature.clone())
+            },
+        }
+        if same && signature != "" { fields.push(("thoughtSignature", text(signature))) }
+        out.push(object_of(fields))
+    }
+    out
+}
+
+/// The 3 of `gemini-3.1-pro`, or 0. From 3 on, calls carry their ids.
+priv fn gemini_generation(id: str) -> u64 {
+    let at = id.find("gemini-") catch { NotFound => return 0 }
+    let n: u64 = 0
+    for i in at + 7..id.len() {
+        let c = id.byte(i)
+        if c < '0' || c > '9' || n > 99 { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+priv fn take_gemini(mut d: Draft, v: std.json.Value) fails { Miss } {
+    if v.get_view("error") is .Some(_) { fail miss_of_event(v) }
+    if d.id == "" { d.id = str_at(v, "responseId") }
+    if d.answered_by == "" { d.answered_by = str_at(v, "modelVersion") }
+    if v.get_view("usageMetadata") is .Some(u) {
+        let read = count_at(u, "cachedContentTokenCount")
+        let thoughts = count_at(u, "thoughtsTokenCount")
+        d.usage = Usage {
+            input: count_at(u, "promptTokenCount").saturating_sub(read), output: count_at(u, "candidatesTokenCount") + thoughts,
+            cache_read: read, reasoning: thoughts,
+        }
+    }
+    if v.get_view("promptFeedback") is .Some(feedback) {
+        let why = str_at(feedback, "blockReason")
+        if why != "" { d.refused = .Some("The prompt was blocked: $why.") }
+    }
+    let .Some(candidates) = v.get_view("candidates") else { return }
+    let .Some(candidate) = candidates.at_view(0) else { return }
+    if candidate.get_view("content") is .Some(content) && content.get_view("parts") is .Some(parts) {
+        for n in 0..parts.len() { if parts.at_view(n) is .Some(part) { take_gemini_part(mut d, part)? } }
+    }
+    match str_at(candidate, "finishReason") {
+        "" => (),
+        "STOP" => d.stop = .Some(.End),
+        "MAX_TOKENS" | "CONTINUATION" => d.stop = .Some(.Length),
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "MODEL_ARMOR" | "LANGUAGE" => {
+            d.refused = .Some("The answer was stopped: ${str_at(candidate, "finishReason")}.")
+        },
+        other => fail miss(.InvalidOutput, "The model stopped with $other."),
+    }
+}
+
+priv fn take_gemini_part(mut d: Draft, part: std.json.Value) fails { Miss } {
+    let signature = str_at(part, "thoughtSignature")
+    if part.get_view("functionCall") is .Some(call) {
+        let id = str_at(call, "id")
+        let slot = d.pieces.len()
+        // Older models name no calls, and a later turn needs to tell them apart.
+        if id == "" { id = "${if d.id == "" { "call" } else { d.id }}_$slot" }
+        let arguments = if call.get_view("args") is .Some(args) { args.encode() } else { "" }
+        let i = d.open(Piece { kind: .Call, slot, id, name: str_at(call, "name"), text: arguments, signature })?
+        d.close(i)
+        return
+    }
+    if part.get_view("text") is .None { return }
+    let thought = if part.get_view("thought") is .Some(t) { t.as_bool() ?? false } else { false }
+    let i = d.going_on(if thought { .Thinking } else { .Text })?
+    d.grow(i, str_at(part, "text"))
+    if signature != "" { d.pieces[i].signature = signature }
+}

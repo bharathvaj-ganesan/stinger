@@ -1,0 +1,61 @@
+/// Which errors are the same one.
+namespace stinger.admin
+
+/// The parts of an error that do not change when it happens again.
+@derive(Eq, Show)
+priv struct Cause { route: str, kind: str, message: str }
+
+priv fn cause_of(e: stinger.log.ErrorRecord) -> Cause {
+    let route = e.field("route") ?? ""
+    let status = e.field("status") ?? ""
+    let cause = e.field("cause") ?? ""
+    Cause {
+        route: if route == "" { "" } else { "${e.field("method") ?? ""} $route".trim() },
+        kind: "${e.target} $status".trim(),
+        // Every failed request is logged as "request", so its cause says more.
+        message: if cause != "" { cause } else { e.message.clone() },
+    }
+}
+
+/// 32 hex digits that stay the same when only numbers, IDs and quoted names in the message differ.
+priv fn fingerprint(c: Cause) -> str {
+    std.enc.hex_32(std.crypto.sha256("${c.route}\n${c.kind}\n${normalized(c.message)}"))[0..32].clone()
+}
+
+/// `text` with `#` for each word that has a digit in it, which covers numbers, UUIDs, hashes and dates,
+/// and for each text in double quotes. Neighbors become one, so that lists of any length are alike.
+priv fn normalized(text: str) -> str {
+    let b: [u8] = text
+    let out = ""
+    let at: u64 = 0
+    // Where the output can be cut back to when only separators have followed the last `#`.
+    let after_hash: Option<u64> = .None
+    while at < b.len() && out.len() < 300 {
+        let end = at
+        let varies = false
+        if b[at] == '"' {
+            end = at + 1
+            while end < b.len() && b[end] != '"' { end += 1 }
+            // Without a second quote it is only a character.
+            if end < b.len() { end += 1; varies = true } else { end = at + 1 }
+        } else {
+            while end < b.len() && is_word(b[end]) { if b[end] >= '0' && b[end] <= '9' { varies = true }; end += 1 }
+        }
+        if varies {
+            if after_hash is .Some(to) { out = out[0..to].clone() } else { out.push("#") }
+            after_hash = .Some(out.len())
+        } else if end > at && b[at] != '"' {
+            out.push(std.text.from_utf8_lossy(b[at..end]))
+            after_hash = .None
+        } else {
+            // One character, whole.
+            end = at + 1
+            while end < b.len() && b[end] & 0xc0 == 0x80 { end += 1 }
+            out.push(std.text.from_utf8_lossy(b[at..end]))
+        }
+        at = end
+    }
+    out.trim()
+}
+
+priv fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c >= 0x80 }

@@ -1,0 +1,366 @@
+/// The four wire formats: what is sent, and what is made of every shape of answer.
+/// The streams follow the providers' documentation. They were not recorded from a live account.
+namespace stinger.ai
+
+const CLAUDE_STREAM: str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","content":[],"model":"claude-haiku-4-5-20251001","stop_reason":null,"usage":{"input_tokens":25,"cache_creation_input_tokens":100,"cache_read_input_tokens":2000,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: ping
+data: {"type":"ping"}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Which city?"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Zürich, "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ich schaue 🌦"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_01","name":"weather","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"city\": \"Zü"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"rich\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":89,"output_tokens_details":{"thinking_tokens":30}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#
+
+const CHAT_STREAM: str = r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-5.5-2026","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"reasoning_content":"Which city?"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"Zürich, "},"finish_reason":null}]}
+
+: keep-alive
+
+data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"ich schaue 🌦"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"weather","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\": \"Zü"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"rich\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":2125,"completion_tokens":89,"total_tokens":2214,"prompt_tokens_details":{"cached_tokens":2000},"completion_tokens_details":{"reasoning_tokens":30}}}
+
+data: [DONE]
+
+"#
+
+const RESPONSES_STREAM: str = r#"event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"in_progress","model":"gpt-5.5-2026","output":[]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Which city?"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"Which city?"}],"encrypted_content":"c2VjcmV0"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_1","type":"message","status":"in_progress","role":"assistant","content":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":"Zürich, "}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":"ich schaue 🌦"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_1","type":"message","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","annotations":[],"text":"Zürich, ich schaue 🌦"}]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":2,"item":{"id":"fc_1","type":"function_call","status":"in_progress","arguments":"","call_id":"call_a","name":"weather"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":2,"delta":"{\"city\": \"Zü"}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":2,"delta":"rich\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":2,"item":{"id":"fc_1","type":"function_call","status":"completed","arguments":"{\"city\": \"Zürich\"}","call_id":"call_a","name":"weather"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","incomplete_details":null,"usage":{"input_tokens":2125,"input_tokens_details":{"cached_tokens":2000},"output_tokens":89,"output_tokens_details":{"reasoning_tokens":30},"total_tokens":2214}}}
+
+"#
+
+const GEMINI_STREAM: str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Which city?\",\"thought\":true}],\"role\":\"model\"},\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":2125},\"modelVersion\":\"gemini-3.6-flash\",\"responseId\":\"r1\"}\r\n\r\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Zürich, \"}],\"role\":\"model\"},\"index\":0}]}\r\n\r\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ich schaue 🌦\"},{\"functionCall\":{\"name\":\"weather\",\"args\":{\"city\":\"Zürich\"}},\"thoughtSignature\":\"c2ln\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":2125,\"cachedContentTokenCount\":2000,\"candidatesTokenCount\":59,\"thoughtsTokenCount\":30,\"totalTokenCount\":2214}}\r\n\r\n"
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+struct Weather {
+    /// The city to look at.
+    city: str,
+}
+
+fn claude() -> Model { Model.new(Account.new(.Anthropic, "sk-test-key"), "claude-haiku-4-5") }
+fn chat() -> Model { Model.new(Account.new(.OpenaiChat, "sk-test-key"), "gpt-5.5") }
+fn responses() -> Model { Model.new(Account.new(.OpenaiResponses, "sk-test-key"), "gpt-5.5") }
+fn gemini() -> Model { Model.new(Account.new(.Gemini, "sk-test-key"), "gemini-3.6-flash") }
+
+fn each_api() -> Vec<(Model, str)> {
+    [(claude(), CLAUDE_STREAM), (chat(), CHAT_STREAM), (responses(), RESPONSES_STREAM), (gemini(), GEMINI_STREAM)]
+}
+
+fn events(body: str) -> http.StubReply { answered_as(200, "text/event-stream; charset=utf-8", body) }
+
+fn answered_as(status: u16, kind: str, body: str, header: str = "", value: str = "") -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", kind) ?? ()
+    if header != "" { headers.set(header, value) ?? () }
+    .Ok { status, headers, body: std.bytes.of_str(body) }
+}
+
+fn all(reply: http.StubReply, chunk: u64 = 0) -> http.ClientStubConfig { http.ClientStubConfig { chunk_size: chunk, default_reply: .Some(reply.clone()) } }
+
+/// Gives the nth request the nth answer.
+layer Turns: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.Client.open(http.ClientRequest { url: "https://turns.test/${http.ClientStubCtrl.request_count()}", ..req.clone() })?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], n: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, n) }
+}
+
+fn turns(replies: Vec<http.StubReply>) -> http.ClientStubConfig {
+    let routes: Vec<http.StubRoute> = []
+    for reply in replies { routes.push(http.StubRoute.any(.Exact { path: "/${routes.len()}" }, reply.clone())) }
+    http.ClientStubConfig { routes }
+}
+
+/// The JSON of the nth request.
+fn sent(n: u64 = 0) -> std.json.Value needs { http.ClientStubCtrl } {
+    match http.ClientStubCtrl.requests()[n].body { .Json { data } => std.json.Value.parse(data) ?? .Null, _ => .Null }
+}
+
+/// What is at `path`, such as `messages.0.content`, as JSON, or "".
+fn at(value: std.json.Value, path: str) -> str {
+    let here = value.clone()
+    for step in path.split(".") {
+        let index: Option<u64> = try std.num.parse_u64(step)
+        let next: Option<std.json.Value> = match index { .Some(i) => try here.at(i), .None => try here.get(step) }
+        let .Some(found) = next else { return "" }
+        here = found
+    }
+    here.encode()
+}
+
+fn header(name: str, n: u64 = 0) -> str needs { http.ClientStubCtrl } { http.ClientStubCtrl.requests()[n].headers.get(name) ?? "" }
+
+test "every API gives the same answer, however its stream is cut into chunks" {
+    for (model, stream) in each_api() {
+        for size in [0u64, 1, 2, 3, 5, 7, 64] {
+            provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(stream), size)), Models.Live } {
+                let pieces: Vec<Event> = []
+                let reply = Models.stream(model, Request.ask("Weather?"), |event| { pieces.push(event.clone()); true })?
+                assert reply.text() == "Zürich, ich schaue 🌦"
+                assert reply.stop == .Tools
+                assert reply.calls().len() == 1
+                assert reply.calls()[0].name == "weather"
+                assert reply.calls()[0].args<Weather>()? == Weather { city: "Zürich" }
+                assert reply.blocks[0] is .Thinking { text, .. } && text == "Which city?"
+                let wrote: u64 = if model.account.kind is .Anthropic { 100 } else { 0 }
+                let input: u64 = if model.account.kind is .Anthropic { 25 } else { 125 }
+                assert reply.usage == Usage { input, output: 89, cache_read: 2000, cache_write: wrote, reasoning: 30 }
+                assert reply.answered_by != "" && reply.id != ""
+                // The pieces add up to the answer, in its order.
+                let words = ""
+                for piece in pieces { if piece is .Text { delta } { words.push(delta) } }
+                assert words == reply.text()
+                assert pieces[0] == .Thinking { delta: "Which city?" }
+                assert pieces[pieces.len() - 1] is .Call { call } && call == reply.calls()[0]
+                assert http.ClientStubCtrl.open_body_count() == 0
+            }
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "a stream that ends early is never taken for an answer" {
+    for (model, stream) in each_api() {
+        let bytes = std.bytes.of_str(stream)
+        let whole = provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(stream))), Models.Live } { Models.reply(model, Request.ask("Weather?"))? }
+        let request = Request { limits: Limits { attempts: 1 }, ..Request.ask("Weather?") }
+        for cut in 0..bytes.len() {
+            let broken: http.StubReply = .BodyErr { prefix: bytes[0..cut].to_vec(), kind: .BodyRead { detail: "reset" } }
+            let ended: http.StubReply = .Ok { status: 200, body: bytes[0..cut].to_vec() }
+            for reply in [broken, ended] {
+                provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(reply)), Models.Live } {
+                    match try Models.reply(model, request) {
+                        // Only the counts can still be missing once the provider said it was done.
+                        .Ok(reply) => { assert reply.blocks == whole.blocks; assert reply.stop == whole.stop },
+                        .Err(failure) => assert failure.kind == .Network,
+                    }
+                    assert http.ClientStubCtrl.open_body_count() == 0
+                }
+            }
+        }
+    }
+}
+
+test "a caller can stop a stream, and keeps what there is" {
+    for (model, stream) in each_api() {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(stream))), Models.Live } {
+            let reply = Models.stream(model, Request.ask("Weather?"), |event| !(event is .Text { .. }))?
+            assert reply.stop == .Cancelled
+            assert reply.text() == "Zürich, "
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+        // A call that is not whole yet is not handed over. Gemini sends its own with the text.
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(stream), 1)), Models.Live } {
+            let words: u64 = 0
+            let reply = Models.stream(model, Request.ask("Weather?"), |event| { if event is .Text { .. } { words += 1 }; words < 2 })?
+            assert reply.text() == "Zürich, ich schaue 🌦" && (reply.calls().len() == 0 || model.account.kind is .Gemini)
+        }
+    }
+}
+
+fn first_turn() -> Request {
+    Request {
+        messages: [.User { parts: [.Text { text: "Weather?" }, Part.file("image/png", "img"), Part.file("application/pdf", "pdf")] }],
+        system: "Be brief.", tools: [Tool.new<Weather>("weather", "Looks it up")], choice: .Named { name: "weather" }, max_tokens: .Some(500), temperature: .Some(0.5),
+        cache_key: "chat-1",
+    }
+}
+
+test "the first turn in each format" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"The city to look at.\"}},\"required\":[\"city\"]}"
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(CLAUDE_STREAM))), Models.Live } {
+        let _ = Models.reply(claude(), first_turn())?
+        let body = sent()
+        assert http.ClientStubCtrl.requests()[0].url == "https://api.anthropic.com/v1/messages"
+        assert header("x-api-key") == "sk-test-key" && header("anthropic-version") == "2023-06-01" && header("Authorization") == ""
+        assert at(body, "model") == "\"claude-haiku-4-5\"" && at(body, "stream") == "true" && at(body, "max_tokens") == "500" && at(body, "temperature") == "0.5"
+        assert at(body, "system") == "[{\"type\":\"text\",\"text\":\"Be brief.\",\"cache_control\":{\"type\":\"ephemeral\"}}]"
+        assert at(body, "messages.0.content.0") == "{\"type\":\"text\",\"text\":\"Weather?\"}"
+        assert at(body, "messages.0.content.1") == "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"aW1n\"}}"
+        assert at(body, "messages.0.content.2") == "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"cGRm\"},\"cache_control\":{\"type\":\"ephemeral\"}}"
+        assert at(body, "tools.0.input_schema") == schema && at(body, "tools.0.cache_control.type") == "\"ephemeral\""
+        assert at(body, "tool_choice") == "{\"type\":\"tool\",\"name\":\"weather\"}"
+        assert at(body, "thinking") == "{\"type\":\"disabled\"}"
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(CHAT_STREAM))), Models.Live } {
+        let _ = Models.reply(chat(), first_turn())?
+        let body = sent()
+        assert http.ClientStubCtrl.requests()[0].url == "https://api.openai.com/v1/chat/completions"
+        assert header("Authorization") == "Bearer sk-test-key"
+        assert at(body, "messages.0") == "{\"role\":\"system\",\"content\":\"Be brief.\"}"
+        assert at(body, "messages.1.content.1.image_url.url") == "\"data:image/png;base64,aW1n\""
+        assert at(body, "messages.1.content.2.file.file_data") == "\"data:application/pdf;base64,cGRm\""
+        assert at(body, "max_completion_tokens") == "500" && at(body, "max_tokens") == "" && at(body, "prompt_cache_key") == "\"chat-1\""
+        assert at(body, "temperature") == "0.5"
+        assert at(body, "tools.0.function.parameters") == schema
+        assert at(body, "tool_choice") == "{\"type\":\"function\",\"function\":{\"name\":\"weather\"}}"
+        assert at(body, "stream_options.include_usage") == "true"
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(RESPONSES_STREAM))), Models.Live } {
+        let _ = Models.reply(responses(), first_turn())?
+        let body = sent()
+        assert http.ClientStubCtrl.requests()[0].url == "https://api.openai.com/v1/responses"
+        assert at(body, "instructions") == "\"Be brief.\"" && at(body, "store") == "false" && at(body, "max_output_tokens") == "500"
+        assert at(body, "input.0.content.0") == "{\"type\":\"input_text\",\"text\":\"Weather?\"}"
+        assert at(body, "input.0.content.1.image_url") == "\"data:image/png;base64,aW1n\""
+        assert at(body, "input.0.content.2.type") == "\"input_file\""
+        assert at(body, "tools.0.parameters") == schema && at(body, "tools.0.name") == "\"weather\""
+        assert at(body, "include.0") == "\"reasoning.encrypted_content\""
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(GEMINI_STREAM))), Models.Live } {
+        let _ = Models.reply(gemini(), first_turn())?
+        let body = sent()
+        assert http.ClientStubCtrl.requests()[0].url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:streamGenerateContent?alt=sse"
+        assert header("x-goog-api-key") == "sk-test-key"
+        assert at(body, "systemInstruction.parts.0.text") == "\"Be brief.\""
+        assert at(body, "contents.0.parts.2.inlineData") == "{\"mimeType\":\"application/pdf\",\"data\":\"cGRm\"}"
+        assert at(body, "tools.0.functionDeclarations.0.parametersJsonSchema") == schema
+        assert at(body, "toolConfig.functionCallingConfig") == "{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"weather\"]}"
+        assert at(body, "generationConfig.maxOutputTokens") == "500"
+    }
+}
+
+/// The conversation after the model's call was answered.
+fn second_turn(reply: Reply) -> Request {
+    Request { messages: [user("Weather?"), reply.message(), .Tools { results: [reply.calls()[0].result("Rain")] }] }
+}
+
+test "the same model gets its own thoughts back, and another does not" {
+    for (model, stream) in each_api() {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(stream))), Models.Live } {
+            let reply = Models.reply(model, Request.ask("Weather?"))?
+            // What an app stored is as good as what it got.
+            let stored = std.json.decode<Message>(std.json.encode(reply.message()))?
+            assert stored == reply.message()
+            let _ = Models.reply(model, second_turn(reply))?
+            let body = sent(1)
+            match model.account.kind {
+                .Anthropic => {
+                    assert at(body, "messages.1.content.0") == "{\"type\":\"thinking\",\"thinking\":\"Which city?\",\"signature\":\"c2ln\"}"
+                    assert at(body, "messages.1.content.2") == "{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"weather\",\"input\":{\"city\":\"Zürich\"}}"
+                    assert at(body, "messages.2.content.0.tool_use_id") == "\"toolu_01\"" && at(body, "messages.2.content.0.content.0.text") == "\"Rain\""
+                    assert at(body, "messages.2.content.0.cache_control.type") == "\"ephemeral\"" && at(body, "messages.0.content.0.cache_control") == ""
+                },
+                .OpenaiChat => {
+                    // OpenAI itself does not take thoughts back.
+                    assert at(body, "messages.1.reasoning_content") == ""
+                    assert at(body, "messages.1.tool_calls.0.function.arguments") == "\"{\\\"city\\\":\\\"Zürich\\\"}\""
+                    assert at(body, "messages.2") == "{\"role\":\"tool\",\"tool_call_id\":\"call_a\",\"content\":\"Rain\"}"
+                },
+                .OpenaiResponses => {
+                    assert at(body, "input.1.encrypted_content") == "\"c2VjcmV0\"" && at(body, "input.1.id") == "\"rs_1\""
+                    assert at(body, "input.2.id") == "\"msg_1\"" && at(body, "input.2.phase") == "\"commentary\""
+                    assert at(body, "input.3.id") == "\"fc_1\"" && at(body, "input.3.call_id") == "\"call_a\""
+                    assert at(body, "input.4") == "{\"type\":\"function_call_output\",\"call_id\":\"call_a\",\"output\":\"Rain\"}"
+                },
+                _ => {
+                    assert at(body, "contents.1.parts.0.thought") == "true"
+                    assert at(body, "contents.1.parts.2.thoughtSignature") == "\"c2ln\"" && at(body, "contents.1.parts.2.functionCall.id") == "\"r1_2\""
+                    assert at(body, "contents.2.parts.0.functionResponse") == "{\"name\":\"weather\",\"response\":{\"output\":\"Rain\"},\"id\":\"r1_2\"}"
+                },
+            }
+            // Everybody else gets the words and the call, and nothing they cannot check.
+            for (other, _) in each_api() {
+                if other.account.kind == model.account.kind { continue }
+                let _ = (try Models.reply(other, second_turn(reply))).is_ok()
+            }
+            let all_sent = ""
+            for n in 2..http.ClientStubCtrl.request_count() { all_sent.push(sent(n).encode()) }
+            assert all_sent.contains("ich schaue") && all_sent.contains("Rain")
+            for secret in ["c2ln", "c2VjcmV0", "Which city?", "fc_1", "msg_1"] { assert !all_sent.contains(secret) }
+        }
+    }
+}

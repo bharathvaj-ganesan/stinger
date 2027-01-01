@@ -1,0 +1,122 @@
+/// Public keys as COSE writes them, and signatures made with them.
+namespace stinger.passkeys
+
+/// COSE names of the algorithms that are offered, the preferred one first.
+priv const EDDSA: i64 = -8
+priv const ES256: i64 = -7
+priv const RS256: i64 = -257
+priv const ALGORITHMS: [i64; 3] = [EDDSA, ES256, RS256]
+
+/// A key that has the shape its algorithm asks for. Whether an ES256 key is a point of the curve
+/// shows only when it is used, see [[check_key]].
+pub enum PublicKey {
+    EdDsa(crypto.ed25519.PublicKey),
+    Es256(crypto.p256.PublicKey),
+    Rs256(crypto.rsa.PublicKey),
+}
+
+/// Small, and with every length given up front, like everything an authenticator writes.
+priv fn cbor_limits(size: u64) -> cbor.Options {
+    cbor.Options { max_bytes: size, max_depth: 8, max_items: 64, max_string_bytes: size, allow_indefinite: false, reject_duplicate_keys: true }
+}
+
+priv fn parse_cbor(data: [u8], options: cbor.Options) -> cbor.Doc fails { Fault } {
+    match try cbor.Doc.parse_with(data, options) { .Ok(doc) => doc, .Err(_) => fail .Malformed }
+}
+
+/// The value under an integer key of the outermost map.
+priv fn cose_field(doc: cbor.Doc, key: i64) -> Option<cbor.NodeId> {
+    let entries = doc.map_iter(doc.root())
+    while entries.next(doc) is .Some((name, value)) { if doc.as_i64(name) == .Some(key) { return .Some(value) } }
+    .None
+}
+
+priv fn cose_int(doc: cbor.Doc, key: i64) -> Option<i64> {
+    match cose_field(doc, key) { .Some(id) => doc.as_i64(id), .None => .None }
+}
+
+priv fn cose_bytes(doc: cbor.Doc, data: [u8], key: i64) -> [u8] from { doc, data } fails { Fault } {
+    let .Some(id) = cose_field(doc, key) else { fail .BadKey }
+    let .Some(bytes) = doc.as_bytes(id, data) else { fail .BadKey }
+    bytes
+}
+
+/// Reads a COSE_Key that fills `data`.
+pub fn PublicKey.from_cose(data: [u8]) -> PublicKey fails { Fault } {
+    let doc = parse_cbor(data, cbor_limits(data.len()))?
+    let kind = cose_int(doc, 1)
+    let algorithm = cose_int(doc, 3)
+    if algorithm == .Some(EDDSA) {
+        if kind != .Some(1) || cose_int(doc, -1) != .Some(6) { fail .BadKey }
+        return match try crypto.ed25519.PublicKey.from_bytes(cose_bytes(doc, data, -2)?) { .Ok(key) => .EdDsa(key), .Err(_) => fail .BadKey }
+    }
+    if algorithm == .Some(ES256) {
+        if kind != .Some(2) || cose_int(doc, -1) != .Some(1) { fail .BadKey }
+        let x = cose_bytes(doc, data, -2)?
+        let y = cose_bytes(doc, data, -3)?
+        return match try crypto.p256.PublicKey.from_xy(x, y) { .Ok(key) => .Es256(key), .Err(_) => fail .BadKey }
+    }
+    if algorithm == .Some(RS256) {
+        if kind != .Some(3) { fail .BadKey }
+        let n = cose_bytes(doc, data, -1)?
+        let e = cose_bytes(doc, data, -2)?
+        return match try crypto.rsa.PublicKey.from_components(n, e) { .Ok(key) => .Rs256(move key), .Err(_) => fail .BadKey }
+    }
+    fail .Algorithm
+}
+
+pub fn PublicKey.algorithm(key: PublicKey) -> i64 { match key { .EdDsa(_) => EDDSA, .Es256(_) => ES256, .Rs256(_) => RS256 } }
+
+/// Fails with `BadSignature` unless `signature` is this key's over `message`.
+pub fn PublicKey.verify(key: PublicKey, message: [u8], signature: [u8]) needs { crypto.Crypto } fails { Fault } {
+    let valid = match key {
+        .EdDsa(k) => match try crypto.ed25519.Signature.from_bytes(signature) { .Ok(s) => k.verify(message, s), .Err(_) => false },
+        .Es256(k) => {
+            let raw = p256_signature(signature)?
+            k.verify(message, raw) catch { e => fail crypto_fault(e) }
+        },
+        .Rs256(k) => k.verify(.Pkcs1v15, .Sha256, message, signature) catch { e => fail crypto_fault(e) },
+    }
+    if !valid { fail .BadSignature }
+}
+
+/// Refuses a key that could never verify anything, by asking about a signature that is surely wrong.
+/// Otherwise it would be stored, and only signing in would show that it is useless.
+priv fn check_key(key: PublicKey) needs { crypto.Crypto } fails { Fault } {
+    let blank = Vec.filled<u8>(256, 0)
+    let wrong: [u8] = match key { .EdDsa(_) => blank[0..64], .Es256(_) => NO_SIGNATURE, .Rs256(_) => blank }
+    if (try key.verify([], wrong)) is .Err(fault) && fault != .BadSignature { fail fault }
+}
+
+/// DER for r = 1 and s = 1.
+priv const NO_SIGNATURE: [u8; 8] = [0x30, 6, 2, 1, 1, 2, 1, 1]
+
+priv fn crypto_fault(e: crypto.Error) -> Fault { match e { .InvalidKey | .InvalidKeyLength => .BadKey, _ => .Crypto } }
+
+/// An ECDSA signature travels as the DER of `SEQUENCE { r INTEGER, s INTEGER }`. Only the one
+/// encoding that DER allows is taken, so no signature has a second spelling.
+priv fn p256_signature(der: [u8]) -> crypto.p256.Signature fails { Fault } {
+    if der.len() < 2 || der.len() > 72 || der[0] != 0x30 || der[1].to_u64() != der.len() - 2 { fail .Malformed }
+    let raw: [u8; 64] = [0; 64]
+    let rest = std.bytes.Reader.new(der[2..])
+    der_integer(mut rest, mut raw[0..32])?
+    der_integer(mut rest, mut raw[32..64])?
+    if !rest.is_empty() { fail .Malformed }
+    match try crypto.p256.Signature.from_bytes(raw) { .Ok(s) => s, .Err(_) => fail .Malformed }
+}
+
+/// Reads one unsigned INTEGER and writes it, right-aligned, over zeros.
+priv fn der_integer(mut from: std.bytes.Reader, mut out: [u8]) fails { Fault } {
+    if from.u8() != .Some(2) { fail .Malformed }
+    let .Some(size) = from.u8() else { fail .Malformed }
+    let .Some(digits) = from.take(size.to_u64()) else { fail .Malformed }
+    if digits.is_empty() || digits[0] >= 0x80 { fail .Malformed }
+    if digits[0] == 0 && digits.len() > 1 {
+        // A zero in front is there only to keep the number from looking negative.
+        if digits[1] < 0x80 { fail .Malformed }
+        digits = digits[1..]
+    }
+    if digits.len() > out.len() { fail .Malformed }
+    let start = out.len() - digits.len()
+    for i in 0..digits.len() { out[start + i] = digits[i] }
+}

@@ -1,0 +1,188 @@
+/// The ceremonies in the browser. Blood cannot put a file into a program, so the script is text here.
+namespace stinger.passkeys
+
+/// The address of the script, given where [[Ceremonies]] is mounted. It changes with the script,
+/// because browsers keep the script forever.
+///
+///     <script type="module" src="${stinger.passkeys.script_url("/api/passkeys/ceremony")}"></script>
+pub fn script_url(mount: str) -> str { "$mount/script.js?v=${std.enc.hex_str(std.crypto.sha256(SCRIPT))[0..16]}" }
+
+priv const SCRIPT: str = r#"// The browser side of stinger.passkeys. A page needs no script of its own:
+//
+//   <button type="button" data-passkey="sign-in" data-next="/">Sign in with a passkey</button>
+//   <form data-passkey="register"><input name="name"><button>Add a passkey</button></form>
+//   <p data-passkey-message role="alert"></p>
+//   <input autocomplete="username webauthn">   offers passkeys while the person fills it in
+//
+// When it worked, the browser goes to data-next, or loads the page again. Before that, and when it
+// failed, the document gets a "passkey" event. preventDefault() on it keeps the page as it is.
+
+const WORDS = {
+  NotAllowedError: 'The passkey request was cancelled or timed out. Please try again.',
+  NotSupportedError: 'Passkeys are not supported in this browser.',
+  InvalidStateError: 'This passkey is already registered to your account.',
+  SecurityError: 'Passkeys are not available on this address. Open the app on its own domain.',
+  AbortError: '',
+}
+const OFFLINE = 'Could not reach the server. Check your connection and try again.'
+const FAILED = 'The passkey could not be used. Please try again.'
+
+/** `message` is for people. `code` is the server's, or the name of the browser's error. */
+export class PasskeyError extends Error {
+  constructor(message, code, cause) { super(message, { cause }); this.name = 'PasskeyError'; this.code = code }
+}
+
+export const supported = () => typeof PublicKeyCredential === 'function' && !!navigator.credentials
+
+/** Whether a browser can offer passkeys in a field. */
+export const autofillSupported = async () => supported() && !!await PublicKeyCredential.isConditionalMediationAvailable?.()
+
+const toBytes = text => Uint8Array.from(atob(text.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0))
+const toText = buffer => btoa(Array.from(new Uint8Array(buffer), b => String.fromCharCode(b)).join('')).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
+
+async function post(path, body, signal) {
+  let response, answer
+  try {
+    response = await fetch(new URL(path, import.meta.url), {
+      method: 'POST', signal,
+      headers: { Accept: 'application/json', ...(body && { 'Content-Type': 'application/json' }) },
+      body: body && JSON.stringify(body),
+    })
+    answer = await response.text()
+  } catch (error) {
+    if (signal?.aborted) throw worded(error)
+    throw new PasskeyError(OFFLINE, 'no_answer', error)
+  }
+  try { answer = JSON.parse(answer) } catch { answer = null }
+  if (!response.ok) throw new PasskeyError(answer?.detail || FAILED, answer?.code ?? 'failed')
+  return answer
+}
+
+const worded = error => error instanceof PasskeyError ? error : new PasskeyError(WORDS[error?.name] ?? FAILED, error?.name ?? 'failed', error)
+
+/* A browser runs one request for a passkey at a time, so a new one ends the one before. */
+let running = null
+
+function begin() {
+  if (!supported()) throw new PasskeyError(WORDS.NotSupportedError, 'NotSupportedError')
+  abort()
+  return running = new AbortController()
+}
+
+/** Ends the request that is open, if there is one. */
+export function abort() { running?.abort(); running = null }
+
+const references = list => list.map(c => ({ ...c, id: toBytes(c.id) }))
+
+/** Makes a passkey for the person who is signed in and returns it as the server shows it. */
+export async function register(name) {
+  const { signal } = begin()
+  const options = await post('register/begin', null, signal)
+  let made
+  try {
+    made = await navigator.credentials.create({ signal, publicKey: {
+      ...options, challenge: toBytes(options.challenge), user: { ...options.user, id: toBytes(options.user.id) },
+      excludeCredentials: references(options.excludeCredentials),
+    } })
+  } catch (error) { throw worded(error) }
+  const { clientDataJSON, attestationObject } = made.response
+  return post('register/finish', { name: name?.trim() || null, response: {
+    id: made.id, rawId: toText(made.rawId), type: made.type, authenticatorAttachment: made.authenticatorAttachment ?? null,
+    response: { clientDataJSON: toText(clientDataJSON), attestationObject: toText(attestationObject), transports: made.response.getTransports?.() ?? [] },
+  } })
+}
+
+/** Signs in with a passkey that the person picks, and returns what the server answered. */
+export const signIn = () => login(begin().signal)
+
+async function login(signal, mediation) {
+  const options = await post('login/begin', null, signal)
+  let used
+  try {
+    used = await navigator.credentials.get({ signal, ...(mediation && { mediation }), publicKey: {
+      ...options, challenge: toBytes(options.challenge), allowCredentials: references(options.allowCredentials),
+    } })
+  } catch (error) { throw worded(error) }
+  const { clientDataJSON, authenticatorData, signature, userHandle } = used.response
+  return post('login/finish', {
+    id: used.id, rawId: toText(used.rawId), type: used.type,
+    response: {
+      clientDataJSON: toText(clientDataJSON), authenticatorData: toText(authenticatorData), signature: toText(signature),
+      userHandle: userHandle ? toText(userHandle) : null,
+    },
+  })
+}
+
+/* A challenge lives for five minutes and a sign-in page may stay open for longer. */
+const RENEW_MS = 240_000
+
+/** Offers passkeys in the field with autocomplete="username webauthn" until one is used. */
+export async function autofill() {
+  if (!await autofillSupported()) throw new PasskeyError(WORDS.NotSupportedError, 'NotSupportedError')
+  return offered()
+}
+
+async function offered() {
+  for (;;) {
+    const mine = begin()
+    let renewed = false
+    const timer = setTimeout(() => { renewed = true; mine.abort() }, RENEW_MS)
+    try { return await login(mine.signal, 'conditional') } catch (error) { if (!renewed) throw error } finally { clearTimeout(timer) }
+    // Another request may have begun in the meantime, and it goes first.
+    if (running !== mine) throw new PasskeyError('', 'AbortError')
+  }
+}
+
+/* Pages */
+
+const say = message => { for (const element of document.querySelectorAll('[data-passkey-message]')) element.textContent = message }
+const tell = detail => document.dispatchEvent(new CustomEvent('passkey', { detail, cancelable: true }))
+
+function done(action, answer, next) {
+  if (!tell({ action, state: 'done', answer })) return
+  if (!next) return location.reload()
+  const url = new URL(next, location.href)
+  location.assign(url.origin === location.origin ? url : '/')
+}
+
+function failed(action, error) {
+  const { message, code } = worded(error)
+  if (tell({ action, state: 'failed', message, code })) say(message)
+}
+
+async function run(control, name) {
+  const action = control.dataset.passkey
+  if (control.getAttribute('aria-busy') === 'true') return
+  control.setAttribute('aria-busy', 'true')
+  say('')
+  try { done(action, action === 'register' ? await register(name) : await signIn(), control.dataset.next); return }
+  catch (error) { failed(action, error) }
+  finally { control.removeAttribute('aria-busy') }
+  offer()
+}
+
+/** Starts autofill when the page has a field for it. What goes wrong before a person picked a passkey stays quiet. */
+async function offer() {
+  const field = document.querySelector('input[autocomplete~="webauthn"]')
+  // A request that a click began goes first. It calls this again when it ends.
+  if (!field || !await autofillSupported() || document.querySelector('[data-passkey][aria-busy=true]')) return
+  try { done('sign-in', await offered(), document.querySelector('[data-passkey="sign-in"]')?.dataset.next) }
+  catch (error) { if (error.code === 'passkey_refused' || error.code === 'challenge_expired') { failed('sign-in', error); offer() } }
+}
+
+document.addEventListener('click', event => {
+  const control = event.target.closest?.('[data-passkey]')
+  if (!control || control instanceof HTMLFormElement) return
+  event.preventDefault()
+  run(control)
+})
+document.addEventListener('submit', event => {
+  if (!event.target.dataset.passkey) return
+  event.preventDefault()
+  run(event.target, event.target.elements.namedItem('name')?.value)
+})
+
+// Styles can hide what would not work: [data-no-passkeys] [data-passkey] { display: none }
+document.documentElement.toggleAttribute('data-no-passkeys', !supported())
+offer()
+"#

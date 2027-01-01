@@ -33,7 +33,7 @@ pub fn main() -> u8 {
         try {
             provide {
                 stinger.page.Assets.Live([], ".stinger/gallery"), stinger.page.Files.Live,
-                stinger.http.Auth.Nobody, stinger.http.Current.Live, stinger.http.ErrorPages.None,
+                stinger.http.Auth.Nobody, stinger.http.Streams.None, stinger.http.Current.Live, stinger.http.ErrorPages.None,
                 Site.Live, Site.Http.App, stinger.http.Stack(rules, .{}),
             } { stinger.http.serve(port)? }
             0

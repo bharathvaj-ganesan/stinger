@@ -1,0 +1,167 @@
+/// A model on an account, and the request that reaches it.
+/// The routes are adapted from Groot's `packages/ai` by Ashik Nesin (MIT).
+namespace stinger.ai
+
+/// A model by its name on an account. The other fields are for what you know better than the
+/// catalog, above all for a model of your own.
+@derive(Show)
+pub struct Model {
+    pub account: Account,
+    pub id: str,
+    pub context: Option<u64> = .None,
+    pub max_output: Option<u64> = .None,
+    pub images: Option<bool> = .None,
+    pub pdfs: Option<bool> = .None,
+    pub reasoning: Option<bool> = .None,
+    /// On a tiny-ai-gateway: the API of a model whose name does not tell, such as an alias of a
+    /// Claude model. `list_models` fills it in.
+    pub api: Option<Api> = .None,
+}
+
+pub fn Model.new(account: Account, id: str) -> Model { Model { account: account.clone(), id: id.clone() } }
+
+/// What the catalog and the model's own fields say of it.
+pub fn Model.facts(model: Model) -> Facts {
+    let found = lookup(provider_of(model.account), model.id) ?? guess(api_of(model), model.id)
+    if !found.known && model.account.unknown is .Some(size) { found.context = size.context; found.max_output = size.max_output }
+    Facts {
+        context: model.context ?? found.context, max_output: model.max_output ?? found.max_output,
+        images: model.images ?? found.images, pdfs: model.pdfs ?? found.pdfs, reasoning: model.reasoning ?? found.reasoning,
+        ..found
+    }
+}
+
+/// Where a request goes: the API it is written for, the address, and the model's name there.
+@derive(Eq, Show)
+priv struct Route { api: Api, url: str, id: str }
+
+priv fn api_of(model: Model) -> Api {
+    match model.account.kind {
+        .Anthropic => .AnthropicMessages,
+        .OpenaiChat => .OpenaiChat,
+        .OpenaiResponses => .OpenaiResponses,
+        .Gemini => .Gemini,
+        .TinyAiGateway => model.api ?? if is_claude(model.id) { .AnthropicMessages } else { .OpenaiChat },
+        .CloudflareAiGateway => if model.account.settings.upstream != "" || model.id.starts_with("custom-") { .OpenaiChat }
+            else if is_claude(model.id) { .AnthropicMessages }
+            else if !model.id.contains("/") && is_gpt(model.id) { .OpenaiResponses }
+            else { .OpenaiChat },
+    }
+}
+
+priv fn route_of(model: Model) -> Route fails { Failure } {
+    let api = api_of(model)
+    let account = model.account
+    if account.kind is .CloudflareAiGateway { return cloudflare_route(model, api, cloudflare_base(account)?) }
+    let base = base_of(account)?
+    match api {
+        .AnthropicMessages => Route { api, url: "$base/v1/messages", id: model.id.clone() },
+        .OpenaiChat => Route { api, url: "${openai_base(account, base)}/chat/completions", id: model.id.clone() },
+        .OpenaiResponses => Route { api, url: "${openai_base(account, base)}/responses", id: model.id.clone() },
+        .Gemini => {
+            let id = bare_gemini(model.id)
+            let path = ""
+            std.url.encode_component(mut path, id)
+            Route { api, url: "$base/models/$path:streamGenerateContent?alt=sse", id }
+        },
+    }
+}
+
+priv fn bare_gemini(id: str) -> str { if id.starts_with("models/") { id[7..id.len()].clone() } else { id.clone() } }
+
+/// The account's address without the endings people paste along with it.
+priv fn base_of(account: Account) -> str fails { Failure } {
+    let base = if account.base_url.trim() == "" { account.kind.default_base_url() } else { account.base_url.trim() }
+    let endings: Vec<str> = match account.kind {
+        .TinyAiGateway => ["/v1/messages", "/v1/chat/completions", "/v1/models", "/v1"],
+        .Anthropic => ["/v1"],
+        _ => [],
+    }
+    base = without_slashes(base)
+    for ending in endings {
+        if base.ends_with(ending) { base = without_slashes(base[0..base.len() - ending.len()]); break }
+    }
+    if base == "" { fail Failure.new(.Rejected, "The account has no address.") }
+    base
+}
+
+/// An OpenAI-style address ends in its version, which a tiny-ai-gateway's root does not.
+priv fn openai_base(account: Account, base: str) -> str { if account.kind is .TinyAiGateway { "$base/v1" } else { base.clone() } }
+
+priv fn without_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn cloudflare_base(account: Account) -> str fails { Failure } {
+    let settings = account.settings
+    if settings.account_id == "" || settings.gateway_id == "" { fail Failure.new(.Rejected, "The account lacks Cloudflare's account or gateway id.") }
+    let out = "${base_of(account)?}/v1/"
+    std.url.encode_component(mut out, settings.account_id)
+    out.push("/")
+    std.url.encode_component(mut out, settings.gateway_id)
+    out
+}
+
+priv fn cloudflare_route(model: Model, api: Api, gateway: str) -> Route {
+    let settings = model.account.settings
+    let id = model.id.clone()
+    let upstream = settings.upstream.clone()
+    if upstream == "" && id.starts_with("custom-") {
+        if (try id.find("/")) is .Ok(slash) { upstream = id[0..slash].clone(); id = id[slash + 1..id.len()].clone() }
+    }
+    if upstream != "" {
+        let url = "$gateway/"
+        std.url.encode_component(mut url, upstream)
+        let path = settings.base_path.trim_matches("/")
+        if path != "" { url.push("/$path") }
+        return Route { api, url: "$url/chat/completions", id }
+    }
+    match api {
+        // Passed on unchanged, and Anthropic writes versions with dashes.
+        .AnthropicMessages => Route { api, url: "$gateway/anthropic/v1/messages", id: last_segment(id).replace(".", "-") },
+        .OpenaiResponses => Route { api, url: "$gateway/openai/responses", id: id.clone() },
+        _ => Route { api, url: "$gateway/compat/chat/completions", id: id.clone() },
+    }
+}
+
+/// A request that carries the account's key the way the API wants it.
+priv fn signed(move req: http.ClientRequest, account: Account, api: Api) -> http.ClientRequest fails { Miss } {
+    let headers: Vec<(str, str)> = []
+    if api is .AnthropicMessages { headers.push(("anthropic-version", "2023-06-01")) }
+    if account.kind is .TinyAiGateway && app_name(account) is .Some(name) { headers.push(("X-App-Name", name)) }
+    if account.key is .Some(key) {
+        let secret = key.expose().trim()
+        headers.push(if account.kind is .CloudflareAiGateway { ("cf-aig-authorization", "Bearer $secret") } else {
+            match api {
+                .AnthropicMessages => ("x-api-key", secret),
+                .Gemini => ("x-goog-api-key", secret),
+                .OpenaiChat | .OpenaiResponses => ("Authorization", "Bearer $secret"),
+            }
+        })
+    }
+    for (name, value) in headers {
+        req = req.with_header(name, value) catch { _ => fail lasting(.Authentication, "The key or a setting holds characters that a header cannot.") }
+    }
+    req
+}
+
+/// What a header can hold of the app's name.
+priv fn app_name(account: Account) -> Option<str> {
+    let out = ""
+    for byte in std.bytes.of_str(account.settings.app_name) { if byte >= ' ' && byte < 127 && out.len() < 100 { out.push_byte(byte) } }
+    let name = out.trim()
+    if name == "" { .None } else { .Some(name) }
+}
+
+/// The account's host in lower case, for the few endpoints with ways of their own.
+priv fn host_of(url: str) -> str {
+    let parsed: Option<http.Url> = try http.parse_url(url)
+    match parsed { .Some(u) => std.text.ascii_lower_str(u.host), .None => "" }
+}
+
+priv fn host_in(host: str, domains: [str]) -> bool {
+    for domain in domains { if host == domain || host.ends_with(".$domain") { return true } }
+    false
+}

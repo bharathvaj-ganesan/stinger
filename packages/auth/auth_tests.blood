@@ -1,7 +1,7 @@
 /// Accounts, sessions and setup on both databases. Passwords use cheap parameters here.
 namespace stinger.auth
 
-fn schema() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "accounts", up: schema_1() }] }
+fn schema() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "accounts", up: schema_1() }, sql.Migration { version: 2, name: "sessions", up: schema_2() }] }
 
 @derive(http.Api, stinger.http.Declared)
 service Home {
@@ -168,7 +168,27 @@ fn race() -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.T
     }
     assert sql"SELECT count(*) FROM accounts".scalar<i64>()? == 1
     results.sort()
+    two_steps_down()?
     results
+}
+
+fn step_down(email: str) -> str needs { sql.Db } { match try set_super_admin(email, false) { .Ok(.Done) => "done", .Ok(.LastSuperAdmin) => "last", .Ok(.Missing) => "missing", .Err(e) => "$e" } }
+
+/// Two super admins remove each other at the same moment, again and again. One always stays.
+fn two_steps_down() needs { sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    let _ = sql"INSERT INTO accounts (id, email, password_hash, role, created_at) VALUES ('x', 'x@example.com', '', 'member', '')".exec()?
+    let first = sql"SELECT email FROM accounts WHERE id <> 'x'".scalar<str>()?
+    for _ in 0..20 {
+        for email in [first.clone(), "x@example.com"] { assert set_super_admin(email, true)? == .Done }
+        let ends: Vec<str> = []
+        scope {
+            let (a, b) = (fork { step_down(first) }, fork { step_down("x@example.com") })
+            ends.push(a.join_ok())
+            ends.push(b.join_ok())
+        }
+        ends.sort()
+        assert ends == ["done", "last"]
+    }
 }
 
 const ONE_WINS: [str; 8] = ["refused", "refused", "refused", "refused", "refused", "refused", "refused", "won"]

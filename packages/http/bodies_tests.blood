@@ -1,0 +1,278 @@
+/// Who may send how much, first by a clock that the test moves, then on real sockets.
+namespace stinger.http
+
+const LIMITS: Limits = Limits { ordinary: 1000, memory: 300_000, pace: 100, window_ms: 30_000, idle_ms: 60_000 }
+
+fn conn(n: u32) -> http.ConnId { .{ slot: n, gen: 1 } }
+
+/// Opens connection `n` and starts a body of `size` bytes on it.
+fn start(n: u32, address: str, size: u64, now: u64) -> bool needs { Bodies } {
+    Bodies.opened(n.to_i32(), conn(n), (try std.sys.IpAddr.parse(address)).ok(), now)
+    Bodies.admit(conn(n), size, 0, now)
+}
+
+fn cut(now: u64) -> Vec<u32> needs { Bodies } {
+    let all = [c.slot for c in Bodies.overdue(now).0]
+    all.sort()
+    all
+}
+
+test "a body that is announced and does not come holds nothing" {
+    provide { TrackedBodies(LIMITS) } {
+        for i in 1..50u32 { assert start(i, "10.0.0.1", 100_000, 0) }
+        assert start(60, "10.0.0.1", 300_000, 1)
+        assert Bodies.received(60, 300_000, 2)
+        assert !start(61, "10.0.0.1", 300_001, 3)
+    }
+}
+
+test "when the memory is full, the address with most of it loses its slowest body" {
+    provide { TrackedBodies(LIMITS) } {
+        for i in 1..4u32 { assert start(i, "10.0.0.1", 100_000, 0) }
+        assert Bodies.received(1, 99_000, 10)
+        assert Bodies.received(2, 80_000, 10)
+        assert Bodies.received(3, 99_000, 10)
+        assert cut(10) == []
+        // Another address needs the room, and is slower than all of them.
+        assert start(5, "10.0.0.2", 90_000, 20)
+        assert Bodies.received(5, 30_000, 30)
+        assert cut(1010) == [2]
+        assert !Bodies.received(2, 0, 1011)
+        Bodies.closed(2)
+        assert Bodies.received(5, 60_000, 1020)
+        assert cut(2030) == []
+        // What a handler works on counts as well, until it is done.
+        Bodies.complete(conn(5), 77)
+        assert start(6, "10.0.0.3", 90_000, 2040)
+        assert Bodies.received(6, 20_000, 2050)
+        assert cut(3050).len() == 1
+        Bodies.release(77)
+        assert Bodies.received(6, 70_000, 3060)
+        assert cut(4070).len() == 1
+    }
+}
+
+test "one address is told to wait for its own fast uploads, not for its stalled ones" {
+    provide { TrackedBodies(LIMITS) } {
+        for i in 1..3u32 { assert start(i, "10.0.0.1", 150_000, 0); assert Bodies.received(i.to_i32(), 149_000, 500) }
+        assert !start(3, "10.0.0.1", 100_000, 1000)
+        assert start(4, "10.0.0.2", 100_000, 1000)
+        let now = 1000u64
+        while now < 7000 { now += 1000; let _ = cut(now) }
+        assert start(5, "10.0.0.1", 100_000, 7000)
+    }
+}
+
+test "an IPv6 network counts as one address" {
+    assert group_of((try std.sys.IpAddr.parse("2001:db8:1:2::1")).ok()) == group_of((try std.sys.IpAddr.parse("2001:db8:1:2:ffff::9")).ok())
+    assert group_of((try std.sys.IpAddr.parse("2001:db8:1:2::1")).ok()) != group_of((try std.sys.IpAddr.parse("2001:db8:1:3::1")).ok())
+}
+
+test "time limits" {
+    provide { TrackedBodies(LIMITS) } {
+        for i in 1..6u32 { let _ = start(i, "10.0.0.1", 50_000, 0) }
+        // 7 asks for nothing, 8 waits for its handler, and the rest send bodies.
+        Bodies.opened(7, conn(7), .None, 0)
+        Bodies.opened(8, conn(8), .None, 0)
+        Bodies.complete(conn(8), 1)
+        assert Bodies.overdue(0).1 == .Some(1000)
+        let now = 0u64
+        let first: Map<u32, u64> = Map.new<u32, u64>()
+        while now < 120_000 {
+            now += 1000
+            // 1 sends 200 bytes a second, 2 a little less than it has to, and 3 nothing for 20 seconds at a time.
+            let _ = Bodies.received(1, 200, now)
+            let _ = Bodies.received(2, 90, now)
+            if now % 20_000 == 0 { let _ = Bodies.received(3, 4000, now) }
+            for n in cut(now) { if !first.contains(n) { first.insert(n, now) } }
+        }
+        assert !first.contains(1)
+        assert !first.contains(3)
+        assert !first.contains(8)
+        for n in [2u32, 4, 5] { let at = first.get_cloned(n) ?? 0; assert at > 30_000 && at <= 36_000 }
+        let idle = first.get_cloned(7u32) ?? 0
+        assert idle > 60_000 && idle <= 62_000
+        // The handler is done, and then the next request has to come in time.
+        Bodies.answered(conn(8), now)
+        assert !cut(now + 59_000).contains(8)
+        assert cut(now + 61_001).contains(8)
+    }
+}
+
+test "a connection cannot bring more than its request may have" {
+    provide { TrackedBodies(LIMITS) } {
+        for i in 1..4u32 { Bodies.opened(i.to_i32(), conn(i), .None, 0) }
+        assert Bodies.received(1, 264_000, 1)
+        assert !Bodies.received(1, 1000, 1)
+        // The client is sent a refusal, which it reads only after all it has to say.
+        Bodies.refused(conn(2))
+        assert Bodies.received(2, 1_000_000, 1)
+        // Each request counts for itself.
+        assert Bodies.received(3, 200_000, 1)
+        Bodies.complete(conn(3), 1)
+        Bodies.answered(conn(3), 2)
+        assert Bodies.received(3, 200_000, 3)
+        // A number that is used again starts anew.
+        Bodies.closed(1)
+        Bodies.opened(1, .{ slot: 1, gen: 2 }, .None, 5)
+        assert Bodies.received(1, 1000, 6)
+    }
+}
+
+// ── On real sockets ─────────────────────────────────────────────────────────────────────────────
+
+const BIG: u64 = 20_000_000
+
+@derive(http.Api, Declared)
+service Uploads {
+    @http.post(path: "/big", max_body: 20_000_000) @public
+    @http.raw_body(body)
+    fn big(body: [u8]) -> u64
+    @http.post(path: "/echo") @public
+    @http.body(body)
+    fn echo(body: Echo) -> Echo
+    @http.get(path: "/fast") @public
+    fn fast() -> str
+}
+layer Uploads.Live: Uploads {
+    fn big(body: [u8]) -> u64 { body.len() }
+    fn echo(body: Echo) -> Echo { body.clone() }
+    fn fast() -> str { "fast" }
+}
+
+fn dial(port: u16, text: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, text)?
+    move fd
+}
+
+/// What comes back until the server closes the connection.
+fn rest_of(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0) > 0 {}
+    got.to_str() ?? "not text"
+}
+
+fn status_of(answer: str) -> str { if answer.len() > 12 { answer[9..12].clone() } else { "cut" } }
+
+fn big_head(size: u64) -> str { "POST /big HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: $size\r\n\r\n" }
+
+/// Uploads `BIG` bytes as fast as it can. Gives the status.
+fn upload(port: u16) -> str needs { std.sys.Net } {
+    let fd = dial(port, big_head(BIG)) catch { e => return "$e" }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "x".repeat(BIG)) ?? ()
+    status_of(rest_of(fd))
+}
+
+fn ask(port: u16) -> str needs { std.sys.Net } {
+    let fd = dial(port, "GET /fast HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") catch { e => return "$e" }
+    defer std.sys.Net.close_quiet(move fd)
+    status_of(rest_of(fd))
+}
+
+fn hang_up(move all: Vec<std.os.Fd>) needs { std.sys.Net } { for fd in move all { std.sys.Net.close_quiet(move fd) } }
+
+const CHUNKED: str = "Host: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello"
+
+fn announce(port: u16) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let open = Vec.new_linear<std.os.Fd>()
+    defer hang_up(move open)
+    for _ in 0..20 {
+        open.push_linear(dial(port, "POST /echo HTTP/1.1\r\n$CHUNKED")?)
+        open.push_linear(dial(port, "POST /nowhere HTTP/1.1\r\n$CHUNKED")?)
+        open.push_linear(dial(port, "${big_head(BIG)}x")?)
+    }
+    let unsized = dial(port, "POST /big HTTP/1.1\r\n$CHUNKED")?
+    let refusal = rest_of(unsized)
+    std.sys.Net.close_quiet(move unsized)
+    let out = [status_of(refusal), if refusal.contains("length_required") { "length_required" } else { refusal }]
+    for _ in 0..3 { out.push(upload(port)); out.push(ask(port)) }
+    out
+}
+
+/// Fills the memory to the brim and stops, then goes on a little now and then.
+fn fill_up(port: u16) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let open = Vec.new_linear<std.os.Fd>()
+    defer hang_up(move open)
+    for _ in 0..3 { open.push_linear(dial(port, "${big_head(BIG)}${"x".repeat(BIG - 100_000)}")?) }
+    let out = [ask(port)]
+    // All come from one address, so the first answers may be to wait.
+    while true {
+        for i in 0..open.len() { std.sys.Net.send(open[i], "xxx") ?? () }
+        let status = upload(port)
+        if status != "503" { out.push(status); break }
+        out[0] = ask(port)
+    }
+    out
+}
+
+/// Three uploads that take longer than a request may, and one request that does too.
+fn take_time(port: u16) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let slow = dial(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 20\r\n\r\n{")?
+    defer std.sys.Net.close_quiet(move slow)
+    let idle = dial(port, "")?
+    defer std.sys.Net.close_quiet(move idle)
+    let large = dial(port, big_head(3_000_000))?
+    defer std.sys.Net.close_quiet(move large)
+    for _ in 0..30 { std.sys.Net.send(large, "x".repeat(100_000))?; std.tasks.sleep(std.time.millis(50)) ?? () }
+    [rest_of(slow), rest_of(idle), status_of(rest_of(large))]
+}
+
+@derive(Copy)
+enum Scene { Announce, FillUp, TakeTime }
+
+fn play(scene: Scene, port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    defer std.sys.Signals.Test.inject(.Term)
+    try { match scene { .Announce => announce(port)?, .FillUp => fill_up(port)?, .TakeTime => take_time(port)? } } catch { e => ["$e"] }
+}
+
+/// Runs the server while the scene plays.
+fn seen_by(scene: Scene, options: ServeOptions) -> Vec<str>
+    needs { http.App, Guarded, Sockets, Streams, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Signals.TestControl, std.tasks.Tasks }
+    fails { std.sys.IoError, BadRoutes } {
+    let signals = std.sys.Signals.open([.Term])?
+    defer signals.close() ?? ()
+    let router = compile_routes()?
+    let (server, handle) = bind(0, router, options)?
+    defer handle.release()
+    scope {
+        let client = fork { play(scene, handle.port()) }
+        let ended = stopped(move server, signals, router, options)
+        let seen = client.join_ok()
+        if ended == "stopped" { seen } else { [ended] }
+    }
+}
+
+@timeout(ms: 60000)
+test "clients who announce bodies and do not send them hold up nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, Current.Live, Auth.Nobody, Uploads.Live, Uploads.Http.App,
+        ErrorPages.None, Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
+    } {
+        // There is room for one body.
+        let seen = seen_by(.Announce, .{ workers: 4, max_body_memory: BIG })?
+        assert seen == ["411", "length_required", "200", "200", "200", "200", "200", "200"]
+    } }
+}
+
+@timeout(ms: 60000)
+test "clients who stop just before the end make way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, Current.Live, Auth.Nobody, Uploads.Live, Uploads.Http.App,
+        ErrorPages.None, Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
+    } {
+        // No time limit could end them within this test.
+        let options = ServeOptions { workers: 4, max_body_memory: 3 * BIG, min_pace: 1, pace_window_ms: 3_600_000, idle_ms: 3_600_000 }
+        assert seen_by(.FillUp, options)? == ["200", "200"]
+    } }
+}
+
+@timeout(ms: 60000)
+test "a large body may take its time, and nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, Current.Live, Auth.Nobody, Uploads.Live, Uploads.Http.App,
+        ErrorPages.None, Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
+    } { assert seen_by(.TakeTime, .{ workers: 2, idle_ms: 400 })? == ["", "", "200"] } }
+}

@@ -1,0 +1,190 @@
+/// Errors and recent log records in the database.
+namespace stinger.admin
+
+/// The tables of this package, for a migration of the app. This text never changes.
+pub fn schema_1() -> str {
+    """
+    CREATE TABLE admin_errors (
+        id TEXT PRIMARY KEY,
+        route TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        message TEXT NOT NULL,
+        state TEXT NOT NULL,
+        times BIGINT NOT NULL,
+        first_seen BIGINT NOT NULL,
+        last_seen BIGINT NOT NULL,
+        last_request_id TEXT NOT NULL,
+        resolved_at BIGINT NOT NULL,
+        resolved_by TEXT NOT NULL
+    );
+    CREATE INDEX admin_errors_last_seen ON admin_errors (last_seen, id);
+    CREATE TABLE admin_occurrences (
+        id TEXT PRIMARY KEY,
+        error_id TEXT NOT NULL,
+        at BIGINT NOT NULL,
+        message TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        fields TEXT NOT NULL,
+        steps TEXT NOT NULL
+    );
+    CREATE INDEX admin_occurrences_error ON admin_occurrences (error_id, id);
+    CREATE TABLE admin_logs (
+        id TEXT PRIMARY KEY,
+        at BIGINT NOT NULL,
+        level TEXT NOT NULL,
+        target TEXT NOT NULL,
+        message TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        fields TEXT NOT NULL
+    );
+    CREATE INDEX admin_logs_request ON admin_logs (request_id, id);
+    CREATE TABLE admin_hours (
+        hour BIGINT PRIMARY KEY,
+        errors BIGINT NOT NULL
+    );
+    """
+}
+
+/// How much is kept. Whatever is over one of the limits goes.
+@derive(Copy, Eq, Show)
+pub struct Keep {
+    /// Warnings and errors in the recent logs, and for how many days.
+    pub logs: u64 = 10_000,
+    pub log_days: u64 = 14,
+    /// Different errors, and for how many days after they last happened.
+    pub errors: u64 = 1000,
+    pub error_days: u64 = 90,
+    /// Occurrences of each error.
+    pub occurrences: u64 = 20,
+}
+
+/// What [[cleanup]] deleted.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Cleaned { pub logs: i64, pub errors: i64 }
+
+priv const HOUR_MS: i64 = 3_600_000
+priv const DAY_MS: i64 = 86_400_000
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn days_before(now: i64, days: u64) -> i64 { now - std.num.min(days, 36_500).to_i64() * DAY_MS }
+
+/// Deletes what [[Keep]] does not keep. Call it from a job that runs now and then. The writer also
+/// does it after every thousand records, so the tables stay bounded without such a job.
+pub fn cleanup(keep: Keep = Keep {}) -> Cleaned needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    sql.tx_write(|mut tx: sql.Tx| -> Cleaned { provide { sql.InTx(tx.id()) } { cleanup_in(keep, now)? } })?
+}
+
+priv fn cleanup_in(keep: Keep, now: i64) -> Cleaned needs { sql.Db } fails { sql.Error } {
+    let logs = sql"DELETE FROM admin_logs WHERE at < ${days_before(now, keep.log_days)}".exec()?
+    logs += sql"DELETE FROM admin_logs WHERE id <= (SELECT id FROM admin_logs ORDER BY id DESC LIMIT 1 OFFSET ${keep.logs})".exec()?
+    let errors = sql"DELETE FROM admin_errors WHERE last_seen < ${days_before(now, keep.error_days)}".exec()?
+    errors += sql"DELETE FROM admin_errors WHERE id IN (SELECT id FROM admin_errors ORDER BY last_seen DESC, id DESC LIMIT 1000000 OFFSET ${keep.errors})".exec()?
+    let _ = sql"DELETE FROM admin_occurrences WHERE error_id NOT IN (SELECT id FROM admin_errors)".exec()?
+    let _ = sql"DELETE FROM admin_hours WHERE hour < ${now / HOUR_MS - 48}".exec()?
+    Cleaned { logs, errors }
+}
+
+/// One error in a batch, with how often it is in it.
+priv struct Seen { id: str, cause: Cause, times: i64, first: i64, last: i64, request_id: str, recent: Vec<u64> }
+
+/// A record as it is stored, without secrets whatever the order of the log's layers was.
+priv fn cleaned(r: std.log.Record) -> stinger.log.ErrorRecord {
+    let e = stinger.log.ErrorRecord.read(r)
+    e.message = storable(stinger.log.redact(e.message))
+    for f in mut e.fields {
+        f.value = if stinger.log.is_secret_name(f.name) { stinger.log.REDACTED.clone() } else { storable(stinger.log.redact(f.value)) }
+        f.name = storable(f.name)
+    }
+    e
+}
+
+/// PostgreSQL has no NUL in text.
+priv fn storable(text: str) -> str { text.replace("\0", "") }
+
+priv fn write_batch(batch: [Queued], keep: Keep) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let records = [cleaned(q.record) for q in batch]
+    let seen: Vec<Seen> = []
+    for i in 0..batch.len() {
+        if !(batch[i].record.level is .Error) { continue }
+        let cause = cause_of(records[i])
+        let id = fingerprint(cause)
+        let at = records[i].at
+        let k = match seen.find_index({ s => s.id == id }) {
+            .Some(k) => k,
+            .None => {
+                seen.push(Seen { id, cause: cause.clone(), times: 0, first: at, last: at, request_id: "", recent: [] })
+                seen.len() - 1
+            },
+        }
+        let s = seen.slice_mut(k, k + 1)
+        s[0].times += 1
+        s[0].first = std.num.min(s[0].first, at)
+        s[0].last = std.num.max(s[0].last, at)
+        s[0].cause = cause
+        s[0].request_id = records[i].field("request_id") ?? ""
+        s[0].recent.push(i)
+    }
+    // The same order everywhere, so that two processes do not wait for each other.
+    seen.sort_by { (a: Seen, b: Seen) -> Ordering => a.id.cmp(b.id) }
+    sql.tx_write(|mut tx: sql.Tx| { provide { sql.InTx(tx.id()) } { write_in(batch, records, seen, keep)? } })?
+    // IDs carry a number that counts the records of this process. What is written stays written if this
+    // fails, and the next thousand records try it again.
+    let last = batch[batch.len() - 1].id
+    let number = std.num.parse_u64_radix(last[12..22], 16) ?? 0
+    if number % 1000 < batch.len() { let _ = (try cleanup(keep)).ok() }
+}
+
+priv fn write_in(batch: [Queued], records: [stinger.log.ErrorRecord], seen: [Seen], keep: Keep) needs { sql.Db } fails { sql.Error } {
+    let all: Vec<u64> = [i for i in 0..batch.len()]
+    let _ = sql.insert_many("admin_logs", ["id", "at", "level", "target", "message", "request_id", "fields"], all) { i, mut row =>
+        let e = records[i]
+        row.push(sql.text(batch[i].id))
+        row.push(sql.int(e.at))
+        row.push(sql.text(batch[i].record.level.as_str()))
+        row.push(sql.text(e.target))
+        row.push(sql.text(e.message))
+        row.push(sql.text(e.field("request_id") ?? ""))
+        row.push(sql.text(std.json.encode(e.fields)))
+    }?
+    for s in seen { write_error(batch, records, s, keep)? }
+    // Last and in order as well, because every error of an hour needs the same row.
+    let hours = [records[i].at / HOUR_MS for i in 0..batch.len() if batch[i].record.level is .Error]
+    hours.sort()
+    for i in 0..hours.len() {
+        if i > 0 && hours[i] == hours[i - 1] { continue }
+        let times: i64 = 0
+        for h in hours { if h == hours[i] { times += 1 } }
+        let _ = sql"INSERT INTO admin_hours (hour, errors) VALUES (${hours[i]}, $times) ON CONFLICT (hour) DO UPDATE SET errors = admin_hours.errors + excluded.errors".exec()?
+    }
+}
+
+priv fn write_error(batch: [Queued], records: [stinger.log.ErrorRecord], s: Seen, keep: Keep) needs { sql.Db } fails { sql.Error } {
+    let c = s.cause
+    // A record may have waited while somebody resolved the error, and then it is no news.
+    let _ = sql"""
+        INSERT INTO admin_errors (id, route, kind, message, state, times, first_seen, last_seen, last_request_id, resolved_at, resolved_by)
+        VALUES (${s.id}, ${c.route}, ${c.kind}, ${c.message}, 'open', ${s.times}, ${s.first}, ${s.last}, ${s.request_id}, 0, '')
+        ON CONFLICT (id) DO UPDATE SET
+            times = admin_errors.times + excluded.times,
+            message = excluded.message,
+            last_request_id = excluded.last_request_id,
+            first_seen = CASE WHEN excluded.first_seen < admin_errors.first_seen THEN excluded.first_seen ELSE admin_errors.first_seen END,
+            last_seen = CASE WHEN excluded.last_seen > admin_errors.last_seen THEN excluded.last_seen ELSE admin_errors.last_seen END,
+            state = CASE WHEN excluded.last_seen > admin_errors.resolved_at THEN 'open' ELSE admin_errors.state END
+        """.exec()?
+    // Of a burst only the last ones would stay.
+    let skip = std.u64.saturating_sub(s.recent.len(), keep.occurrences)
+    let _ = sql.insert_many("admin_occurrences", ["id", "error_id", "at", "message", "request_id", "fields", "steps"], s.recent.view_of()[skip..s.recent.len()]) { i, mut row =>
+        let e = records[i]
+        row.push(sql.text(batch[i].id))
+        row.push(sql.text(s.id))
+        row.push(sql.int(e.at))
+        row.push(sql.text(e.message))
+        row.push(sql.text(e.field("request_id") ?? ""))
+        row.push(sql.text(std.json.encode(e.fields)))
+        row.push(sql.text(std.json.encode(e.steps)))
+    }?
+    let _ = sql"DELETE FROM admin_occurrences WHERE error_id = ${s.id} AND id <= (SELECT id FROM admin_occurrences WHERE error_id = ${s.id} ORDER BY id DESC LIMIT 1 OFFSET ${keep.occurrences})".exec()?
+}

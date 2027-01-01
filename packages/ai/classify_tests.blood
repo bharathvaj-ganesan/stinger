@@ -1,0 +1,117 @@
+/// Classifiers, and the search for a gateway on the tailnet.
+namespace stinger.ai
+
+fn judge(id: str = "@cf/cloudflare/clef-2") -> Model {
+    Model.new(Account { kind: .CloudflareAiGateway, key: .Some(std.Redacted.new("cf-key-123")), settings: Settings { account_id: "a/c", gateway_id: "gw" } }, id)
+}
+
+fn case(images: Vec<Part> = []) -> Case {
+    Case { images: images.clone(), state: object_of([("message", text("Buy now!"))]), limits: Limits { attempts: 1 }, questions: [
+        ("spam", .YesNo { instructions: "Is it spam?", yes: "It sells.", no: "It does not." }),
+        ("tone", .Choice { instructions: "How does it sound?", options: [("loud", "It shouts."), ("calm", "It does not.")] }),
+        ("urgency", .Score { instructions: "How urgent?", steps: ["not", "very"] }),
+    ] }
+}
+
+const ANSWERS: str = "{\"answers\":{\"spam\":{\"type\":\"noul\",\"noul\":0.9},\"tone\":{\"type\":\"choice\",\"choice\":\"loud\",\"probabilities\":{\"loud\":0.75,\"calm\":0.25},\"confidence\":0.5},\"urgency\":{\"type\":\"score\",\"score\":1,\"confidence\":0.25}},\"usage\":{\"input_tokens\":40,\"output_tokens\":2}}"
+
+test "a classifier's questions and answers" {
+    for body in ["{\"success\":true,\"result\":$ANSWERS}", "{\"success\":true,\"result\":{\"state\":\"Completed\",\"result\":$ANSWERS}}"] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(json(200, body))), Models.Live } {
+            let verdict = classify(judge(), case([Part.file("image/webp", "img")]))?
+            assert verdict.answers.lookup("spam") == .Some(.YesNo { probability: 0.9 }) && verdict.answers.lookup("urgency") == .Some(.Score { score: 1.0, confidence: 0.25 })
+            let .Choice { choice, probabilities, confidence } = verdict.answers.get("tone")? else { assert false; return }
+            assert choice == "loud" && probabilities.lookup("calm") == .Some(0.25) && confidence == 0.5
+            assert verdict.usage.input == 40 && std.json.decode<Verdict>(std.json.encode(verdict))? == verdict
+            assert http.ClientStubCtrl.requests()[0].url == "https://api.cloudflare.com/client/v4/accounts/a%2Fc/ai/run"
+            assert header("Authorization") == "Bearer cf-key-123" && header("cf-aig-authorization") == "Bearer cf-key-123" && header("cf-aig-gateway-id") == "gw"
+            assert at(sent(), "input.images") == "[\"data:image/webp;base64,aW1n\"]" && at(sent(), "input.state.message") == "\"Buy now!\""
+            assert at(sent(), "input.questions.spam") == "{\"type\":\"noul\",\"instructions\":\"Is it spam?\",\"criteria\":{\"true\":\"It sells.\",\"false\":\"It does not.\"}}"
+            assert at(sent(), "input.questions.urgency.criteria") == "[\"not\",\"very\"]" && at(sent(), "input.questions.tone.criteria.calm") == "\"It does not.\""
+            // The others take named files.
+            let _ = classify(judge("typesafe/jev"), case([Part.file("image/png", "img")]))?
+            assert at(sent(1), "input.state.0") == "\"<image-1>\"" && at(sent(1), "input.state.1.message") == "\"Buy now!\""
+            assert sent(1).encode().contains("\"assets\":{\"<image-1>\":{\"type\":\"image\",\"format\":\"png\",\"data_base64\":\"aW1n\"}}")
+            assert (try classify(judge("typesafe/jev"), case([Part.file("image/webp", "img")]))) is .Err(f) && f.kind == .Unreadable
+            assert (try classify(chat(), case())) is .Err(g) && g.kind == .Rejected
+        }
+    }
+}
+
+test "a classifier that fails or answers badly" {
+    let cases: Vec<(u16, str, FailureKind)> = [
+        (403, "{\"success\":false,\"errors\":[{\"message\":\"no cf-key-123\"}]}", .Authentication),
+        (200, "{\"success\":false,\"errors\":[{\"message\":\"busy\"}]}", .Overloaded),
+        (200, "{\"success\":true,\"result\":{\"state\":\"Failed\"}}", .Overloaded),
+        (200, "{\"success\":true,\"result\":{\"answers\":{\"spam\":{\"type\":\"noul\",\"noul\":0.9}}}}", .InvalidOutput),
+        (200, ("{\"result\":$ANSWERS}").replace("0.9", "\"high\""), .InvalidOutput),
+    ]
+    for (status, body, kind) in cases {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(json(status, body))), Models.Live } {
+            let .Err(failure) = try classify(judge(), case()) else { assert false; return }
+            assert failure.kind == kind && !failure.reason.contains("cf-key-123")
+        }
+    }
+    provide { Models.Scripted([.Verdict { verdict: Verdict { answers: Map.new<str, Judged>() } }, .Text { text: "x" }]) } {
+        assert classify(judge(), case())?.answers.len() == 0
+        assert (try classify(judge(), case())) is .Err(_)
+    }
+}
+
+/// A machine with the Tailscale CLI at its second place.
+layer Cli(status: str): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.timeout_ns > 0 && cmd.args == ["status", "--json"]
+        if status == "" || cmd.program == "tailscale" { fail std.sys.io(.NotFound, cmd.program) }
+        std.sys.Output { status: .Code { code: 0 }, stdout: status.clone(), stderr: "" }
+    }
+    ..
+}
+
+/// Answers every name with the same addresses.
+layer Names(addresses: Vec<str>): http.HostLookup { fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { addresses.clone() } }
+
+fn peer(name: str, online: bool = true) -> str { "\"k$name\":{\"DNSName\":\"$name\",\"Online\":$online}" }
+fn status(peers: Vec<str>) -> str { "{\"MagicDNSSuffix\":\"tail1.ts.net\",\"Peer\":{${std.text.join(peers, ",")}}}" }
+
+test "only this tailnet's own gateways are trusted" {
+    let found = gateway_peers(status([peer("tiny-ai-gateway-1.tail1.ts.net."), peer("tiny-ai-gateway.tail1.ts.net."), peer("tiny-ai-gateway-2.tail1.ts.net.", false),
+        peer("tiny-ai-gateway.other.ts.net."), peer("tiny-ai-gateway-x.tail1.ts.net."), peer("my-tiny-ai-gateway.tail1.ts.net."), peer("tiny-ai-gateway.eviltail1.ts.net."), peer("x.tail1.ts.net.")]))
+    assert found == ["tiny-ai-gateway.tail1.ts.net", "tiny-ai-gateway-1.tail1.ts.net"]
+    for bad in ["", "[]", "{}", "not json", "{\"MagicDNSSuffix\":\"\",\"Peer\":{}}", "{\"MagicDNSSuffix\":\"t\",\"Peer\":null}"] { assert gateway_peers(bad).len() == 0 }
+    for good in ["100.64.0.1", "100.127.255.255", "fd7a:115c:a1e0::1"] { assert is_tailscale_address(good) }
+    for bad in ["100.63.255.255", "100.128.0.0", "10.0.0.1", "203.0.113.5", "fd7a:115c:a1e1::1", "::1", "host"] { assert !is_tailscale_address(bad) }
+}
+
+test "the gateway on the tailnet" {
+    let healthy = json(200, "{\"status\":\"ok\"}")
+    let list = json(200, "{\"data\":[]}")
+    let two = status([peer("tiny-ai-gateway.tail1.ts.net."), peer("tiny-ai-gateway-1.tail1.ts.net.")])
+    let locked = "http://tiny-ai-gateway.tail1.ts.net"
+    let open = "https://tiny-ai-gateway-1.tail1.ts.net"
+    let routes: Vec<http.StubRoute> = [target("$locked/health", healthy), target("$locked/v1/models", json(401, "{}")), target("$open/health", healthy), target("$open/v1/models", list)]
+    provide { std.sys.Process.Test, Cli(two), Names(["100.64.0.9"]), std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig { routes: routes.clone() }) } {
+        // The one that wants no key is taken, although it has the longer name.
+        let found = find_tailnet_gateway("notes").get()?
+        assert found.keyless && found.account.base_url == open
+        assert header("X-App-Name") == "notes"
+        assert gateway_account_or_tailnet(GatewayEnv { app_name: "notes" }).get()?.base_url == open
+        // The environment wins, even when it is not complete.
+        let before = http.ClientStubCtrl.request_count()
+        assert gateway_account_or_tailnet(GatewayEnv { cloudflare_account_id: "a" }) is .None && http.ClientStubCtrl.request_count() == before
+    }
+    // One that wants a key is found and not used by itself.
+    provide { std.sys.Process.Test, Cli(status([peer("tiny-ai-gateway.tail1.ts.net.")])), Names(["100.64.0.9"]), std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig { routes }) } {
+        assert !find_tailnet_gateway("notes").get()?.keyless && gateway_account_or_tailnet(GatewayEnv {}) is .None
+    }
+    // Another network answers the name, in part or in whole: nothing is sent there.
+    for addresses in [["203.0.113.5"].to_vec(), ["100.64.0.9", "203.0.113.5"].to_vec(), []] {
+        provide { std.sys.Process.Test, Cli(""), Names(addresses.clone()), std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(healthy)) } {
+            assert find_tailnet_gateway("notes") is .None && http.ClientStubCtrl.request_count() == 0
+        }
+    }
+    // Without the CLI the bare name is tried, and only over plain HTTP.
+    provide { std.sys.Process.Test, Cli(""), Names(["100.64.0.9"]), std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(healthy)) } {
+        assert find_tailnet_gateway("notes").get()?.account.base_url == "http://tiny-ai-gateway" && http.ClientStubCtrl.request_count() == 2
+    }
+}
