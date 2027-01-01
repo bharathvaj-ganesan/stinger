@@ -83,12 +83,14 @@ provide {
     stinger.jobs.NoHandlers, Mail.Live, Mail.Jobs.Handlers, Reports.Live, Reports.Jobs.Handlers, stinger.jobs.Registered,
     stinger.http.Current.Live, ..., stinger.jobs.Admin.Sql, Api.Live, Api.Http.App, stinger.http.Stack(rules, .{}),
 } {
-    stinger.jobs.with_worker(.{ workers: 4 }) { stinger.http.serve(port)? }
+    stinger.jobs.with_worker(.{ workers: 4 }) { stinger.http.serve(port)? }?
 }
 ```
 
 - `LocalWake` tells the worker at once about a job enqueued in this process. Others are found within `poll_ms`, five seconds by
   default. A process that only enqueues provides `NoWake` and no worker.
+- `with_worker` must be around the server and not the other way round: it takes care that a stop signal reaches the server and does
+  not end the process through a thread of the worker.
 - When the server stops, the worker claims nothing more and lets running jobs finish for `drain_ms`, ten seconds by default. After
   that it gives them back without using up a retry, and cancels them. A handler that waits (`std.tasks.sleep`, a channel, the
   network) is woken by this and by its timeout. One that computes is not, and the process ends when it does.

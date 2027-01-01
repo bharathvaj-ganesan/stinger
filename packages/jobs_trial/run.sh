@@ -10,7 +10,7 @@ work=$(mktemp -d)
 export DATABASE_URL=${DATABASE_URL:-$work/trial.db}
 pids=()
 trap 'for p in "${pids[@]:-}"; do [ -z "$p" ] || kill -9 "$p" 2>/dev/null || :; done; rm -rf "$work"' EXIT
-trap 'echo "trial: failed at line $LINENO" >&2; tail -5 "$work"/*.log >&2 || :' ERR
+trap 'echo "trial: failed at line $LINENO" >&2; tail -n 5 "$work"/*.log >&2 || :' ERR
 
 (cd "$home" && blood build stinger.jobs_trial.main --dev -o "$work/trial")
 trial="$work/trial"

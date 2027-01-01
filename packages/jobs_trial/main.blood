@@ -82,6 +82,6 @@ fn run(args: Vec<str>) needs { std.sys.Host, std.Log, std.tasks.Tasks, sql.Db }
         stinger.http.Current.Live, stinger.http.Auth.Tokens(callers), stinger.jobs.Admin.Sql, Api.Live, Api.Http.App,
         stinger.http.Stack(stinger.jobs.admin_rules("/jobs"), .{}),
     } {
-        stinger.jobs.with_worker(.{ poll_ms: 200 }) { stinger.http.serve(n.to_u16())? }
+        stinger.jobs.with_worker(.{ poll_ms: 200 }) { stinger.http.serve(n.to_u16())? }?
     }
 }

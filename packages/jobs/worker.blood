@@ -15,15 +15,21 @@ pub struct WorkerOptions {
     pub keep_days: u64 = 7,
 }
 
-/// Runs `body`, usually the HTTP server, with a worker beside it, and stops the worker when `body`
-/// returns or fails.
+/// Runs `body`, which is the HTTP server, with a worker beside it, and stops the worker when `body`
+/// returns or fails. SIGINT and SIGTERM do not end the process meanwhile: `body` has to listen for
+/// them, as `stinger.http.serve` does.
 ///
 ///     provide { stinger.jobs.LocalWake, stinger.jobs.SystemZones, stinger.jobs.NoHandlers, Mail.Jobs.Handlers, stinger.jobs.Registered } {
-///         stinger.jobs.with_worker(.{}) { stinger.http.serve(port)? }
+///         stinger.jobs.with_worker(.{}) { stinger.http.serve(port)? }?
 ///     }
 @inline
 pub fn with_worker<T>(options: WorkerOptions, body: || -> T from { body } fails E) -> T
-    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails E {
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Signals, std.Log, std.tasks.Tasks, Wake }
+    fails { std.sys.IoError, E } {
+    // Linux delivers a signal to any thread that does not block it, and threads inherit what is
+    // blocked. So this comes before the threads of the worker, or one of them would end the process.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
     scope {
         let worker = fork { work(options) }
         defer worker.join_ok()

@@ -10,14 +10,14 @@ fn prepare() needs { sql.Db } fails { sql.Error } {
     for statement in migrations() { let _ = sql.migrate([statement.clone()])? }
 }
 
-fn runs_at_once_and_reports() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails { sql.Error } {
+fn runs_at_once_and_reports() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Signals, std.Log, std.tasks.Tasks, Wake } fails { sql.Error, std.sys.IoError } {
     with_worker(NO_POLL) {
         let id = Work.Jobs.send(letter("ada"), .{})?
         assert Bench.next() == "ada 1"
         // Committed after the worker was told.
         change(id)?
         assert Bench.next() == "bob 1"
-    }
+    }?
     assert sql.scalar<i64>("SELECT count(*) FROM jobs_queue WHERE state = 'completed'", [])? == 2
 }
 
@@ -28,7 +28,7 @@ fn change(id: str) needs { sql.Db, std.sys.Clock, std.sys.Random, Wake } fails {
     } })?
 }
 
-fn runs_so_many_at_once() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails { sql.Error } {
+fn runs_so_many_at_once() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Signals, std.Log, std.tasks.Tasks, Wake } fails { sql.Error, std.sys.IoError } {
     let ids = [Work.Jobs.send(letter("held"), .{})? for _ in 0..5]
     with_worker(.{ workers: 2, poll_ms: 3_600_000 }) {
         let _ = Bench.next()
@@ -37,20 +37,20 @@ fn runs_so_many_at_once() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock,
         assert Bench.notes().len() == 2
         Bench.open()
         for _ in 0..3 { let _ = Bench.next() }
-    }
+    }?
     for id in ids { assert see(id)?.state == .Completed }
 }
 
 /// `body` returns while a job runs.
-fn lets_a_job_finish() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails { sql.Error } {
+fn lets_a_job_finish() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Signals, std.Log, std.tasks.Tasks, Wake } fails { sql.Error, std.sys.IoError } {
     let id = Work.Jobs.send(letter("held"), .{})?
-    with_worker(NO_POLL) { let _ = Bench.next(); Bench.open() }
+    with_worker(NO_POLL) { let _ = Bench.next(); Bench.open() }?
     assert see(id)?.state == .Completed
 }
 
-fn gives_back_what_takes_too_long() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails { sql.Error } {
+fn gives_back_what_takes_too_long() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Signals, std.Log, std.tasks.Tasks, Wake } fails { sql.Error, std.sys.IoError } {
     let id = Work.Jobs.send(letter("held"), .{})?
-    with_worker(.{ poll_ms: 3_600_000, drain_ms: 0 }) { let _ = Bench.next() }
+    with_worker(.{ poll_ms: 3_600_000, drain_ms: 0 }) { let _ = Bench.next() }?
     let seen = see(id)?
     assert (seen.state, seen.retries_used, seen.attempts) == (.Created, 0, 1)
 }
@@ -63,7 +63,7 @@ fn stops_an_attempt_when_its_time_is_up() needs { Registry, Zones, sql.Db, std.s
 
 layer Running = { LocalWake, AllWork }
 
-fn every_worker_behavior() needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { sql.Error, BadJobs } {
+fn every_worker_behavior() needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, std.Log } fails { sql.Error, BadJobs, std.sys.IoError } {
     prepare()?
     provide { NoWake } { assert (try change_and_enqueue(true)) == .Err(.Usage) }
     assert count()? == 0
