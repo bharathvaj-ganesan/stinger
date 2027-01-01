@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
 
 permissions:
   contents: read
@@ -31,13 +31,24 @@ jobs:
         run: |
           scripts/install-blood.sh "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Install what WebAssembly needs
+        run: if [ "$RUNNER_OS" = macOS ]; then brew install llvm lld; else sudo apt-get update && sudo apt-get install -y clang lld; fi
       - name: Fetch the packages in package.lock
         run: blood pkg fetch
       - run: blood check --frozen
       - run: blood lint
       - run: blood test --skip-tag postgres
-      - name: Use a new project
+      - name: Use a new project, in Chrome too
         run: scripts/smoke.sh sqlite
+        env:
+          BROWSER: 1
+          SHOTS: ${{ runner.temp }}/screenshots
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screenshots ${{ matrix.name }}
+          path: ${{ runner.temp }}/screenshots
+          if-no-files-found: ignore
 
   postgres:
     name: PostgreSQL
@@ -60,6 +71,8 @@ jobs:
         run: |
           scripts/install-blood.sh "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Install what WebAssembly needs
+        run: if [ "$RUNNER_OS" = macOS ]; then brew install llvm lld; else sudo apt-get update && sudo apt-get install -y clang lld; fi
       - name: Fetch the packages in package.lock
         run: blood pkg fetch
       - run: blood test --tag postgres
