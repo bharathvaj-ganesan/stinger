@@ -1,0 +1,383 @@
+namespace stinger.passkeys
+
+fn from_hex(text: str) -> str fails { std.Malformed } { encoded(std.enc.hex_decode_vec(text)?) }
+
+/// The ending of a ceremony in a word.
+fn ending<T>(move result: Result<T, Fault>) -> str { match result { .Ok(_) => "ok", .Err(f) => "$f" } }
+
+fn vector_expected(challenge: str, verified: bool) -> Expected fails { std.Malformed } {
+    Expected { challenge: from_hex(challenge)?, origin: "https://example.org", relying_party: "example.org", verified }
+}
+
+fn vector_registration(v: Vector) -> RegistrationResponse fails { std.Malformed } {
+    let id = from_hex(v.credential_id)?
+    RegistrationResponse {
+        id: id.clone(), raw_id: id, kind: "public-key",
+        response: .{ client_data: from_hex(v.create_client)?, attestation: from_hex(v.attestation)? },
+    }
+}
+
+/// The parts of a vector's login, with the key from its registration, whatever its attestation is.
+fn vector_login(v: Vector) -> (LoginResponse, Credential) fails { std.Malformed, Fault, cbor.Error } {
+    let object = std.enc.hex_decode_vec(v.attestation)?
+    let doc = cbor.Doc.parse(object)?
+    let .Some(at) = doc.get_text(doc.root(), object, "authData") else { fail .Malformed }
+    let data = read_authenticator_data(doc.as_bytes(at, object) ?? [])?
+    let .Some(made) = data.credential else { fail .WrongCredential }
+    let id = from_hex(v.credential_id)?
+    assert encoded(made.id) == id
+    let answer = LoginResponse {
+        id: id.clone(), raw_id: id.clone(), kind: "public-key",
+        response: .{ client_data: from_hex(v.get_client)?, authenticator_data: from_hex(v.data)?, signature: from_hex(v.signature)?, user_handle: .Some("dXNlcg") },
+    }
+    (answer, Credential { credential_id: id, public_key: encoded(made.public_key), counter: data.counter, backup_eligible: has_flag(data, BACKUP_ELIGIBLE), user_handle: "dXNlcg" })
+}
+
+test "the vectors of the standard register as far as they ask for no certificates" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let seen: Vec<str> = []
+        for v in vectors() { seen.push("${v.name.split(" ")[0]} ${ending(try verify_registration(vector_registration(v)?, vector_expected(v.create_challenge, false)?))}") }
+        assert seen == [
+            "16.2. ok", "16.3. ok", "16.4. Fault.CrossOrigin", "16.5. Fault.CrossOrigin", "16.6. ok",
+            "16.7. Fault.Attestation", "16.8. Fault.Attestation", "16.9. Fault.Attestation", "16.10. Fault.Attestation",
+            "16.11. Fault.Attestation", "16.12. Fault.Attestation", "16.13. Fault.Attestation", "16.14. Fault.Attestation",
+            "16.15. Fault.Attestation", "16.16. Fault.Attestation",
+        ]
+    }
+}
+
+test "the vectors of the standard log in with the algorithms that are offered" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let seen: Vec<str> = []
+        for v in vectors() {
+            let (answer, credential) = vector_login(v)?
+            seen.push("${v.name.split(" ")[0]} ${ending(try verify_login(answer, vector_expected(v.get_challenge, false)?, credential))}")
+        }
+        assert seen == [
+            "16.2. ok", "16.3. ok", "16.4. Fault.CrossOrigin", "16.5. Fault.CrossOrigin", "16.6. ok", "16.7. ok",
+            "16.8. Fault.Algorithm", "16.9. Fault.Algorithm", "16.10. ok", "16.11. ok", "16.12. Fault.Algorithm",
+            "16.13. ok", "16.14. ok", "16.15. ok", "16.16. ok",
+        ]
+    }
+}
+
+test "the vectors of the standard fail when a person was not verified or anything was changed" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        for v in vectors() {
+            let (answer, credential) = vector_login(v)?
+            let expected = vector_expected(v.get_challenge, false)?
+            if !(try verify_login(answer, expected, credential)).is_ok() { continue }
+            let data = std.enc.hex_decode_vec(v.data)?
+            let strict = ending(try verify_login(answer, vector_expected(v.get_challenge, true)?, credential))
+            assert strict == (if data[32] & USER_VERIFIED == 0 { "Fault.NotVerified" } else { "ok" })
+
+            let signature = std.enc.hex_decode_vec(v.signature)?
+            signature[signature.len() - 1] = signature[signature.len() - 1] ^ 1
+            let forged = answer.clone()
+            forged.response.signature = encoded(signature)
+            assert ending(try verify_login(forged, expected, credential)) == "Fault.BadSignature"
+
+            // The counter is signed.
+            data[36] = data[36] ^ 1
+            let counted = answer.clone()
+            counted.response.authenticator_data = encoded(data)
+            assert ending(try verify_login(counted, expected, credential)) == "Fault.BadSignature"
+        }
+    }
+}
+
+fn expected() -> Expected { Expected { challenge: "Y2hhbGxlbmdl", origin: "https://example.org", relying_party: "example.org" } }
+
+fn registers(d: Device) -> str needs { crypto.Crypto } fails { crypto.Error, std.Malformed } {
+    ending(try verify_registration(d.register("Y2hhbGxlbmdl")?, expected()))
+}
+
+fn logs_in(d: Device) -> str needs { crypto.Crypto } fails { crypto.Error, std.Malformed } {
+    ending(try verify_login(d.log_in("Y2hhbGxlbmdl")?, expected(), d.stored()?))
+}
+
+test "both ceremonies pass with either kind of key" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        for scheme in [Scheme.P256, Scheme.Ed25519] {
+            let d = Device { scheme, flags: 0x1d, counter: 9 }
+            let made = verify_registration(d.register("Y2hhbGxlbmdl")?, expected())?
+            assert made == Registered { credential_id: d.id.clone(), public_key: encoded(d.cose_key()?), counter: 9, backup_eligible: true, backed_up: true }
+            let stored = Credential { counter: 8, backup_eligible: true, ..d.stored()? }
+            assert verify_login(d.log_in("Y2hhbGxlbmdl")?, expected(), stored)? == Used { counter: 9, backed_up: true }
+        }
+        // RSA keys come from the vectors.
+    }
+}
+
+test "an answer made for something else is refused in both ceremonies" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let wrong = [
+            (Device { origin: "https://example.org:8443" }, "Fault.WrongOrigin"),
+            (Device { origin: "http://example.org" }, "Fault.WrongOrigin"),
+            (Device { origin: "https://example.org.evil.example" }, "Fault.WrongOrigin"),
+            (Device { relying_party: "evil.example" }, "Fault.WrongRelyingParty"),
+            (Device { more_client_data: ",\"crossOrigin\":true" }, "Fault.CrossOrigin"),
+            (Device { more_client_data: ",\"topOrigin\":\"https://example.org\"" }, "Fault.CrossOrigin"),
+            (Device { more_client_data: ",\"crossOrigin\":\"no\"" }, "Fault.Malformed"),
+            (Device { more_client_data: ",\"origin\":\"https://example.org\"" }, "Fault.Malformed"),
+            (Device { flags: 0x04 }, "Fault.NotPresent"),
+            (Device { flags: 0x01 }, "Fault.NotVerified"),
+            (Device { flags: 0x15 }, "Fault.BackupFlags"),
+            (Device { more_client_data: ",\"crossOrigin\":false,\"new\":[1,{}]" }, "ok"),
+        ]
+        for (d, fault) in wrong {
+            assert registers(d)? == fault
+            assert logs_in(d)? == fault
+        }
+        let d = Device {}
+        // The challenge of another ceremony, and no challenge at all.
+        for challenge in ["b3RoZXI", "", "Y2hhbGxlbmdl="] {
+            assert ending(try verify_registration(d.register(challenge)?, expected())) == "Fault.WrongChallenge"
+            assert ending(try verify_login(d.log_in(challenge)?, expected(), d.stored()?)) == "Fault.WrongChallenge"
+        }
+        assert ending(try verify_login(d.log_in("")?, Expected { challenge: "", ..expected() }, d.stored()?)) == "Fault.WrongChallenge"
+        // One ceremony's client data does not pass in the other.
+        let swapped = d.register("Y2hhbGxlbmdl")?
+        swapped.response.client_data = d.log_in("Y2hhbGxlbmdl")?.response.client_data
+        assert ending(try verify_registration(swapped, expected())) == "Fault.WrongType"
+    }
+}
+
+/// A registration with the given CBOR as its key.
+fn with_key(hex: str) -> str needs { crypto.Crypto } fails { std.Malformed, crypto.Error } {
+    let d = Device {}
+    let answer = d.register("Y2hhbGxlbmdl")?
+    let data = d.data(0x45, attested(std.enc.base64_decode_vec(d.id, .UrlNoPad)?, std.enc.hex_decode_vec(hex)?))
+    answer.response.attestation = encoded(attestation_object(data, NO_ATTESTATION)?)
+    ending(try verify_registration(answer, expected()))
+}
+
+test "keys that are not what they say are refused when they are registered" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let good = std.enc.hex_str(Device {}.cose_key()?)
+        let x = good[20..84].clone()
+        let y = good[90..154].clone()
+        assert with_key(good)? == "ok"
+        let keys = [
+            // Not a point of the curve, and the point at infinity.
+            ("a5010203262001215820${x}225820${x}", "Fault.BadKey"),
+            ("a5010203262001215820${"00".repeat(32)}225820${"00".repeat(32)}", "Fault.BadKey"),
+            ("a5010203262001215820${"ff".repeat(32)}225820${y}", "Fault.BadKey"),
+            // Another curve, another kind of key, a short coordinate, a compressed point, none at all.
+            ("a5010203262002215820${x}225820${y}", "Fault.BadKey"),
+            ("a5010103262001215820${x}225820${y}", "Fault.BadKey"),
+            ("a501020326200121581f${x[2..].clone()}225820${y}", "Fault.BadKey"),
+            ("a5010203262001215820${x}22f5", "Fault.BadKey"),
+            ("a4010203262001215820$x", "Fault.BadKey"),
+            // ES384, a name that is not a number, no algorithm.
+            ("a501020338222001215820${x}225820${y}", "Fault.Algorithm"),
+            ("a5010203656573323536${"2001"}215820${x}225820${y}", "Fault.Algorithm"),
+            ("a0", "Fault.Algorithm"),
+            // Ed25519 with 31 bytes, and with X25519 as its curve.
+            ("a401010327200621581f${x[2..].clone()}", "Fault.BadKey"),
+            ("a4010103272004215820$x", "Fault.BadKey"),
+            // RSA of 1024 bits, with exponent 3, and with an even modulus.
+            ("a401030339010020588081${"01".repeat(127)}2143010001", "Fault.BadKey"),
+            ("a40103033901002059010081${"01".repeat(255)}214103", "Fault.BadKey"),
+            ("a40103033901002059010081${"02".repeat(255)}2143010001", "Fault.BadKey"),
+            // Twice the same entry, no map, a length that is not known up front, and a bomb.
+            ("a6010203262001215820${x}225820${y}0326", "Fault.Malformed"),
+            ("8401020326", "Fault.Malformed"),
+            ("bf010203262001215820${x}225820${y}ff", "Fault.Malformed"),
+            ("a101${"81".repeat(200)}00", "Fault.Malformed"),
+            ("bbffffffffffffffff", "Fault.Malformed"),
+            ("a1015bffffffffffffffff", "Fault.Malformed"),
+            ("", "Fault.Malformed"),
+            ("${good}00", "Fault.Malformed"),
+        ]
+        for (key, fault) in keys { assert with_key(key)? == fault }
+    }
+}
+
+fn with_attestation(format_and_statement: str) -> str needs { crypto.Crypto } fails { std.Malformed, crypto.Error } {
+    let d = Device {}
+    let answer = d.register("Y2hhbGxlbmdl")?
+    let data = d.data(0x45, attested(std.enc.base64_decode_vec(d.id, .UrlNoPad)?, d.cose_key()?))
+    let own = std.enc.hex_str(d.sign(signed_bytes(data, d.client_data("webauthn.create", "Y2hhbGxlbmdl")))?)
+    let statement = format_and_statement.replace("OWN", "58${std.enc.hex_str([(own.len() / 2).to_u8()])}$own")
+    answer.response.attestation = encoded(attestation_object(data, statement)?)
+    ending(try verify_registration(answer, expected()))
+}
+
+test "an attestation is empty or signed by the new key itself" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let none = "63666d74646e6f6e656761747453746d74"
+        let packed = "63666d74667061636b65646761747453746d74"
+        for (object, fault) in [
+            ("${none}a0", "ok"),
+            ("${none}a163616c6726", "Fault.Attestation"),
+            ("${none}f6", "Fault.Malformed"),
+            ("${packed}a263616c672663736967OWN", "ok"),
+            ("${packed}a263616c672763736967OWN", "Fault.Attestation"),
+            ("${packed}a263616c6726637369674830060201010201${"01"}", "Fault.BadSignature"),
+            ("${packed}a263616c67266373696740", "Fault.Malformed"),
+            ("${packed}a0", "Fault.Attestation"),
+            ("${packed}a363616c672663736967OWN${"637835638140"}", "Fault.Attestation"),
+            // "fido-u2f", and a format that is not text.
+            ("63666d74686669646f2d7532666761747453746d74a0", "Fault.Attestation"),
+            ("63666d74006761747453746d74a0", "Fault.Attestation"),
+            // No statement, only twice a format.
+            ("63666d74646e6f6e6563666d74646e6f6e65", "Fault.Malformed"),
+        ] { assert with_attestation(object)? == fault }
+    }
+}
+
+test "what surrounds a credential must fit" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let d = Device {}
+        let id = std.enc.base64_decode_vec(d.id, .UrlNoPad)?
+        let key = d.cose_key()?
+        let extra = [(0x45u8, "", "ok"), (0xc5, "a0", "ok"), (0xc5, "a16b6372656450726f74656374${"02"}", "ok"),
+            (0xc5, "", "Fault.Malformed"), (0x45, "a0", "Fault.Malformed"), (0xc5, "00", "Fault.Malformed"), (0xc5, "a0a0", "Fault.Malformed")]
+        for (flags, hex, fault) in extra {
+            let tail = attested(id, key)
+            tail.push_bytes(std.enc.hex_decode_vec(hex)?)
+            let answer = d.register("Y2hhbGxlbmdl")?
+            answer.response.attestation = encoded(attestation_object(d.data(flags, tail), NO_ATTESTATION)?)
+            assert ending(try verify_registration(answer, expected())) == fault
+        }
+        let answer = d.register("Y2hhbGxlbmdl")?
+        answer.response.attestation = encoded(attestation_object(d.data(0x05, []), NO_ATTESTATION)?)
+        assert ending(try verify_registration(answer, expected())) == "Fault.WrongCredential"
+        for size in [0u64, 1024] {
+            answer.response.attestation = encoded(attestation_object(d.data(0x45, attested(Vec.filled<u8>(size, 1), key)), NO_ATTESTATION)?)
+            assert ending(try verify_registration(answer, expected())) == "Fault.WrongCredential"
+        }
+        // The ids outside and inside must be the same, in the same spelling.
+        for (name, raw, kind, fault) in [
+            ("b3RoZXI", d.id.clone(), "public-key", "Fault.WrongCredential"), (d.id.clone(), "b3RoZXI", "public-key", "Fault.WrongCredential"),
+            ("${d.id}==", "${d.id}==", "public-key", "Fault.WrongCredential"), (d.id.clone(), d.id.clone(), "password", "Fault.WrongType"),
+        ] {
+            let named = RegistrationResponse { id: name.clone(), raw_id: raw.clone(), kind: kind.clone(), ..d.register("Y2hhbGxlbmdl")? }
+            assert ending(try verify_registration(named, expected())) == fault
+            let login = LoginResponse { id: name.clone(), raw_id: raw.clone(), kind: kind.clone(), ..d.log_in("Y2hhbGxlbmdl")? }
+            assert ending(try verify_login(login, expected(), d.stored()?)) == fault
+        }
+    }
+}
+
+test "a login must come from the stored credential and its account" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let d = Device {}
+        assert logs_in(d)? == "ok"
+        let answer = d.log_in("Y2hhbGxlbmdl")?
+        assert ending(try verify_login(answer, expected(), Credential { public_key: Device { seed: 8 }.stored()?.public_key, ..d.stored()? })) == "Fault.BadSignature"
+        assert ending(try verify_login(answer, expected(), Credential { public_key: Device { scheme: .Ed25519 }.stored()?.public_key, ..d.stored()? })) == "Fault.BadSignature"
+        assert ending(try verify_login(answer, expected(), Credential { public_key: "AA", ..d.stored()? })) == "Fault.Algorithm"
+        assert ending(try verify_login(answer, expected(), Credential { backup_eligible: true, ..d.stored()? })) == "Fault.BackupFlags"
+        assert logs_in(Device { flags: 0x0d })? == "Fault.BackupFlags"
+        assert logs_in(Device { user_handle: "b3RoZXI" })? == "Fault.WrongUser"
+        let anonymous = answer.clone()
+        anonymous.response.user_handle = .None
+        assert ending(try verify_login(anonymous, expected(), d.stored()?)) == "Fault.WrongUser"
+    }
+}
+
+test "the counter has to rise once there is one" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        for (stored, sent, fault) in [
+            (0u32, 0u32, "ok"), (0, 1, "ok"), (4, 5, "ok"), (4, 0xffff_ffff, "ok"),
+            (4, 4, "Fault.Counter"), (4, 3, "Fault.Counter"), (4, 0, "Fault.Counter"), (0xffff_ffff, 0, "Fault.Counter"),
+        ] {
+            let d = Device { counter: sent }
+            assert ending(try verify_login(d.log_in("Y2hhbGxlbmdl")?, expected(), Credential { counter: stored, ..d.stored()? })) == fault
+        }
+    }
+}
+
+test "a signature has one spelling in DER" {
+    let low = "01".repeat(32)
+    let high = "80${"01".repeat(31)}"
+    for (hex, fits) in [
+        ("30440220${low}0220$low", true),
+        ("30460221${"00"}${high}0221${"00"}$high", true),
+        ("3006020101020101", true),
+        // Negative, a needless zero, too long a number, an empty one, and zeros only.
+        ("30440220${high}0220$low", false),
+        ("300702020001${"020101"}", false),
+        ("30460222${"0101"}${low}0220$low", false),
+        ("3005${"0200"}020101", false),
+        // The length says less or more than there is, or takes a byte too many itself.
+        ("3005020101020101", false),
+        ("3007020101020101", false),
+        ("300602010102010100", false),
+        ("308106020101020101", false),
+        ("30060201010281${"01"}", false),
+        // A third number, one number, other tags, nothing.
+        ("3009020101020101020101", false),
+        ("3003020101", false),
+        ("3106020101020101", false),
+        ("3006030101020101", false),
+        ("30060201010201", false),
+        ("30", false),
+        ("", false),
+    ] { assert (try p256_signature(std.enc.hex_decode_vec(hex)?)).is_ok() == fits }
+    let padded = p256_signature(std.enc.hex_decode_vec("3006020101020102")?)?.to_bytes()
+    assert padded[31] == 1 && padded[63] == 2 && padded[30] == 0 && padded[0] == 0
+}
+
+test "what is too long is refused before it is read" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let d = Device { more_client_data: ",\"pad\":\"${"x".repeat(5000)}\"" }
+        assert registers(d)? == "Fault.Malformed"
+        assert logs_in(d)? == "Fault.Malformed"
+        assert (try challenge_of("A".repeat(1_000_000))) is .Err(.Malformed)
+        let long = encoded(Vec.filled<u8>(20_000, 0))
+        let made = Device {}.register("Y2hhbGxlbmdl")?
+        made.response.attestation = long.clone()
+        assert ending(try verify_registration(made, expected())) == "Fault.Malformed"
+        for part in 0..2 {
+            let answer = Device {}.log_in("Y2hhbGxlbmdl")?
+            if part == 0 { answer.response.authenticator_data = long.clone() } else { answer.response.signature = long.clone() }
+            assert ending(try verify_login(answer, expected(), Device {}.stored()?)) == "Fault.Malformed"
+        }
+    }
+}
+
+/// Cuts `text` at every byte and changes every byte, and gives each result to `check`.
+fn damage(text: str, check: (str) -> bool) -> bool fails { std.Malformed } {
+    let bytes = std.enc.base64_decode_vec(text, .UrlNoPad)?
+    let held = true
+    for i in 0..bytes.len() {
+        if !check(encoded(bytes[0..i])) { held = false }
+        for change in [0x01u8, 0x80, 0xff] {
+            let changed = bytes.clone()
+            changed[i] = changed[i] ^ change
+            if !check(encoded(changed)) { held = false }
+        }
+    }
+    held
+}
+
+test "no damaged login passes, and none stops the program" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        for scheme in [Scheme.P256, Scheme.Ed25519] {
+            let d = Device { scheme, counter: 3 }
+            let answer = d.log_in("Y2hhbGxlbmdl")?
+            let stored = d.stored()?
+            assert (try verify_login(answer, expected(), stored)).is_ok()
+            assert damage(answer.response.client_data, { x => !(try verify_login(LoginResponse { response: .{ client_data: x.clone(), ..answer.response.clone() }, ..answer.clone() }, expected(), stored)).is_ok() })?
+            assert damage(answer.response.authenticator_data, { x => !(try verify_login(LoginResponse { response: .{ authenticator_data: x.clone(), ..answer.response.clone() }, ..answer.clone() }, expected(), stored)).is_ok() })?
+            assert damage(answer.response.signature, { x => !(try verify_login(LoginResponse { response: .{ signature: x.clone(), ..answer.response.clone() }, ..answer.clone() }, expected(), stored)).is_ok() })?
+        }
+    }
+}
+
+test "no damaged registration stops the program, and none that is cut passes" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        for v in [vectors()[0].clone(), vectors()[1].clone(), vectors()[13].clone()] {
+            let answer = vector_registration(v)?
+            let want = vector_expected(v.create_challenge, false)?
+            let whole = answer.response.attestation.len()
+            assert damage(answer.response.attestation, { x =>
+                let passed = (try verify_registration(RegistrationResponse { response: .{ attestation: x.clone(), ..answer.response.clone() }, ..answer.clone() }, want)).is_ok()
+                x.len() == whole || !passed
+            })?
+        }
+    }
+}

@@ -1,0 +1,329 @@
+/// The whole package over HTTP, against a device in software. Each behavior runs on both
+/// databases.
+namespace stinger.passkeys
+
+@derive(http.Api)
+service TestApi {
+    @http.mount(path: "/passkeys")
+    fn passkeys(mut r: http.At<Passkeys.Http.Routes>) -> http.Response
+    @http.mount(path: "/passkeys/ceremony")
+    fn ceremonies(mut r: http.At<Ceremonies.Http.Routes>) -> http.Response
+}
+
+layer TestApi.Live: TestApi needs { Passkeys, Ceremonies } {
+    fn passkeys(mut r: http.At<Passkeys.Http.Routes>) -> http.Response { Passkeys.Http.handle(mut r) }
+    fn ceremonies(mut r: http.At<Ceremonies.Http.Routes>) -> http.Response { Ceremonies.Http.handle(mut r) }
+}
+
+fn test_rules() -> Vec<stinger.http.Rule> {
+    let rules = stinger.http.rules("/passkeys", Passkeys.Http.contract(), Passkeys.access())
+    rules.append_cloned(stinger.http.rules("/passkeys/ceremony", Ceremonies.Http.contract(), Ceremonies.access()))
+    rules
+}
+
+/// Knows everyone but "gone", whose passkeys are still there.
+layer SignIn.Test: SignIn {
+    fn account_name(account_id: str) -> Option<str> fails { http.Answered } { if account_id == "gone" { .None } else { .Some("$account_id@example.org") } }
+    fn start(account_id: str, req: http.Request) -> Option<http.Response> fails { http.Answered } {
+        if account_id == "gone" || req.header("Host") is .None { return .None }
+        .Some(http.Response.json<str>(200, account_id).with_added_header("Set-Cookie", "session=$account_id; Path=/"))
+    }
+}
+
+/// Every call gives other bytes, and every run the same ones.
+layer CountingRandom: std.sys.Random {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out = std.crypto.sha256("random ${calls.fetch_add(1, .AcqRel)}").to_vec()
+        out.truncate(n)
+        out
+    }
+}
+
+fn site() -> RelyingParty { RelyingParty { id: "example.org", name: "Example", origin: "https://example.org" } }
+
+fn callers() -> Vec<(std.Redacted<str>, stinger.http.Caller)> { [(std.Redacted.new(id.clone()), stinger.http.Caller { id: id.clone() }) for id in ["ada", "bob", "gone"]] }
+
+/// Everything above the database.
+layer App = { stinger.http.Current.Live, SignIn.Test, CountingRandom, std.Log.Null }
+
+fn send(method: http.Method, path: str, account: str = "", body: str = "") -> http.Response needs { http.App } {
+    http.call(method, "/passkeys$path", if account == "" { "" } else { "Authorization: Bearer $account" }, body)
+}
+fn text_of(res: http.Response) -> str { match res.body { .Text(t) => t.clone(), _ => "" } }
+fn said(res: http.Response) -> str { "${res.status} ${(std.json.decode<stinger.http.Problem>(text_of(res)) ?? stinger.http.Problem { status: 0, code: "", title: "" }).code}" }
+
+fn device(account: str, seed: u8, id: str) -> Device { Device { seed, id: encoded(std.bytes.of_str(id)), user_handle: user_handle(account), counter: 1 } }
+
+fn registration_challenge(account: str) -> str needs { http.App } fails { std.json.Bad } {
+    std.json.decode<CreationOptions>(text_of(send(.Post, "/ceremony/register/begin", account)))?.challenge
+}
+fn login_challenge() -> str needs { http.App } fails { std.json.Bad } {
+    std.json.decode<RequestOptions>(text_of(send(.Post, "/ceremony/login/begin")))?.challenge
+}
+fn finish_register(account: str, move response: RegistrationResponse, name: Option<str> = .None) -> http.Response needs { http.App } {
+    send(.Post, "/ceremony/register/finish", account, std.json.encode(NewPasskey { response: move response, name: name.clone() }))
+}
+fn finish_log_in(answer: LoginResponse) -> http.Response needs { http.App } { send(.Post, "/ceremony/login/finish", "", std.json.encode(answer)) }
+
+/// Adds the device's passkey to the account.
+fn add(account: str, d: Device) -> Passkey needs { http.App, crypto.Crypto } fails { std.json.Bad, crypto.Error, std.Malformed } {
+    let res = finish_register(account, d.register(registration_challenge(account)?)?)
+    assert res.status == 201
+    std.json.decode<Passkey>(text_of(res))?
+}
+fn log_in(d: Device) -> str needs { http.App, crypto.Crypto } fails { std.json.Bad, crypto.Error } { said(finish_log_in(d.log_in(login_challenge()?)?)) }
+fn list(account: str) -> Vec<Passkey> needs { http.App } fails { std.json.Bad } { std.json.decode<Vec<Passkey>>(text_of(send(.Get, "", account)))? }
+
+fn registers_and_logs_in() needs { http.App, sql.Db, crypto.Crypto, std.sys.Clock.TestControl } fails { std.json.Bad, crypto.Error, std.Malformed, sql.Error } {
+    let begun = text_of(send(.Post, "/ceremony/register/begin", "ada"))
+    let options = std.json.decode<CreationOptions>(begun)?
+    assert options.rp.id == "example.org" && options.rp.name == "Example"
+    assert options.user.name == "ada@example.org" && !options.user.id.contains("ada")
+    assert std.enc.base64_decode_vec(options.challenge, .UrlNoPad)?.len() == 32
+    for part in ["\"alg\":-8", "\"alg\":-7", "\"alg\":-257", "\"residentKey\":\"required\"", "\"userVerification\":\"required\"", "\"authenticatorAttachment\":\"platform\"", "\"attestation\":\"none\"", "\"excludeCredentials\":[]"] {
+        assert begun.contains(part)
+    }
+
+    let d = device("ada", 1, "ada-one")
+    d.transports = ["internal", "hybrid", "made,up", "internal"]
+    let res = finish_register("ada", d.register(options.challenge)?)
+    assert res.status == 201
+    let made = std.json.decode<Passkey>(text_of(res))?
+    assert made == Passkey { id: made.id.clone(), name: "This device", kind: .Device, label: "Device-bound passkey", backed_up: false, can_delete: false, created_at: "1970-01-01T00:00:00Z", last_used_at: .None }
+    assert !text_of(res).contains(d.id)
+    // The next registration leaves this device out.
+    let again = std.json.decode<CreationOptions>(text_of(send(.Post, "/ceremony/register/begin", "ada")))?
+    assert again.exclude.len() == 1 && again.exclude[0].id == d.id && again.exclude[0].transports == ["hybrid", "internal"]
+    assert again.user.id == options.user.id
+
+    std.sys.Clock.Test.advance(std.time.seconds(60))
+    d.counter = 2
+    let answer = finish_log_in(d.log_in(login_challenge()?)?)
+    assert answer.status == 200 && text_of(answer) == "\"ada\""
+    assert answer.header("Set-Cookie") == .Some("session=ada; Path=/")
+    let row = sql"SELECT * FROM passkeys_credentials".query_one<Row>()?
+    assert row.counter == 2 && row.last_used_at == .Some(60_000)
+    assert list("ada")?[0].last_used_at == .Some("1970-01-01T00:01:00Z")
+}
+
+fn challenges_work_once_and_only_for_their_purpose() needs { http.App, sql.Db, crypto.Crypto, std.sys.Clock.TestControl } fails { std.json.Bad, crypto.Error, std.Malformed, sql.Error } {
+    let d = device("ada", 1, "ada-one")
+    let first = d.register(registration_challenge("ada")?)?
+    assert finish_register("ada", first.clone()).status == 201
+    assert said(finish_register("ada", first)) == "400 challenge_expired"
+
+    // An answer that fails uses the challenge up as well.
+    let challenge = login_challenge()?
+    let wrong = Device { seed: 9, ..d.clone() }
+    d.counter = 2
+    assert said(finish_log_in(wrong.log_in(challenge)?)) == "401 passkey_refused"
+    assert said(finish_log_in(d.log_in(challenge)?)) == "400 challenge_expired"
+
+    // For a login and not for a registration, for one account and not for another, and the other way round.
+    assert said(finish_register("ada", device("ada", 2, "ada-two").register(login_challenge()?)?)) == "400 challenge_expired"
+    assert said(finish_log_in(d.log_in(registration_challenge("ada")?)?)) == "400 challenge_expired"
+    assert said(finish_register("bob", device("bob", 2, "bob-one").register(registration_challenge("ada")?)?)) == "400 challenge_expired"
+    assert said(finish_log_in(d.log_in(encoded(Vec.filled<u8>(32, 0)))?)) == "400 challenge_expired"
+
+    // The last moment, and the one after.
+    let in_time = login_challenge()?
+    std.sys.Clock.Test.advance(std.time.millis(299_999))
+    assert finish_log_in(d.log_in(in_time)?).status == 200
+    let late = login_challenge()?
+    std.sys.Clock.Test.advance(std.time.millis(300_000))
+    d.counter = 3
+    assert said(finish_log_in(d.log_in(late)?)) == "400 challenge_expired"
+    assert log_in(d)? == "200 "
+
+    // What nobody answered goes away when the next one is made.
+    for _ in 0..3 { let _ = login_challenge()? }
+    std.sys.Clock.Test.advance(std.time.seconds(300))
+    let _ = login_challenge()?
+    assert sql"SELECT count(*) FROM passkeys_challenges".scalar<i64>()? == 1
+}
+
+fn refusals_of_a_login_look_alike() needs { http.App, sql.Db, crypto.Crypto } fails { std.json.Bad, crypto.Error, std.Malformed, sql.Error } {
+    let d = device("ada", 1, "ada-one")
+    let _ = add("ada", d)?
+    let gone = device("gone", 3, "gone-one")
+    // An account that went away after it made a passkey.
+    let _ = sql"""
+        INSERT INTO passkeys_credentials (id, account_id, credential_id, public_key, counter, backup_eligible, backed_up, transports, name, created_at)
+        VALUES ('g', 'gone', ${gone.id}, ${encoded(gone.cose_key()?)}, 0, ${false}, ${false}, '', 'x', 0)
+        """.exec()?
+    let answers: Vec<str> = []
+    for wrong in [
+        device("ada", 1, "nobody"), Device { seed: 2, ..d.clone() }, Device { counter: 1, ..d.clone() }, Device { counter: 2, origin: "https://evil.example", ..d.clone() },
+        Device { counter: 2, flags: 0x01, ..d.clone() }, Device { counter: 2, user_handle: user_handle("bob"), ..d.clone() }, gone.clone(),
+    ] {
+        let res = finish_log_in(wrong.log_in(login_challenge()?)?)
+        assert res.status == 401 && res.header("Set-Cookie") is .None
+        let p = std.json.decode<stinger.http.Problem>(text_of(res))?
+        p.request_id = ""
+        answers.push(std.json.encode(p))
+    }
+    assert answers.all({ a => a == answers[0] && a.contains("passkey_refused") })
+    // Beginning says nothing either: it takes no name, and lists nothing.
+    assert text_of(send(.Post, "/ceremony/login/begin")).contains("\"allowCredentials\":[]")
+    for body in ["", "{}", "[]", "{\"id\":{}}", "{\"id\":\"x\",\"rawId\":\"x\",\"type\":\"public-key\",\"response\":{}}"] {
+        assert send(.Post, "/ceremony/login/finish", "", body).status == 422
+    }
+    let odd = d.log_in(login_challenge()?)?
+    odd.response.client_data = "!!!"
+    assert said(finish_log_in(odd)) == "401 passkey_refused"
+    assert said(send(.Post, "/ceremony/login/finish", "", "{\"id\":\"${"x".repeat(70_000)}\"}")) == "413 content_too_large"
+    d.counter = 2
+    assert log_in(d)? == "200 "
+}
+
+fn manages_only_their_own() needs { http.App, sql.Db, crypto.Crypto, std.sys.Clock.TestControl } fails { std.json.Bad, crypto.Error, std.Malformed, sql.Error } {
+    for (method, path, body) in [
+        (http.Method.Get, "", ""), (.Patch, "/x", "{\"name\":\"x\"}"), (.Delete, "/x", ""),
+        (.Post, "/ceremony/register/begin", ""), (.Post, "/ceremony/register/finish", "{}"),
+    ] {
+        assert said(send(method, path, "", body)) == "401 unauthenticated"
+    }
+    let key = device("ada", 1, "ada-key")
+    key.transports = ["usb", "nfc"]
+    key.attachment = "cross-platform"
+    let first = add("ada", key)?
+    assert first.kind is .SecurityKey && first.label == "Security key (USB, NFC)" && first.name == "Security key (USB)"
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    let phone = device("ada", 2, "ada-phone")
+    phone.flags = 0x1d
+    let second = std.json.decode<Passkey>(text_of(finish_register("ada", phone.register(registration_challenge("ada")?)?, .Some("  Téléphone "))))?
+    assert second.name == "Téléphone" && second.kind is .Synced && second.backed_up && second.can_delete
+    // Whether a copy exists may change, and is stored with each login.
+    phone.flags = 0x0d
+    phone.counter = 2
+    assert log_in(phone)? == "200 "
+    assert [p.name.clone() for p in list("ada")?] == ["Téléphone", "Security key (USB)"]
+    assert !list("ada")?[0].backed_up
+    assert list("bob")?.is_empty()
+
+    // The same credential again, by its owner and by someone else.
+    assert said(finish_register("ada", key.register(registration_challenge("ada")?)?)) == "409 already_registered"
+    assert said(finish_register("bob", key.register(registration_challenge("bob")?)?)) == "409 already_registered"
+
+    assert said(send(.Patch, "/${first.id}", "bob", "{\"name\":\"Mine\"}")) == "404 not_found"
+    assert said(send(.Delete, "/${first.id}", "bob")) == "404 not_found"
+    for name in ["", "  ", "x".repeat(101)] {
+        assert said(send(.Patch, "/${first.id}", "ada", "{\"name\":\"$name\"}")) == "422 validation_failed"
+        assert said(finish_register("ada", device("ada", 3, "ada-3").register(registration_challenge("ada")?)?, .Some(name.clone()))) == "422 validation_failed"
+    }
+    let renamed = std.json.decode<Passkey>(text_of(send(.Patch, "/${first.id}", "ada", "{\"name\":\" ${"é".repeat(100)}\"}")))?
+    assert renamed == Passkey { name: "é".repeat(100), can_delete: true, ..first.clone() }
+
+    assert send(.Delete, "/${first.id}", "ada").status == 204
+    assert said(send(.Delete, "/${first.id}", "ada")) == "404 not_found"
+    assert said(send(.Delete, "/${second.id}", "ada")) == "409 last_passkey"
+    assert !list("ada")?[0].can_delete
+    key.counter = 5
+    assert log_in(key)? == "401 passkey_refused"
+
+    let _ = registration_challenge("ada")?
+    let _ = add("bob", device("bob", 4, "bob-one"))?
+    remove_account("ada")?
+    assert list("ada")?.is_empty() && list("bob")?.len() == 1
+    assert sql"SELECT count(*) FROM passkeys_challenges WHERE account_id = 'ada'".scalar<i64>()? == 0
+}
+
+fn an_account_has_room_for_a_hundred() needs { http.App, sql.Db, crypto.Crypto } fails { std.json.Bad, crypto.Error, std.Malformed, sql.Error } {
+    let open = registration_challenge("ada")?
+    for i in 0..100 {
+        let _ = sql"""
+            INSERT INTO passkeys_credentials (id, account_id, credential_id, public_key, counter, backup_eligible, backed_up, transports, name, created_at)
+            VALUES (${"id$i"}, 'ada', ${"c$i"}, '', 0, ${false}, ${false}, '', 'x', 0)
+            """.exec()?
+    }
+    assert said(send(.Post, "/ceremony/register/begin", "ada")) == "409 too_many_passkeys"
+    assert said(finish_register("ada", device("ada", 1, "ada-one").register(open)?)) == "409 too_many_passkeys"
+    assert said(send(.Post, "/ceremony/register/begin", "gone")) == "404 not_found"
+}
+
+/// Gives each behavior empty tables and a clock at 0.
+fn every_behavior() needs { http.App, sql.Db, crypto.Crypto, std.sys.Clock.TestControl } fails { std.json.Bad, crypto.Error, std.Malformed, sql.Error } {
+    for i in 0..5 {
+        std.sys.Clock.Test.reset()
+        let _ = sql"DELETE FROM passkeys_credentials".exec()?
+        let _ = sql"DELETE FROM passkeys_challenges".exec()?
+        match i {
+            0 => registers_and_logs_in()?,
+            1 => challenges_work_once_and_only_for_their_purpose()?,
+            2 => refusals_of_a_login_look_alike()?,
+            3 => manages_only_their_own()?,
+            _ => an_account_has_room_for_a_hundred()?,
+        }
+    }
+}
+
+test "the tables pass the review that stinger.db gives every migration" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } { assert stinger.db.migrate(tables())? == [1] }
+}
+
+test "a relying party is a site on its own domain" {
+    let plain = RelyingParty.new("App", "https://app.example.org")?
+    assert plain.id == "app.example.org" && plain.origin == "https://app.example.org" && !plain.security_keys
+    assert RelyingParty.new("App", "https://app.example.org:8443", .Some("example.org"))?.id == "example.org"
+    assert RelyingParty.new("App", "http://localhost:3000")?.id == "localhost"
+    assert RelyingParty.new("App", "http://app.localhost")?.id == "app.localhost"
+    for origin in ["", "app.example.org", "http://app.example.org", "https://app.example.org/", "https://app.example.org/login", "https://App.example.org", "https://app.example.org:443",
+        "https://me@app.example.org", "https://127.0.0.1", "http://127.0.0.1:8080", "https://[::1]", "ftp://localhost", "file:///tmp"] {
+        assert (try RelyingParty.new("App", origin)) is .Err(_)
+    }
+    for id in ["", "other.example", "pp.example.org", "www.app.example.org", "app.example.org:443", "https://app.example.org"] {
+        assert (try RelyingParty.new("App", "https://app.example.org", .Some(id.clone()))) is .Err(_)
+    }
+}
+
+test "the script has an address of its own and is not inline" {
+    assert script_url("/api/passkeys/ceremony").starts_with("/api/passkeys/ceremony/script.js?v=")
+    provide { std.sys.Clock.Test, App, sql.sqlite.Memory, crypto.Disabled, stinger.http.Auth.Nobody } {
+        provide { Ceremonies.Sql(RelyingParty { security_keys: true, ..site() }), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } {
+            let res = http.call(.Get, script_url("/passkeys/ceremony"))
+            assert res.status == 200 && res.content_type == "text/javascript; charset=utf-8" && text_of(res) == SCRIPT
+            assert (res.header("Cache-Control") ?? "").contains("immutable")
+        }
+    }
+}
+
+layer NoRandom: std.sys.Random { fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } } }
+
+test "without randomness or a database there is an error and no challenge" {
+    provide { std.sys.Clock.Test, stinger.http.Current.Live, SignIn.Test, std.Log.Null, std.sys.Random.Live, sql.sqlite.Memory, crypto.Disabled, stinger.http.Auth.Nobody } {
+        provide { NoRandom, Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } {
+            // It is asked for before the database, which has no tables here.
+            assert said(send(.Post, "/ceremony/login/begin")) == "503 no_randomness"
+        }
+    }
+    // No migration ran here.
+    provide { std.sys.Clock.Test, App, sql.sqlite.Memory, crypto.Disabled, stinger.http.Auth.Nobody } {
+        provide { Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } {
+            assert said(send(.Post, "/ceremony/login/begin")) == "500 internal_server_error"
+        }
+    }
+}
+
+fn tables() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "passkeys", up: schema_1() }] }
+
+test "passkeys on sqlite" {
+    provide { std.sys.Clock.Test, App, sql.sqlite.Memory, crypto.awslc.Sys, crypto.awslc.Live, stinger.db.TestDb(tables()), stinger.http.Auth.Tokens(callers()) } {
+        provide { Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } { every_behavior()? }
+    }
+}
+
+fn server_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
+}
+
+@tag("postgres")
+test "passkeys on postgres" {
+    provide { std.sys.Host, tls.Disabled, crypto.awslc.Sys, crypto.awslc.Live } {
+        let pool = sql.pg.Pool.open_url(server_url())?
+        defer pool.close()
+        provide { std.sys.Clock.Test, App, sql.pg.Pooled(pool), stinger.db.TestDb(tables()), stinger.http.Auth.Tokens(callers()) } {
+            provide { Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } { every_behavior()? }
+        }
+    }
+}
