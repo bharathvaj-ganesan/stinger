@@ -1,0 +1,96 @@
+/// `multipart/form-data` (RFC 7578), which Blood's `http` package does not parse. The parts are
+/// positions in the body, so nothing is copied.
+namespace stinger.files
+
+priv const MAX_PARTS: u64 = 100
+priv const MAX_PART_HEADERS: u64 = 8192
+
+/// One field of a form. Its bytes are `body[from..to]`.
+@derive(Eq, Show)
+priv struct Part { name: str, file_name: Option<str> = .None, content_type: str = "", r#from: u64, to: u64 }
+
+@derive(Eq, Show)
+priv struct BadForm { reason: str }
+
+priv fn parse_form(content_type: str, body: [u8]) -> Vec<Part> fails { BadForm } {
+    let .Some(boundary) = boundary_of(content_type) else { fail BadForm { reason: "must be multipart/form-data with a boundary" } }
+    let mark = "\r\n--$boundary"
+    let end = body.len()
+    // The first boundary may be at the very start, without a line break before it.
+    let at = if std.bytes.starts_with(body, mark[2..]) { mark.len() - 2 } else { std.num.min(end, std.bytes.find(body, 0, end, mark) + mark.len()) }
+    let parts: Vec<Part> = []
+    while true {
+        if at + 2 <= end && body[at] == '-' && body[at + 1] == '-' { return parts }
+        // Spaces may follow a boundary.
+        while at < end && (body[at] == ' ' || body[at] == '\t') { at += 1 }
+        if at + 2 > end || body[at] != '\r' || body[at + 1] != '\n' { fail BadForm { reason: "ends before its last boundary" } }
+        if parts.len() == MAX_PARTS { fail BadForm { reason: "has more than $MAX_PARTS fields" } }
+        // A part without headers starts with the empty line right away, so the search includes this one.
+        let limit = std.num.min(end, at + MAX_PART_HEADERS)
+        let blank = std.bytes.find(body, at, limit, "\r\n\r\n")
+        if blank == limit { fail BadForm { reason: "has a field without an end to its headers" } }
+        let part = read_headers(body[std.num.min(at + 2, blank)..blank])?
+        part.r#from = blank + 4
+        // The data may be empty, and then the line break before the boundary is that of the empty line.
+        part.to = std.bytes.find(body, blank + 2, end, mark)
+        if part.to == end { fail BadForm { reason: "ends before its last boundary" } }
+        at = part.to + mark.len()
+        part.to = std.num.max(part.to, part.r#from)
+        parts.push(part)
+    }
+    parts
+}
+
+priv fn read_headers(headers: [u8]) -> Part fails { BadForm } {
+    let text = std.bytes.to_str(headers) catch { _ => fail BadForm { reason: "has a file name that is not UTF-8" } }
+    let part = Part { name: "", r#from: 0, to: 0 }
+    for line in std.text.split_views(text, "\r\n") {
+        let colon = (try std.text.find(line, ":")).ok() ?? 0
+        let value = std.text.trim_view(line[std.num.min(colon + 1, line.len())..]).to_owned()
+        if line[..colon].clone().eq_ignore_ascii_case("content-type") { part.content_type = value }
+        else if line[..colon].clone().eq_ignore_ascii_case("content-disposition") {
+            part.name = parameter(value, "name") ?? ""
+            part.file_name = parameter(value, "filename")
+        }
+    }
+    if part.name == "" { fail BadForm { reason: "has a field without a name" } }
+    part
+}
+
+priv fn boundary_of(content_type: str) -> Option<str> {
+    let kind = content_type[..(try std.text.find(content_type, ";")).ok() ?? content_type.len()].clone()
+    if !kind.trim().eq_ignore_ascii_case("multipart/form-data") { return .None }
+    let .Some(boundary) = parameter(content_type, "boundary") else { return .None }
+    if boundary == "" || boundary.len() > 70 { .None } else { .Some(boundary) }
+}
+
+/// `name=value` or `name="value"` after a semicolon. Browsers write `"` in a file name as `%22`, and
+/// older programs as `\"`. Another backslash stays one, so that a name with it is refused.
+priv fn parameter(header: str, name: str) -> Option<str> {
+    let at = 0u64
+    while true {
+        // To the next semicolon that is not in quotes.
+        let quoted = false
+        while at < header.len() && (quoted || header.byte(at) != ';') {
+            if quoted && header.byte(at) == '\\' { at += 1 } else if header.byte(at) == '"' { quoted = !quoted }
+            at += 1
+        }
+        if at >= header.len() { return .None }
+        at += 1
+        while at < header.len() && header.byte(at) == ' ' { at += 1 }
+        let start = at
+        while at < header.len() && header.byte(at) != '=' && header.byte(at) != ';' { at += 1 }
+        if at >= header.len() || header.byte(at) != '=' || !header[start..at].clone().eq_ignore_ascii_case(name) { continue }
+        at += 1
+        if at >= header.len() || header.byte(at) != '"' {
+            let end = std.bytes.find_byte(header, at, header.len(), ';')
+            return .Some(header[at..end].clone().trim())
+        }
+        let from = at + 1
+        at = from
+        while at < header.len() && header.byte(at) != '"' { at += if header.byte(at) == '\\' { 2 } else { 1 } }
+        if at >= header.len() { return .None }
+        return .Some(header[from..at].clone().replace("\\\"", "\"").replace("%22", "\""))
+    }
+    .None
+}

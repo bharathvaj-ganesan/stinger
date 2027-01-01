@@ -1,0 +1,80 @@
+/// What a server needs for long bodies in both directions. Nothing here knows about files: it lives in
+/// this package only until `stinger.http` has it. See the README.
+namespace stinger.files
+
+/// Bodies that a handler started and the server sends piece by piece. The handler answers a
+/// response whose body is `SizedEmpty`, and the server asks for the bytes as the client takes them.
+/// A server that does not know this service answers 500 instead, as Blood does for such a body.
+pub shareable service Streams {
+    /// Gives the body started by the handler that just ran on this thread the name `request`, by
+    /// which the two below find it. Returns whether there is one.
+    fn claim(request: u64) -> bool
+    /// Appends the next bytes. `Done` may come with the last of them.
+    fn pull(request: u64, mut out: std.bytes.Bytes) -> http.PullStep
+    /// The client has it all, or is gone.
+    fn close(request: u64)
+}
+
+/// For an app that sends nothing this way.
+pub layer Streams.None: Streams {
+    fn claim(_request: u64) -> bool { false }
+    fn pull(_request: u64, mut _out: std.bytes.Bytes) -> http.PullStep { .Abort }
+    fn close(_request: u64) {}
+}
+
+/// What a worker hands to the server for the response `res` to the request `request`: a stream if
+/// the handler started one, else the response itself.
+pub fn outcome(move res: http.Response, request: u64) -> http.Outcome needs { Streams } {
+    if !Streams.claim(request) { return .Reply(move res) }
+    if !(res.body is .SizedEmpty(_)) {
+        // Something on the way out replaced the response of the handler.
+        Streams.close(request)
+        return .Reply(move res)
+    }
+    let headers = http.ClientHeaders.new()
+    for line in std.text.split_views(res.headers, "\r\n") {
+        let colon = try std.text.find(line, ":")
+        if colon is .Ok(at) { headers.append(line[..at].clone(), std.text.trim_view(line[at + 1..]).to_owned()) ?? () }
+    }
+    if res.content_type != "" { headers.set("Content-Type", res.content_type) ?? () }
+    .Pull { head: http.ResponseHead { status: res.status, headers }, flight: http.FlightId.new(request) }
+}
+
+/// Memory for the bodies of requests. Blood's server holds a whole body before a handler sees any of
+/// it, so without this, as many bodies as there are connections can be in memory at once.
+pub shareable service Intake {
+    /// Whether a body of `bytes` may be read for the request `request`. If not, answer 503.
+    fn admit(request: u64, bytes: u64) -> bool
+    /// The body is complete.
+    fn arrived(request: u64)
+    /// The body is gone from memory.
+    fn release(request: u64)
+}
+
+@derive(Copy)
+priv struct Held { bytes: u64, until: u64 }
+
+/// Admits up to `most` bytes at once. Blood does not say when a client leaves in the middle of a body,
+/// so one that has not arrived after `seconds`, in which the server gives up on it, no longer counts.
+pub layer Intake.Bounded(most: u64, seconds: u64): Intake needs { std.sys.Clock } {
+    let held: std.sync.Mutex<Map<u64, Held>> = std.sync.Mutex.new(Map.new<u64, Held>())
+    defer close_intake(move held)
+
+    fn admit(request: u64, bytes: u64) -> bool {
+        let now = std.sys.Clock.now()
+        held.with { mut all =>
+            let sum = 0u64
+            for id in all.keys() {
+                let h = all.get(id) ?? Held { bytes: 0, until: 0 }
+                if h.until < now { let _ = all.remove(id) } else { sum += h.bytes }
+            }
+            let fits = bytes <= most && sum <= most - bytes
+            if fits { all.insert(request, Held { bytes, until: now + seconds * 1_000_000_000 }) }
+            fits
+        }
+    }
+    fn arrived(request: u64) { held.with { mut all => if all.remove(request) is .Some(h) { all.insert(request, Held { until: std.u64.MAX, ..h }) } } }
+    fn release(request: u64) { held.with { mut all => let _ = all.remove(request) } }
+}
+
+priv fn close_intake(move held: std.sync.Mutex<Map<u64, Held>>) { let _ = std.sync.Mutex.into_inner(move held) }
