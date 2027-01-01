@@ -1,5 +1,5 @@
 /// Choices that a page keeps in its state: each click is a message, and the page draws what is
-/// chosen. For a form that the browser sends by itself, see [[Field.checkbox]] and its siblings.
+/// chosen. For a form that the browser sends by itself, see [[check_field]] and its siblings.
 namespace stinger.ui
 
 @derive(Copy)
@@ -79,8 +79,8 @@ pub struct SearchSelect {
     pub disabled: bool = false,
 }
 
-/// A select with a search field, for many options. It needs scripts: use [[Field.select]] where a
-/// page must work without.
+/// A select with a search field, for many options. It needs scripts: use [[select]] where a page must
+/// work without.
 pub fn search_select(id: str, label: str, options: [Found], value: str, on: (str) -> html.Attr, o: SearchSelect = .{}) -> html.Html {
     let shown = o.placeholder.clone()
     for f in options { if f.value == value { shown = f.label.clone() } }

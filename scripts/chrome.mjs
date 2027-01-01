@@ -47,8 +47,8 @@ export async function start(base, shots) {
       if (exceptionDetails) throw new Error(`${code}: ${exceptionDetails.exception?.description ?? exceptionDetails.text}`)
       return result.value
     }
-    const until = async (code, what = code) => {
-      for (let i = 0; i < 200; i++) {
+    const until = async (code, what = code, seconds = 10) => {
+      for (const end = Date.now() + seconds * 1000; Date.now() < end;) {
         if (await run(code).catch(() => false)) return
         await new Promise(r => setTimeout(r, 50))
       }
