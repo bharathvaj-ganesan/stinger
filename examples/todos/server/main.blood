@@ -1,7 +1,7 @@
 namespace server
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{ format: .Json }), crypto.awslc.Sys, crypto.awslc.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{ format: .Json }), crypto.awslc.Sys, crypto.awslc.Live, stinger.peer.Sys, stinger.peer.Live } {
         let settings = app.load_settings() catch { config.Error { issues } => return app.stop("${config.Error { issues }}") }
         // Reads use their own connections, so a slow one holds up no other request.
         try { provide { sql.sqlite.Open(settings.database_url, .{ readers: 4 }) } { app.run(std.os.args(), settings)? } }

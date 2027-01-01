@@ -86,6 +86,8 @@ call 422 POST /login "${here[@]}" -d 'email=ada@example.com&password=wrong'
 call 303 POST /login "${here[@]}" -d 'email=ada@example.com&password=correct horse'
 token=$(sed -n 's/^Set-Cookie: session=\([^;]*\);.*/\1/p' answer.txt)
 [ -n "$token" ]
+for _ in 1 2 3 4 5; do call 422 POST /login "${here[@]}" -d 'email=eve@example.com&password=guess' >/dev/null; done
+call 429 POST /login "${here[@]}" -d 'email=eve@example.com&password=guess'
 
 say "the API creates, reads, updates, deletes and lists"
 auth=(-H "Authorization: Bearer $token")

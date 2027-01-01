@@ -121,7 +121,7 @@ priv fn show_ip(ip: [u8; 16]) -> str {
 }
 
 /// What requests are counted under. One IPv6 host usually has a whole /64 to pick addresses from.
-priv fn network_of(address: str) -> str {
+pub fn network_of(address: str) -> str {
     let .Some(ip) = parse_ip(address) else { return address.clone() }
     if is_v4(ip) { return show_ip(ip) }
     for i in 8..16u64 { ip[i] = 0 }

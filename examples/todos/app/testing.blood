@@ -8,11 +8,14 @@ layer TestAuth: stinger.http.Auth {
     }
 }
 
+layer NoProxies: stinger.limits.Client { fn address(_req: http.Request) -> Option<str> { .None } }
+
 /// Runs the checks of the whole app. Expects an empty database with the migrations applied.
-pub fn checks() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log, crypto.Crypto } fails { sql.Error, std.json.Bad, stinger.http.BadRoutes } {
+pub fn checks() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log, crypto.Crypto } fails { sql.Error, std.json.Bad, stinger.http.BadRoutes, std.os.Errno } {
     for id in ["ada", "bob"] { let _ = sql"INSERT INTO accounts (id, email, password_hash, role, created_at) VALUES ($id, ${"$id@example.com"}, ${""}, ${"member"}, ${""})".exec()? }
     provide { stinger.page.Assets.None, stinger.http.Current.Live } {
         provide {
+            NoProxies, stinger.limits.Store.Memory(100),
             stinger.ui.ErrorPages(NAME, "/login"), TestAuth, stinger.auth.Passwords.Argon2(stinger.auth.CHEAP, 1), stinger.auth.Pages.Live(NAME),
             stinger.page.Files.Live, Todos.Sql, Site.Live, Site.Http.App, stinger.http.Stack(access_rules(), .{}),
         } {
