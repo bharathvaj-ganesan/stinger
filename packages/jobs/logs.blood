@@ -1,0 +1,44 @@
+namespace stinger.jobs
+
+/// Writes a line for the job to its log in the database and to the log of the program. `Debug` and
+/// `Trace` only go to the latter. Inside a transaction (`sql.InTx`) the line is part of it.
+///
+/// Losing a line does not fail the job.
+pub fn Run.log(run: Run, level: std.log.Level, message: str, fields: [std.log.Field] = [])
+    needs { sql.Db, std.sys.Clock, std.Log } {
+    let about: Vec<std.log.Field> = [.Str("job", run.name), .Str("job_id", run.job_id)]
+    for f in fields { about.push(f) }
+    std.Log.log(level, "stinger.jobs", message, about)
+    if level is .Trace | .Debug { return }
+    if (try store_log(run.job_id, level, clean(message), fields_json(fields), now_ms())) is .Err(e) {
+        let reason = "$e"
+        std.Log.log(.Warn, "stinger.jobs", "a log line was not stored", [.Str("job_id", run.job_id), .Str("reason", reason)])
+    }
+}
+
+/// Numbers the lines of each job from 1. It adds nothing when the job was deleted.
+priv fn store_log(job_id: str, level: std.log.Level, message: str, data: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let kept = if data == "{}" { Option<str>.None } else { Option.Some(data.clone()) }
+    // Another attempt may take the same number at the same time.
+    for _ in 0..5 {
+        let stored = sql"""
+            INSERT INTO jobs_logs (job_id, id, level, message, data, logged_at)
+            SELECT j.id, coalesce((SELECT max(l.id) FROM jobs_logs l WHERE l.job_id = j.id), 0) + 1, ${level.as_str()}, $message, $kept, $now
+            FROM jobs_queue j WHERE j.id = $job_id
+            ON CONFLICT DO NOTHING
+            """.exec()?
+        if stored == 1 { return }
+    }
+}
+
+priv fn fields_json(fields: [std.log.Field]) -> str {
+    let parts: Vec<str> = []
+    for f in fields {
+        let value = match f {
+            .Str(_, v) => std.json.encode(v.to_owned()), .Int(_, v) => "$v", .Uint(_, v) => "$v",
+            .Float(_, v) => std.json.encode(v), .Bool(_, v) => "$v",
+        }
+        parts.push("${std.json.encode(f.key().to_owned())}:$value")
+    }
+    "{${std.text.join(parts, ",")}}"
+}

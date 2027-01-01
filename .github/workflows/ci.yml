@@ -38,6 +38,8 @@ jobs:
       - run: blood test --skip-tag postgres
       - name: Use a new project
         run: scripts/smoke.sh sqlite
+      - name: Kill a worker in the middle of a job
+        run: packages/jobs_trial/run.sh
 
   postgres:
     name: PostgreSQL
@@ -69,3 +71,9 @@ jobs:
         run: scripts/smoke.sh postgres
         env:
           DATABASE_URL: postgres://postgres:stinger@127.0.0.1:5432/shop
+      - name: Kill a worker in the middle of a job
+        run: |
+          psql postgres://postgres:stinger@127.0.0.1:5432/postgres -c 'CREATE DATABASE trial'
+          packages/jobs_trial/run.sh
+        env:
+          DATABASE_URL: postgres://postgres:stinger@127.0.0.1:5432/trial

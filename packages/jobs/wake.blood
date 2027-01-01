@@ -1,0 +1,43 @@
+namespace stinger.jobs
+
+/// What a waiting worker heard.
+@derive(Copy, Eq, Show)
+pub enum Signal { Work, Nothing, Stop }
+
+/// Tells the worker of this process that there is work, so a job does not wait for the next poll.
+pub shareable service Wake {
+    fn notify()
+    /// Waits for `notify`, at most this long.
+    fn wait(ms: u64) -> Signal
+    /// Ends the worker of this process.
+    fn stop()
+}
+
+/// For a process that runs no worker: another one polls.
+pub layer NoWake: Wake {
+    fn notify() {}
+    fn wait(_ms: u64) -> Signal { .Stop }
+    fn stop() {}
+}
+
+/// For a process with a worker.
+pub layer LocalWake: Wake {
+    // One waiting signal is enough, and it is kept if the worker was not listening yet.
+    let signals: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+    defer close_signals(move signals)
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn notify() { let _ = signals.try_send(true) }
+    fn wait(ms: u64) -> Signal {
+        if stopped.load(.Acquire) { return .Stop }
+        match signals.recv_timeout(std.num.min(ms, 86_400_000) * 1_000_000) {
+            .Ok(_) => if stopped.load(.Acquire) { .Stop } else { .Work },
+            .Err(.Timeout) => .Nothing,
+            // The scope of the worker was cancelled.
+            .Err(.Closed) => .Stop,
+        }
+    }
+    fn stop() { stopped.store(true, .Release); let _ = signals.try_send(true) }
+}
+
+priv fn close_signals(move signals: std.sync.Channel<bool>) { std.sync.Channel.release(move signals) }

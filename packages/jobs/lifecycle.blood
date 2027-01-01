@@ -1,0 +1,69 @@
+/// The states of a job and what an administrator may do in each. The queue and a dashboard read the
+/// same rules, so a button that is shown is a request that is accepted. Nothing here needs a service.
+///
+/// The states, actions and rules are those of Groot's `packages/jobs/src/lifecycle.ts`
+/// (Ashik Nesin, MIT).
+namespace stinger.jobs
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum State {
+    /// Waiting for its time and for a worker.
+    Created,
+    /// Claimed by a worker.
+    Active,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+pub const STATES: [State; 5] = [.Created, .Active, .Completed, .Failed, .Cancelled]
+
+/// As it is stored and sent: `created`.
+pub fn State.text(s: State) -> str {
+    match s { .Created => "created", .Active => "active", .Completed => "completed", .Failed => "failed", .Cancelled => "cancelled" }
+}
+
+pub fn State.parse(text: str) -> Option<State> {
+    for s in STATES { if s.text() == text { return .Some(s) } }
+    .None
+}
+
+/// Whether a worker never moves a job out of this state.
+pub fn State.is_final(s: State) -> bool { s is .Completed | .Failed | .Cancelled }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum Action {
+    /// Queues the job again and clears its error. Its used-up retries stay used up, so it gets one
+    /// more attempt.
+    Retry,
+    /// Queues a fresh copy. The original stays as it is.
+    Rerun,
+    /// Queues a cancelled job again.
+    Resume,
+    Cancel,
+    /// Removes the job and its logs.
+    Delete,
+}
+
+/// In the order a dashboard shows them.
+pub const ACTIONS: [Action; 5] = [.Retry, .Rerun, .Resume, .Cancel, .Delete]
+
+pub fn Action.text(a: Action) -> str {
+    match a { .Retry => "retry", .Rerun => "rerun", .Resume => "resume", .Cancel => "cancel", .Delete => "delete" }
+}
+
+/// The states the action is allowed in.
+pub fn Action.allowed_from(a: Action) -> Vec<State> {
+    match a {
+        .Retry => [.Failed, .Cancelled],
+        .Rerun => [.Completed, .Failed],
+        .Resume => [.Cancelled],
+        .Cancel => [.Created, .Active],
+        .Delete => [s for s in STATES],
+    }
+}
+
+pub fn Action.is_allowed(a: Action, state: State) -> bool { a.allowed_from().contains(state) }
+
+/// What may be done to a job in this state, in display order.
+pub fn State.actions(s: State) -> Vec<Action> { [a for a in ACTIONS if a.is_allowed(s)] }
