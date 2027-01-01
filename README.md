@@ -3,18 +3,20 @@
 [![Written in Blood](https://awesome-blood.com/badges/written-in-blood.svg)](https://awesome-blood.com/)
 
 Stinger is a full-stack framework for building apps in [Blood](https://blood-lang.org/). Everything is Blood: the server, the
-tools and, later, the pages. There is no Node or npm in the framework or in the apps it makes.
+tools and the pages. There is no Node or npm in the framework or in the apps it makes.
 
 > [!WARNING]
 > **Pre-alpha. Not for production.** Everything will change. Blood itself is pre-alpha, and its cryptography and TLS are
 > unaudited. The server speaks plain HTTP: run it behind a proxy that terminates TLS.
 
-What exists today is the base: a typed JSON API, migrations, and a command that makes a project. Accounts, pages, jobs,
-files, AI, MCP, a UI kit and an admin area come later and are not here yet.
+What exists today: a typed JSON API, pages written in Blood, accounts with sign-in, migrations, and a command that makes,
+develops and builds a project. `packages/` also has passkeys, jobs, files, AI, MCP and more, which a new project does not use
+yet. A full UI kit and an admin area come later.
 
 ## Try it
 
-You need [Blood 0.0.29](https://blood-lang.org) and Clang, on Linux x64 or macOS arm64.
+You need [Blood 0.0.29](https://blood-lang.org), on Linux x64 or macOS arm64, and an LLVM that can make WebAssembly:
+`brew install llvm lld` or `sudo apt install clang lld`.
 
 ```sh
 git clone https://github.com/bharathvaj-ganesan/stinger && cd stinger
@@ -22,52 +24,84 @@ blood build stinger.cli.main -o bin/stinger
 export PATH="$PWD/bin:$PATH"
 
 cd .. && stinger new shop && cd shop     # or: stinger new shop --db postgres
-stinger test
-stinger db migrate
-blood run app.main
+stinger dev
 ```
 
-In another terminal, in `shop`:
-
-```console
-$ curl -X POST localhost:8080/notes -d '{"title":"Hi"}'
-{"status":401,"code":"unauthenticated","title":"Unauthorized","detail":"This needs a signed-in caller.","request_id":"…"}
-
-$ curl -X POST localhost:8080/notes -H "Authorization: Bearer $(sed -n 's/^API_TOKEN=//p' .env)" -d '{"title":"Hi"}'
-{"id":"01a2…","title":"Hi","body":"","created_at":"2027-01-01T04:33:30.190766Z"}
-```
+The server logs a path like `/setup?code=…`. Open it on <http://localhost:8080>, make the first account and add a todo.
+Save a file, and the browser follows. For a server, `stinger build` makes one program, `bin/server`, that needs no other file.
 
 ## A route
 
-A service lists the operations. `@derive(http.Api)` makes the routes and a typed client, and each operation says who may
-call it. A layer does the work.
+A service lists the operations. `@derive(http.Api)` makes the routes, and each operation says who may call it. A layer does
+the work.
 
 ```blood
-@derive(http.Api, stinger.http.Declared)
-service Notes {
-    @http.get(path: "/{id}") @stinger.http.public
-    fn get(id: str) -> Note fails { http.Answered }
-
-    @http.delete(path: "/{id}", status: 204) @stinger.http.admin
-    fn delete(id: str) fails { http.Answered }
-}
-
-layer Notes.Sql: Notes needs { sql.Db, stinger.http.Current } {
-    fn get(id: str) -> Note fails { http.Answered } {
-        stinger.http.db(try sql"SELECT id, title FROM notes WHERE id = $id".query_one<Note>())?
-    }
+@derive(http.Api, stinger.http.Declared, stinger.page.Calls)
+service Todos {
+    @http.post(path: "/", status: 201) @stinger.http.session
+    @http.body(input)
+    fn create(input: Todo.Input) -> Todo fails { http.Answered }
     …
 }
+
+/// The API refuses what breaks these limits, and the form on the page shows them.
+@derive(std.Json, stinger.http.Input)
+struct Todo.Input { @stinger.http.Input(required: true, max: 200) title: str, done: bool = false }
 ```
+
+## A page
+
+A page is a state, the messages that change it and a function that draws it. The server draws the first state, so the page is
+complete HTML before any script runs. The browser runs the same Blood as WebAssembly from there, and changes only what
+differs in the DOM.
+
+```blood
+@derive(std.Json)
+enum TodosPage.Msg { Draft { text: str }, Add, Added { reply: stinger.page.Reply<Todo> } }
+
+const TODOS: Todos.Calls = Todos.Calls { base: "/api/todos" }
+
+fn TodosPage.on(mut s: TodosPage, move msg: TodosPage.Msg, mut cmds: stinger.page.Commands<TodosPage.Msg>) {
+    match move msg {
+        .Draft { text } => s.draft = text,
+        .Add => cmds.call(TODOS.create(Todo.Input { title: s.draft.clone() }), { move reply => TodosPage.Msg.Added { reply } }),
+        .Added { reply } => match reply.result() {
+            .Ok(todo) => s.todos.insert(0, todo) ?? (),
+            .Err(problem) => s.problem = problem.detail,
+        },
+    }
+}
+```
+
+`TODOS.create` has the parameters and the answer of the operation above. If the service changes, a page that does not fit it
+does not compile. The closure may only put the reply into a message.
+
+- **Files.** `app.js` (written by hand, 10 kB), `app.css` and `app.wasm`, all compressed and cached by the hash of their
+  content. The example downloads about 105 kB once.
+- **Policy.** Scripts and styles only run from the app itself, and nothing inline does.
+- **State is public.** All of it is sent to the browser, so keep secrets out of it. A `std.Redacted` field arrives as
+  `<REDACTED>`.
+- **Without scripts** people can set up, sign in and read. Changes need scripts.
+
+## `stinger.auth`
+
+- The first account needs a one-time code from the server's log, so a stranger cannot claim a new deployment.
+- Passwords are Argon2id hashes, made by AWS-LC. Two are made at a time. Unknown emails and wrong passwords get the same
+  answer after the same work.
+- A session is a random token. The database has only its SHA-256. Browsers keep it in an `HttpOnly`, `SameSite=Lax` cookie
+  that needs HTTPS everywhere but on `localhost`. Programs send it as `Authorization: Bearer`.
+- Requests that change something and carry the cookie must come from a page of the app.
+- Behind a proxy, pass the `Host` header on, or send `X-Forwarded-Proto: https`.
 
 ## `stinger.http`
 
 `Stack` wraps the app and `serve` runs it on Blood's own HTTP server.
 
 - **Access.** Every operation is `public`, `session` or `admin`. A server with a route that has no rule does not start, and
-  `serve` only accepts an app that went through `Stack`. Who is calling comes from the `Auth` service. Until Stinger has
-  accounts, its layers are `Auth.Tokens` (fixed bearer tokens) and `Auth.Nobody`.
+  `serve` only accepts an app that went through `Stack`. Who is calling comes from the `Auth` service:
+  `stinger.auth.Sessions`, or `Auth.Tokens` with fixed bearer tokens for a service without accounts.
 - **Errors** are `application/problem+json` with a stable `code`, the request ID and, for bad input, one entry per field.
+  Somebody who opens an address in a browser gets a page instead, or the sign-in.
   The cause of a server error goes to the log and never to the client.
 - **Each request** gets an ID (or keeps a well-formed `X-Request-Id`), security headers and one JSON log line.
 - **CORS** allows only the origins in `Options.cors`: none by default.
@@ -112,7 +146,8 @@ becomes a dependency on a tag.
 
 ## Credits
 
-Stinger's code is its own. Its ideas come from [Groot](https://github.com/AshikNesin/groot), for what an app should start
-with, and [Moskito](https://github.com/DarthBenro008/moskito), for how a Blood backend can work. Thank you to both.
+The colors, sizes and design rules in `packages/ui/stinger.css` are adapted from Groot, see [NOTICE](NOTICE). The rest is
+Stinger's own code. Its ideas come from [Groot](https://github.com/AshikNesin/groot), for what an app should start
+with and how it looks, and [Moskito](https://github.com/DarthBenro008/moskito), for how a Blood backend can work. Thank you to both.
 
 [MIT](LICENSE)

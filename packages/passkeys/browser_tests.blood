@@ -243,7 +243,7 @@ test "both ceremonies in Chrome" {
         let lines = std.sys.Fs.read_text(file)?.lines()
         provide { stinger.http.Streams.None, stinger.http.Current.Live, SignIn.Test, std.Log.Null, Auth.Cookie, sql.sqlite.Memory } {
             let _ = sql.migrate(tables())?
-            provide { Ceremonies.Sql(party), Passkeys.Sql, TestPage.Live, TestSite.Live, TestSite.Http.App, stinger.http.Stack(site_rules(), .{}) } {
+            provide { stinger.http.ErrorPages.None, Ceremonies.Sql(party), Passkeys.Sql, TestPage.Live, TestSite.Live, TestSite.Http.App, stinger.http.Stack(site_rules(), .{}) } {
                 let wrong = ""
                 scope {
                     let went = fork { drive("ws://127.0.0.1:${lines[0]}${lines[1]}", base) }

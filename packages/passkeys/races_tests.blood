@@ -58,7 +58,7 @@ test "races on sqlite" {
         let file = dir.join("app.db")?
         provide { std.sys.Clock.Test, App, sql.sqlite.Open(file, .{ readers: 2 }), stinger.http.Auth.Tokens(callers()) } {
             let _ = sql.migrate(tables())?
-            provide { Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } { races()? }
+            provide { stinger.http.ErrorPages.None, Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } { races()? }
         }
     }
 }
@@ -77,7 +77,7 @@ test "races on postgres" {
             defer pool.close()
             provide { std.sys.Clock.Test, App, sql.pg.Pooled(pool), stinger.http.Auth.Tokens(callers()) } {
                 let _ = sql.migrate(tables())?
-                provide { Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } { races()? }
+                provide { stinger.http.ErrorPages.None, Ceremonies.Sql(site()), Passkeys.Sql, TestApi.Live, TestApi.Http.App, stinger.http.Stack(test_rules(), .{}) } { races()? }
             }
         }
     }

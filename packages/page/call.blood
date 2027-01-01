@@ -1,0 +1,148 @@
+/// Calls from a page to the app's own API, typed by the service that answers them.
+namespace stinger.page
+
+/// A call that [[Commands.call]] can send. `T` is what the operation returns.
+pub struct Request<T> { priv method: str, priv path: str, priv query: str, priv body: str }
+
+/// What an operation that returns nothing answers.
+@derive(Copy, std.Json, Eq, Show)
+pub struct Done {}
+
+/// The answer to a call, which a message carries back to the page.
+@derive(std.Json)
+pub struct Reply<T> { priv ok: Option<T>, priv problem: Option<stinger.http.Problem>, priv ticket: u64 }
+
+/// The value, or why there is none. A problem with status 0 means that no answer arrived.
+pub fn Reply.result<T>(move r: Reply<T>) -> Result<T, stinger.http.Problem> {
+    let Reply { ok, problem, .. } = move r
+    if move ok is .Some(value) { return .Ok(move value) }
+    .Err(problem ?? no_answer("The answer was not understood."))
+}
+
+/// A reply for a test.
+pub fn Reply.ok<T>(move value: T) -> Reply<T> { Reply { ok: .Some(move value), problem: .None, ticket: 0 } }
+pub fn Reply.failed<T>(problem: stinger.http.Problem) -> Reply<T> { Reply { ok: .None, problem: .Some(problem.clone()), ticket: 0 } }
+
+priv fn no_answer(detail: str) -> stinger.http.Problem {
+    stinger.http.Problem { status: 0, code: "no_answer", title: "No answer", detail: detail.clone() }
+}
+
+/// The functions below are for the code that `Calls` writes.
+pub fn Request.to<T>(method: str, base: str, path: str) -> Request<T> {
+    let whole = if path == "/" && base != "" { base.clone() } else { "$base$path" }
+    Request { method: method.clone(), path: whole, query: "", body: "" }
+}
+pub fn Request.with_path<T, P: http.ParamValue>(move r: Request<T>, name: str, value: P) -> Request<T> {
+    let text = ""
+    http.ParamValue.write_param<P>(value, mut text)
+    let safe = ""
+    std.url.encode_component(mut safe, text)
+    r.path = r.path.replace("{$name}", safe)
+    r
+}
+pub fn Request.with_query<T, P: http.ParamValue>(move r: Request<T>, name: str, value: P) -> Request<T> {
+    let text = ""
+    http.ParamValue.write_param<P>(value, mut text)
+    r.query.push(if r.query == "" { "?" } else { "&" })
+    std.url.encode_component(mut r.query, name)
+    r.query.push("=")
+    std.url.encode_component(mut r.query, text)
+    r
+}
+pub fn Request.with_query_opt<T, P: http.ParamValue>(move r: Request<T>, name: str, value: Option<P>) -> Request<T> {
+    match value { .Some(v) => Request.with_query(move r, name, v), .None => r }
+}
+pub fn Request.with_body<T, B: std.Json>(move r: Request<T>, value: B) -> Request<T> {
+    r.body = std.json.encode(value)
+    r
+}
+
+/// Writes `{T}.Calls`: one function per operation of a `@derive(http.Api)` service, with the same
+/// parameters, that makes the [[Request]]. Path, query and JSON body parameters are supported.
+@deriver(
+    derive_calls,
+    outputs: ["struct {T}.Calls", "fn {T}.Calls.{op}"],
+    uses: [
+        http.get, http.post, http.put, http.patch, http.delete, http.query_params, http.body,
+        Request, Done, std.Option, Request.to, Request.with_path, Request.with_query, Request.with_query_opt, Request.with_body,
+    ],
+)
+pub trait Calls {}
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn call_with(mut b: std.meta.Builder, callee: std.meta.Def, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, has_member: false, member: "", type_args: type_args.clone(), args: args.clone() })
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_calls(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else { fail refused("", "only a service has calls") }
+    let b = std.meta.builder(s)
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let calls_name = "${info.name}.Calls"
+    let calls_ty = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let items: Vec<std.meta.Item> = [.Struct {
+        name: calls_name.clone(),
+        fields: [std.meta.StructField { name: "base", ty: str_ty }],
+    }]
+    let request = std.meta.declared_use(s, "stinger.page.Request")?
+    let done = std.meta.named_ty(mut b, std.meta.declared_use(s, "stinger.page.Done")?)
+    for op in ops {
+        let method = ""
+        let path = ""
+        let query: Vec<(str, str)> = []
+        let body = ""
+        for a in op.attrs {
+            for name in ["get", "post", "put", "patch", "delete"] {
+                if a.by.id == std.meta.declared_use(s, "http.$name")?.id {
+                    method = std.text.upper(name)
+                    path = std.meta.attr_str(a.args, "path", "/")?
+                }
+            }
+            if a.by.id == std.meta.declared_use(s, "http.query_params")?.id {
+                for arg in a.args {
+                    query.push((arg.key.clone(), match arg.value { .Str { value } if value != "" => value.clone(), _ => arg.key.clone() }))
+                }
+            }
+            if a.by.id == std.meta.declared_use(s, "http.body")?.id { for arg in a.args { body = arg.key.clone() } }
+        }
+        if method == "" { continue }
+        let answer = if std.meta.ty_node(s, op.sig.return_type) is .Unit { done } else { op.sig.return_type }
+        let params: Vec<std.meta.ParamSig> = [std.meta.ParamSig { name: "calls", ty: calls_ty, convention: .Read, attrs: [], refined: .None }]
+        let receiver = std.meta.param(mut b, 0)
+        let base = std.meta.field_expr(mut b, receiver, "base")
+        let method_e = std.meta.str_lit(mut b, method)
+        let path_e = std.meta.str_lit(mut b, path)
+        let made = call_with(mut b, std.meta.declared_use(s, "stinger.page.Request.to")?, [answer],
+            [std.meta.read_arg(method_e), std.meta.read_arg(base), std.meta.read_arg(path_e)])
+        let index: u32 = 1
+        for p in op.sig.params {
+            params.push(std.meta.ParamSig { name: p.name.clone(), ty: p.ty, convention: .Read, attrs: [], refined: .None })
+            let value = std.meta.param(mut b, index)
+            index += 1
+            if p.name == body {
+                made = call_with(mut b, std.meta.declared_use(s, "stinger.page.Request.with_body")?, [answer, p.ty], [moved(made), std.meta.read_arg(value)])
+                continue
+            }
+            let wire = p.name.clone()
+            let kind = "path"
+            let ty = p.ty
+            for (name, key) in query { if name == p.name { wire = key.clone(); kind = "query" } }
+            if kind == "query" {
+                if std.meta.instance_item(s, p.ty, "std.Option") is .Some(inner) { kind = "query_opt"; ty = inner }
+            } else if !path.contains("{${p.name}}") {
+                fail refused(op.sig.name, "a page can send path, query and JSON body parameters, and `${p.name}` is none of them")
+            }
+            let name_e = std.meta.str_lit(mut b, wire)
+            made = call_with(mut b, std.meta.declared_use(s, "stinger.page.Request.with_$kind")?, [answer, ty],
+                [moved(made), std.meta.read_arg(name_e), std.meta.read_arg(value)])
+        }
+        let returns = std.meta.push_ty(mut b, .Named { def: request, args: [answer] })
+        items.push(.Fn { name: "$calls_name.${op.sig.name}", params, return_type: returns, needs: [], overflow: .Default, body: made })
+    }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+priv fn moved(value: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Move, value } }

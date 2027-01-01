@@ -3,7 +3,7 @@
 namespace stinger.cli
 
 fn new_project(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
     let (name, db) = parse_new(args)?
     let home = framework_home()?
     if std.sys.Fs.exists(name)? { fail Failure { code: "exists", message: "$name already exists here." } }
@@ -14,7 +14,7 @@ fn new_project(args: Vec<str>) -> u8
         fail Failure { code: "lock_failed", message: "$name was made, but its packages could not be fetched. Run `blood pkg lock` in it.\n${locked.stderr}" }
     }
     let first = if db == "postgres" { "  # set DATABASE_URL in .env to your PostgreSQL database first\n" } else { "" }
-    std.sys.Stdio.write_out("Made $name.\n\n  cd $name\n$first  stinger db migrate\n  blood run app.main\n")?
+    std.sys.Stdio.write_out("Made $name.\n\n  cd $name\n$first  stinger dev\n")?
     0
 }
 
@@ -53,18 +53,15 @@ fn framework_home() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fa
 }
 
 /// Writes the files of project `name` into the folder of that name.
-fn write_project(home: str, name: str, db: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    copy_folder(std.path.join(home, "examples/notes"), std.path.join(name, "app"), name, true)?
+fn write_project(home: str, name: str, db: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    copy_folder(std.path.join(home, "examples/todos"), name, name, true)?
     copy_folder(std.path.join(home, "templates/common"), name, name, true)?
     // Files of the database replace those of the example.
     copy_folder(std.path.join(home, "templates/$db"), name, name, true)?
-    for package in ["http", "db"] {
+    for package in ["auth", "db", "http", "page", "ui"] {
         copy_folder(std.path.join(home, "packages/$package"), std.path.join(name, "vendor/stinger/$package"), name, false)?
     }
-    std.sys.write_text(std.path.join(name, "vendor/stinger/LICENSE"), read(std.path.join(home, "LICENSE"))?)?
-    let token = std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail std.sys.io(.Other { code: 0 }, "random bytes") })
-    let env = std.path.join(name, ".env")
-    std.sys.write_text(env, "${read(env)?}API_TOKEN=$token\n")?
+    for file in ["LICENSE", "NOTICE"] { std.sys.write_text(std.path.join(name, "vendor/stinger/$file"), read(std.path.join(home, file))?)? }
 }
 
 /// Copies a folder. Files of the app get the project's name for `{{name}}`. Vendored packages leave

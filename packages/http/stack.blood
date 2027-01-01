@@ -8,6 +8,9 @@ pub struct Options {
     pub max_body: u64 = 1_048_576,
     /// Added to every response that does not set them itself.
     pub headers: Vec<(str, str)> = security_headers(),
+    /// Routes that are asked for all the time, such as `/assets/news`. Their requests are logged at
+    /// the debug level, unless they fail.
+    pub quiet: Vec<str> = [],
 }
 
 /// Defaults for an API. A handler that returns a page sets its own `Content-Security-Policy`.
@@ -28,11 +31,22 @@ pub service Guarded {
     fn max_body(route_id: u32) -> u64
 }
 
+/// Answers errors as pages for people who open an address in a browser, which asks for `text/html`.
+/// Everyone else gets the problem itself.
+pub service ErrorPages {
+    fn page(req: http.Request, problem: Problem) -> Option<http.Response>
+}
+
+/// For an app without pages.
+pub layer ErrorPages.None: ErrorPages {
+    fn page(_req: http.Request, _problem: Problem) -> Option<http.Response> { .None }
+}
+
 /// Wraps the app to its left in `provide`. It fails to open unless every route has one rule.
 ///
 ///     provide { Notes.Http.App, stinger.http.Stack(rules, .{}) } { stinger.http.serve(8080, .{})? }
 pub layer Stack(rules: Vec<Rule>, options: Options): http.App, Guarded
-    needs { http.App, Auth, Current, std.Log, std.sys.Clock, std.sys.Random }
+    needs { http.App, Auth, Current, ErrorPages, std.Log, std.sys.Clock, std.sys.Random }
     fails { BadRoutes } {
     let router: http.Router = compile_routes()?
     let access: Vec<Access> = resolve_access(router, rules)?
@@ -52,20 +66,25 @@ pub layer Stack(rules: Vec<Rule>, options: Options): http.App, Guarded
         let preflight: Option<http.Response> = if has_cors { req.cors_preflight(options.cors) } else { .None }
         let res = if preflight is .Some(answer) { answer }
             else if body_size(req) > limit { problem(413, "content_too_large", "The body may have at most $limit bytes.").answer }
+            else if is_cross_site(req) { problem(403, "cross_site_request", "This request came from another site.").answer }
             else if req.match_status != 200 { http.App.handle(mut req) }
             else if refusal(access[req.route_id.to_u64()], req, id) is .Some(answer) { answer }
             else { http.App.handle(mut req) }
         let context = Current.swap(outer) ?? Context { request_id: "", caller: .None }
         let caller = match context.caller { .Some(c) => c.id.clone(), .None => "" }
 
-        if res.status >= 400 { res = as_problem(move res, id) }
+        if res.status >= 400 && !res.content_type.starts_with("text/html") {
+            let p = problem_of(res, id)
+            let page = if (req.header("Accept") ?? "").contains("text/html") { ErrorPages.page(req, p) } else { Option<http.Response>.None }
+            res = match move page { .Some(html) => html, .None => http.Response { headers: res.headers, ..http.Response.problem_json(p.status, p) } }
+        }
         if has_cors { req.apply_cors(mut res, options.cors) }
         for (name, value) in options.headers {
             if res.header(name) is .None { res = res.with_added_header(name, value) }
         }
         res = res.with_header(REQUEST_ID, id)
 
-        let level: std.log.Level = if res.status >= 500 { .Error } else { .Info }
+        let level: std.log.Level = if res.status >= 500 { .Error } else if options.quiet.contains(req.pattern) { .Debug } else { .Info }
         let path = std.text.from_utf8_lossy(req.path())
         let took = (std.sys.Clock.now() - started) / 1000
         // The query is left out: it may hold secrets.
@@ -101,6 +120,22 @@ priv fn body_limit(router: http.Router, route_id: u32, options: Options) -> u64 
 /// The declared size counts before the body has arrived.
 priv fn body_size(req: http.Request) -> u64 { std.num.max(req.head.content_length, req.body_span.len.to_u64()) }
 
+/// Whether another site may have made the browser send this with the cookie of a signed-in person.
+/// A bearer token is never sent by itself, so requests with one are fine.
+priv fn is_cross_site(req: http.Request) -> bool {
+    !(req.method() is .Get | .Head | .Options) && req.header("Cookie").is_some() && req.bearer().is_none() && !same_origin(req)
+}
+
+/// Whether the browser says that a page of this app sent `req`. Operations that matter without a
+/// cookie, such as signing in, check it themselves.
+pub fn same_origin(req: http.Request) -> bool {
+    // Scripts can set neither header. Browsers that do not send the first one send the second.
+    if req.header("Sec-Fetch-Site") is .Some(site) { return site == "same-origin" }
+    let .Some(origin) = req.header("Origin") else { return false }
+    let host = req.header("Host") ?? ""
+    host != "" && (origin == "https://$host" || origin == "http://$host")
+}
+
 /// Accepts an ID from a proxy only if it is safe in headers, logs and shell commands.
 priv fn is_request_id(id: str) -> bool {
     if id.is_empty() || id.len() > 128 { return false }
@@ -117,4 +152,4 @@ priv fn new_request_id() -> str needs { std.sys.Random, std.sys.Clock } {
 }
 
 /// What [[Stack]] needs in a test, beside an `Auth` layer. Nothing is logged.
-pub layer TestHost = { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, Current.Live }
+pub layer TestHost = { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, Current.Live, ErrorPages.None }

@@ -74,7 +74,7 @@ test "app settings" {
     defer lines.close()
     provide { std.sys.Host } {
         provide {
-            sql.sqlite.Memory, stinger.db.TestDb(migrations()), std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, log.Ring(lines),
+            stinger.http.ErrorPages.None, sql.sqlite.Memory, stinger.db.TestDb(migrations()), std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, log.Ring(lines),
             stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Kv.Sql, Settings.Live, Settings.Http.App,
             stinger.http.Stack(stinger.http.rules("", Settings.Http.contract(), Settings.access()), .{}),
         } {

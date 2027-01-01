@@ -2,7 +2,7 @@
 
 Runs a Stinger app on Cloudflare Workers. The app is compiled to WebAssembly and runs in one Durable Object, which has a SQLite
 database of its own. `host.mjs` connects the two and has no dependencies. `blood show --docs NAME` has the details of each name,
-and `packages/workers_trial` is a complete example: the notes app with its server, unchanged, and a Worker beside it.
+and `packages/workers_trial` is a complete example: a notes app with its server, unchanged, and a Worker beside it.
 
 Only an app for Workers needs this package, and only its development needs Node, for `wrangler`. Building needs clang and `wasm-ld`;
 set `BLOOD_CC` and `BLOOD_WASM_LD` if Blood does not find them.

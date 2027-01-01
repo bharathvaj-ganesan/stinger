@@ -1,0 +1,12 @@
+/// The part of the app that runs in the browser, as WebAssembly.
+namespace app
+
+/// Every page that goes on in the browser.
+fn route(t: stinger.page.Turn) -> str {
+    if t.is<TodosPage>() { return t.run<TodosPage, TodosPage.Msg>(TodosPage.on) }
+    t.unknown()
+}
+
+/// The one function the browser calls.
+@export("stinger_turn")
+pub fn turn(input: [u8], mut out: [u8]) -> u32 { stinger.page.answer(input, mut out, route) }

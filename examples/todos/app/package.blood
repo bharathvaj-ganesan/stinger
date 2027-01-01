@@ -1,0 +1,19 @@
+/// The app: its resources, pages and routes. It knows no database driver and no native code, so the
+/// same code also runs in the browser.
+Package {
+    name: "app"
+    // What the browser calls. See browser.blood.
+    ffi: Ffi { symbols: ["stinger_turn"] }
+    deps: [
+        Dep { name: "stinger.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "stinger.db", caps: [.Clock, .Stdio] }
+        Dep { name: "stinger.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "stinger.page", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "stinger.ui", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

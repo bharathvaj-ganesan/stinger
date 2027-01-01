@@ -76,7 +76,7 @@ test "a slow request holds up nobody, and a signal lets it finish" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide {
         std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup,
         http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
-        Gate.Live, Current.Live, Auth.Nobody, Live.App, Live.Http.App, Stack(rules("", Live.Http.contract(), Live.access()), .{}),
+        Gate.Live, Current.Live, ErrorPages.None, Auth.Nobody, Live.App, Live.Http.App, Stack(rules("", Live.Http.contract(), Live.access()), .{}),
     } {
         let options = ServeOptions { workers: 3 }
         let signals = std.sys.Signals.open([.Term])?

@@ -1,0 +1,17 @@
+/// Attributes that turn what a person does into messages.
+namespace stinger.page
+
+/// Sends `msg` when the element is clicked.
+pub fn click<M: std.Json>(msg: M) -> html.Attr { html.attr("data-click", std.json.encode(msg)) }
+
+/// Sends `msg` when the form is submitted, in place of the browser's own request.
+pub fn submit<M: std.Json>(msg: M) -> html.Attr { html.attr("data-submit", std.json.encode(msg)) }
+
+/// Sends what is typed into a text field, as the message that `to` makes of it. The field shows the
+/// `value` the page draws, so draw the state that the message changes.
+///
+///     html"<input ${stinger.page.input({ text => Msg.Draft { text } })} value=\"${s.draft}\">"
+pub fn input<M: std.Json>(to: (str) -> M) -> html.Attr { html.attr("data-input", std.json.encode(to(TYPED))) }
+
+/// Stands for the text in the message, until the browser puts the real one there.
+priv const TYPED: str = "stinger:typed"

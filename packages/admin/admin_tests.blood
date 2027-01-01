@@ -335,7 +335,7 @@ fn every_behavior() needs { http.App, sql.Db, Inbox, Switch, std.Log, std.sys.Cl
 @timeout(ms: 120000)
 test "the internal area on sqlite" {
     provide { std.sys.Host } { provide {
-        std.sys.Clock.Test, std.Log.Null, Inbox.Live(ROOM), Capture, stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact,
+        stinger.http.ErrorPages.None, std.sys.Clock.Test, std.Log.Null, Inbox.Live(ROOM), Capture, stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact,
         Switch.Live, sql.sqlite.Memory, stinger.db.TestDb(migrations()), Db.Switched,
         stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Extras.None, Extras.Jobs,
         Shop.Live, Admin.Live(about()), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}), stinger.log.Traced,
@@ -359,7 +359,7 @@ test "the internal area on postgres" {
         let pool = sql.pg.Pool.open_url(std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres")?
         defer pool.close()
         provide {
-            std.sys.Clock.Test, std.Log.Null, Inbox.Live(ROOM), Capture, stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact,
+            stinger.http.ErrorPages.None, std.sys.Clock.Test, std.Log.Null, Inbox.Live(ROOM), Capture, stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact,
             Switch.Live, sql.pg.Pooled(pool), stinger.db.TestDb(migrations()), Db.Switched,
             stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Extras.None, Extras.Jobs,
             Shop.Live, Admin.Live(about()), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}), stinger.log.Traced,

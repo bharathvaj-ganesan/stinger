@@ -1,0 +1,121 @@
+/* Stinger's look. The colors, radii, sizes and the rules behind them are adapted from Groot
+   (https://github.com/AshikNesin/groot), Copyright (c) Ashik Nesin, MIT License. See NOTICE. */
+
+:root {
+  color-scheme: light dark;
+
+  --background: light-dark(oklch(0.98 0.0017 67.8), oklch(0.183 0.0026 67.7));
+  --foreground: light-dark(oklch(0.115 0 0), oklch(0.991 0 0));
+  --card: light-dark(oklch(1 0 0), oklch(0.24 0.004 84.6));
+  --primary: light-dark(oklch(0.115 0 0), oklch(0.991 0 0));
+  --primary-foreground: light-dark(oklch(0.991 0 0), oklch(0.115 0 0));
+  --muted: light-dark(oklch(0.952 0.0029 84.6), oklch(0.281 0.0039 84.6));
+  --muted-foreground: light-dark(oklch(0.5 0 0), oklch(0.699 0 0));
+  --destructive: light-dark(oklch(0.577 0.245 27.325), oklch(0.704 0.191 22.216));
+  --border: light-dark(oklch(0.16 0.007 78.1 / 8%), oklch(0.991 0 0 / 8%));
+  --input: light-dark(oklch(0.922 0.0029 84.6), oklch(0.991 0 0 / 10%));
+  --ring: light-dark(oklch(0.115 0 0 / 55%), oklch(0.991 0 0 / 55%));
+
+  --radius: 0.75rem;
+  --radius-control: calc(var(--radius) * 1.4);
+  --radius-surface: calc(var(--radius) * 1.8);
+  --font: "Inter Variable", Inter, system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+*, ::before, ::after { box-sizing: border-box; }
+html { font: 400 0.875rem/1.5 var(--font); background: var(--background); color: var(--foreground); -webkit-text-size-adjust: 100%; }
+body { margin: 0; min-height: 100dvh; }
+h1, p, ul { margin: 0; padding: 0; }
+ul { list-style: none; }
+h1 { font-size: 1.25rem; font-weight: 600; line-height: 1.35; text-wrap: balance; }
+a { color: inherit; text-underline-offset: 4px; }
+code { font: 0.9em var(--mono); overflow-wrap: anywhere; }
+button, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+main:focus { outline: none; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Layout */
+.bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  min-height: 3.25rem; padding: 0.5rem max(1rem, env(safe-area-inset-left)); border-bottom: 1px solid var(--border);
+}
+.brand { font-size: 1rem; font-weight: 600; text-decoration: none; }
+.who { display: flex; align-items: center; gap: 0.5rem; min-width: 0; color: var(--muted-foreground); }
+.who span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.page { max-width: 42rem; margin: 0 auto; padding: 2rem 1rem 4rem; display: grid; gap: 1.25rem; }
+.focus { max-width: 26rem; min-height: 100dvh; margin: 0 auto; padding: 3rem 1.5rem; display: flex; flex-direction: column; justify-content: center; }
+.focus .brand { margin-bottom: 2rem; }
+.focus .lead { margin: 0.25rem 0 1.5rem; }
+.lead, .meta { color: var(--muted-foreground); }
+.meta { font-size: 0.75rem; }
+.stack { display: grid; gap: 1rem; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+
+/* Controls */
+.button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.375rem; flex-shrink: 0;
+  min-height: 2.25rem; padding: 0 0.875rem; border: 1px solid transparent; border-radius: var(--radius-control);
+  background: var(--primary); color: var(--primary-foreground); font-weight: 500; text-decoration: none; white-space: nowrap; cursor: pointer;
+  transition: transform 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.button:hover { background: color-mix(in oklch, var(--primary) 80%, transparent); }
+.button:active { transform: scale(0.97); }
+.button:disabled { opacity: 0.5; cursor: default; }
+.button.large { min-height: 2.5rem; padding: 0 1rem; }
+.button.small { min-height: 1.75rem; padding: 0 0.625rem; font-size: 0.8rem; }
+.button.quiet { background: transparent; color: var(--muted-foreground); }
+.button.quiet:hover { background: var(--muted); color: var(--foreground); }
+.button.quiet.danger:hover { color: var(--destructive); }
+.input {
+  width: 100%; min-width: 0; height: 2.25rem; padding: 0 0.75rem; border: 1px solid var(--input); border-radius: var(--radius-control);
+  background: light-dark(transparent, oklch(0.991 0 0 / 3%));
+}
+.input::placeholder { color: var(--muted-foreground); opacity: 1; }
+.input:focus-visible { outline: 2px solid var(--ring); outline-offset: -1px; }
+.input[aria-invalid] { border-color: var(--destructive); }
+.field { display: grid; gap: 0.375rem; }
+.field > span:first-child { font-weight: 500; }
+.field .error { color: var(--destructive); }
+.stack .input, .stack .button { height: 2.5rem; }
+.check {
+  width: 1.25rem; height: 1.25rem; flex-shrink: 0; padding: 0; border: 1px solid var(--muted-foreground); border-radius: 0.375rem; background: transparent; cursor: pointer;
+}
+.check[aria-checked="true"] {
+  border-color: var(--primary); background: var(--primary);
+}
+.check[aria-checked="true"]::before {
+  content: ""; display: block; width: 0.3rem; height: 0.6rem; margin: 0.08rem auto 0; border: solid var(--primary-foreground); border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
+
+/* Surfaces */
+.card { overflow: hidden; border-radius: var(--radius-surface); background: var(--card); box-shadow: 0 0 0 1px color-mix(in oklch, var(--foreground) 10%, transparent); }
+.list > li { display: flex; align-items: center; gap: 0.75rem; min-height: 3rem; padding: 0.5rem 0.625rem 0.5rem 1rem; }
+.list > li + li { border-top: 1px solid var(--border); }
+.list .text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.list .done .text { color: var(--muted-foreground); text-decoration: line-through; }
+.list [aria-busy="true"] { opacity: 0.5; }
+.empty { padding: 3.5rem 1.5rem; text-align: center; color: var(--muted-foreground); }
+.empty .title { font-size: 1rem; font-weight: 500; color: var(--foreground); }
+.notice { padding: 0.625rem 0.875rem; border-radius: var(--radius-control); background: color-mix(in oklab, var(--destructive) 10%, transparent); color: light-dark(oklch(0.48 0.2 27.3), var(--destructive)); }
+.skeleton { width: 60%; height: 0.875rem; border-radius: 0.5rem; background: var(--muted); animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.5; } }
+
+/* `stinger dev` shows a failed build over the page. */
+.build-error {
+  position: fixed; inset: auto 0 0; z-index: 99; max-height: 60dvh; margin: 0; overflow: auto; padding: 1rem;
+  background: oklch(0.183 0.0026 67.7); color: oklch(0.85 0.09 22); font: 0.75rem/1.5 var(--mono); white-space: pre-wrap;
+}
+
+/* Below 16px iOS zooms into a field, and fingers need more room than a pointer. */
+@media (pointer: coarse) {
+  .input { font-size: 1rem; }
+  .button, .button.small, .input, .stack .button, .stack .input { min-height: 2.75rem; }
+  .check { width: 1.5rem; height: 1.5rem; }
+  .list > li { min-height: 3.5rem; }
+}
+@media (min-width: 40rem) { h1 { font-size: 1.5rem; } }
+@media (prefers-reduced-motion: reduce) { *, ::before, ::after { transition: none !important; animation: none !important; } }

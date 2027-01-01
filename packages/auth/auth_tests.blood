@@ -1,0 +1,195 @@
+/// Accounts, sessions and setup on both databases. Passwords use cheap parameters here.
+namespace stinger.auth
+
+fn schema() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "accounts", up: schema_1() }] }
+
+@derive(http.Api, stinger.http.Declared)
+service Home {
+    @http.get(path: "/") @stinger.http.session
+    fn home() -> str
+    @http.post(path: "/change") @stinger.http.session
+    fn change() -> str
+    @http.mount(path: "/")
+    fn accounts(mut r: http.At<Pages.Http.Routes>) -> http.Response
+}
+
+layer Home.Live: Home needs { stinger.http.Current, Pages } {
+    fn home() -> str { match stinger.http.Current.caller() { .Some(c) => "${c.id} ${c.admin}", .None => "" } }
+    fn change() -> str { "changed" }
+    fn accounts(mut r: http.At<Pages.Http.Routes>) -> http.Response { Pages.Http.handle(mut r) }
+}
+
+fn all_rules() -> Vec<stinger.http.Rule> {
+    let all = stinger.http.rules("", Home.Http.contract(), Home.access())
+    for rule in stinger.http.rules("", Pages.Http.contract(), Pages.access()) { all.push(rule.clone()) }
+    all
+}
+
+const HERE: str = "Host: localhost:8080\r\nOrigin: http://localhost:8080\r\nAccept: text/html"
+
+fn post(path: str, form: str, headers: str = HERE) -> http.Response needs { http.App } {
+    http.call(.Post, path, "$headers\r\nContent-Type: application/x-www-form-urlencoded", form)
+}
+fn get(path: str, headers: str = HERE) -> http.Response needs { http.App } { http.call(.Get, path, headers) }
+fn text(res: http.Response) -> str { match res.body { .Text(t) => t.clone(), _ => "" } }
+fn goes_to(res: http.Response) -> str { if res.status == 303 { res.header("Location") ?? "" } else { "${res.status}" } }
+fn cookie(res: http.Response) -> str { (res.header("Set-Cookie") ?? "").split(";")[0].clone() }
+
+/// Puts a setup code into the database, as a starting server does.
+fn add_code(code: str) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO setup (key) VALUES (${"code:${digest(code)}"})".exec()? }
+
+fn setup_and_sessions() needs { http.App, sql.Db } fails { sql.Error } {
+    assert goes_to(get("/")) == "/login"
+    assert goes_to(get("/login")) == "/setup"
+    add_code("right")?
+    let wrong = post("/setup", "code=wrong&email=ada%40example.com&password=correct+horse")
+    assert wrong.status == 422
+    assert text(wrong).contains("Must be the code from the server&#39;s log.")
+    let short = post("/setup", "code=right&email=ada&password=short")
+    assert text(short).contains("Must be an email address.")
+    assert text(short).contains("Must have at least 8 characters.")
+    assert !text(short).contains("value=\"short\"")
+
+    let made = post("/setup", "code=right&email=+Ada%40Example.com&password=correct+horse")
+    assert goes_to(made) == "/"
+    // Setup is closed for good, also for somebody who knows a code.
+    add_code("second")?
+    assert goes_to(get("/setup?code=second")) == "/login"
+    assert goes_to(post("/setup", "code=second&email=eve%40example.com&password=correct+horse")) == "/login"
+    assert sql"SELECT count(*) FROM accounts".scalar<i64>()? == 1
+
+    let mine = cookie(made)
+    assert text(get("/", "$HERE\r\nCookie: $mine")).ends_with(" true")
+    assert text(get("/", "Host: localhost\r\nAuthorization: Bearer ${mine.split("=")[1]}")).ends_with(" true")
+    assert get("/", "Cookie: session=0000").status == 401
+    // The database holds no token that would open a session.
+    assert sql"SELECT count(*) FROM sessions WHERE token_hash = ${mine.split("=")[1]}".scalar<i64>()? == 0
+
+    // Another site can use neither the cookie nor the sign-in form.
+    assert post("/change", "", "Host: localhost:8080\r\nCookie: $mine\r\nOrigin: https://evil.example").status == 403
+    assert post("/change", "", "$HERE\r\nCookie: $mine").status == 200
+    for path in ["/login", "/setup", "/logout"] { assert post(path, "email=ada%40example.com&password=correct+horse", "Host: localhost:8080\r\nOrigin: https://evil.example").status == 403 }
+    assert post("/login", "email=ada%40example.com&password=correct+horse", "Host: localhost:8080").status == 403
+
+    let again = post("/login", "email=ADA%40example.com&password=correct+horse")
+    let second = cookie(again)
+    assert second != mine
+    let out = post("/logout", "", "$HERE\r\nCookie: $mine")
+    assert goes_to(out) == "/login"
+    assert cookie(out) == "session="
+    assert goes_to(get("/", "$HERE\r\nCookie: $mine")) == "/login"
+    assert get("/", "$HERE\r\nCookie: $second").status == 200
+    let _ = sql"UPDATE sessions SET expires_at = ${1i64}".exec()?
+    assert goes_to(get("/", "$HERE\r\nCookie: $second")) == "/login"
+}
+
+fn sign_in() needs { http.App, sql.Db, crypto.Crypto, std.sys.Random } fails { sql.Error } {
+    add_code("right")?
+    let _ = post("/setup", "code=right&email=ada%40example.com&password=correct+horse")
+    let unknown = post("/login", "email=bob%40example.com&password=correct+horse")
+    let wrong = post("/login", "email=ada%40example.com&password=wrong")
+    assert unknown.status == 422
+    assert wrong.status == 422
+    assert text(unknown).replace("bob", "ada") == text(wrong)
+
+    for (next, want) in [
+        ("", "/"), ("/notes?page=2", "/notes?page=2"), ("https://evil.example", "/"), ("//evil.example", "/"), ("/\\evil.example", "/"),
+        ("javascript:alert(1)", "/"), ("/a\r\nSet-Cookie: x=1", "/"), ("/login?next=/login", "/"), ("\t//evil.example", "/"),
+    ] {
+        let encoded = ""
+        std.url.encode_component(mut encoded, next)
+        let to = goes_to(post("/login", "email=ada%40example.com&password=correct+horse&next=$encoded"))
+        assert "$next: $to" == "$next: $want"
+    }
+    // A hash that was made with other parameters is replaced at the next sign-in.
+    let old = provide { Passwords.Argon2(.{ mem_kib: 16, iterations: 1, parallelism: 1 }, 1) } { Passwords.hash("correct horse") ?? "" }
+    let _ = sql"UPDATE accounts SET password_hash = $old".exec()?
+    assert post("/login", "email=ada%40example.com&password=wrong").status == 422
+    assert sql"SELECT password_hash FROM accounts".scalar<str>()? == old
+    assert goes_to(post("/login", "email=ada%40example.com&password=correct+horse")) == "/"
+    assert sql"SELECT password_hash FROM accounts".scalar<str>()?.starts_with("$$argon2id$$v=19$$m=8,")
+
+    assert goes_to(get("/?tab=open")) == "/login?next=%2F%3Ftab%3Dopen"
+
+    // Only this machine may use plain HTTP. Elsewhere the cookie needs HTTPS and belongs to one host.
+    let local = post("/login", "email=ada%40example.com&password=correct+horse")
+    assert !(local.header("Set-Cookie") ?? "").contains("Secure")
+    let public = post("/login", "email=ada%40example.com&password=correct+horse", "Host: app.example\r\nOrigin: https://app.example")
+    let header = public.header("Set-Cookie") ?? ""
+    for part in ["__Host-session=", "; Path=/", "; HttpOnly", "; SameSite=Lax", "; Secure"] { assert header.contains(part) }
+    let proxied = post("/login", "email=ada%40example.com&password=correct+horse", "Host: localhost:8080\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https")
+    assert (proxied.header("Set-Cookie") ?? "").contains("; Secure")
+}
+
+/// Provides an app over the database it is called with.
+fn behaviors() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, stinger.http.BadRoutes } {
+    provide { stinger.page.Assets.None, stinger.ui.ErrorPages("Test", "/login"), crypto.Unaudited, stinger.http.Current.Live } {
+        provide { stinger.db.TestDb(schema()) } {
+            provide { Passwords.Argon2(CHEAP, 2), Sessions, Pages.Live("Test"), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}) } { setup_and_sessions()? }
+        }
+        provide { stinger.db.TestDb(schema()) } {
+            provide { Passwords.Argon2(CHEAP, 2), Sessions, Pages.Live("Test"), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}) } { sign_in()? }
+        }
+    }
+}
+
+test "setup, sessions and signing in on sqlite" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory } { behaviors()? }
+}
+
+fn server_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
+}
+
+@tag("postgres")
+test "setup, sessions and signing in on postgres" {
+    provide { std.sys.Host, std.Log.Null, tls.Disabled, crypto.Unaudited } {
+        let pool = sql.pg.Pool.open_url(server_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { behaviors()? }
+    }
+}
+
+fn claim(n: u64) -> str needs { sql.Db, Passwords, stinger.http.Current, std.sys.Clock, std.sys.Random } {
+    match try set_up("code$n", "person$n@example.com", "correct horse") { .Ok(.Done { .. }) => "won", .Ok(_) => "refused", .Err(_) => "failed" }
+}
+
+/// Many people claim a new deployment at once, each with a code that is right.
+fn race() -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error } {
+    sql.exec_script(schema_1())?
+    for n in 0..8 { add_code("code$n")? }
+    let results: Vec<str> = []
+    provide { crypto.Unaudited, Passwords.Argon2(CHEAP, 8), stinger.http.Current.Live } {
+        scope {
+            let claims = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for n in 0..8 { claims.push_linear(fork { claim(n) }) }
+            for c in move claims { results.push(c.join_ok()) }
+        }
+    }
+    assert sql"SELECT count(*) FROM accounts".scalar<i64>()? == 1
+    results.sort()
+    results
+}
+
+const ONE_WINS: [str; 8] = ["refused", "refused", "refused", "refused", "refused", "refused", "refused", "won"]
+
+test "one of many setups at once wins on sqlite" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } { assert race()? == ONE_WINS }
+}
+
+@tag("postgres")
+test "one of many setups at once wins on postgres" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, crypto.Unaudited } {
+        let name = "stinger_setup_${std.sys.Process.pid()}"
+        let server = sql.pg.Pool.open_url(server_url())?
+        defer server.close()
+        provide { sql.pg.Pooled(server) } {
+            let _ = sql.exec("CREATE DATABASE $name", [])?
+            defer { let _ = (try sql.exec("DROP DATABASE $name WITH (FORCE)", [])).ok() }
+            let parts = server_url().split("/")
+            let pool = sql.pg.Pool.open_url("${std.text.join(parts.slice(0, parts.len() - 1), "/")}/$name")?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert race()? == ONE_WINS }
+        }
+    }
+}
