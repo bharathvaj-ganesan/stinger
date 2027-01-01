@@ -1,0 +1,53 @@
+/// The page without a browser: messages in, state and requests out.
+namespace app
+
+fn {{one}}_sample(id: str) -> {{One}} {
+    {{One}} {
+        id: id.clone(), {{title}}: "First",
+        {{plain_values}}
+        created_at: "",
+    }
+}
+
+fn {{many}}_opened() -> {{Many}}Page { {{Many}}Page { {{many}}: stinger.ui.Loaded.ready({{Many}}.Page { items: [{{one}}_sample("1")], total: 1 }) } }
+
+fn {{many}}_html(s: {{Many}}Page) -> str { stinger.page.Page.draw(s).into_str() }
+
+test "{{labels}}: the form opens, shows its limits and sends what was typed" {
+    let s = {{many}}_opened()
+    let cmds = stinger.page.Commands.none<{{Many}}Page.Msg>()
+    {{Many}}Page.on(mut s, .Edit { {{one}}: {{one}}_sample("1") }, mut cmds)
+    assert {{many}}_html(s).contains("Edit {{label}}")
+    {{Many}}Page.on(mut s, .Typed { name: "{{title}}", text: "x".repeat({{too_long}}) }, mut cmds)
+    {{Many}}Page.on(mut s, .Save, mut cmds)
+    assert cmds.sent().is_empty()
+    assert {{many}}_html(s).contains("Must have at most")
+    {{Many}}Page.on(mut s, .Typed { name: "{{title}}", text: "{{changed}}" }, mut cmds)
+    {{Many}}Page.on(mut s, .Save, mut cmds)
+    // A second click does nothing while the first is on its way.
+    {{Many}}Page.on(mut s, .Save, mut cmds)
+    assert cmds.sent().len() == 1
+    assert cmds.sent()[0].starts_with("PUT /api/{{path}}/1 ") && cmds.sent()[0].contains("\"{{title}}\":\"{{changed}}\"")
+    {{Many}}Page.on(mut s, .Saved { reply: stinger.page.Reply.ok({{one}}_sample("1")) }, mut cmds)
+    assert !s.open
+}
+
+test "{{labels}}: deleting asks first" {
+    let s = {{many}}_opened()
+    let cmds = stinger.page.Commands.none<{{Many}}Page.Msg>()
+    {{Many}}Page.on(mut s, .Ask { {{one}}: {{one}}_sample("1") }, mut cmds)
+    assert cmds.sent().is_empty()
+    {{Many}}Page.on(mut s, .Delete, mut cmds)
+    assert cmds.sent() == ["DELETE /api/{{path}}/1"]
+}
+
+test "{{labels}}: the page says when there is nothing, and when it could not load" {
+    let s = {{many}}_opened()
+    let cmds = stinger.page.Commands.none<{{Many}}Page.Msg>()
+    s.{{many}} = stinger.ui.Loaded.ready({{Many}}.Page { items: [], total: 0 })
+    assert {{many}}_html(s).contains("No {{labels}} yet")
+    s.{{many}} = .Loading
+    let away = stinger.http.Problem { status: 0, code: "no_answer", title: "" }
+    {{Many}}Page.on(mut s, .Loaded { of: s.filter.clone(), reply: stinger.page.Reply.failed(away) }, mut cmds)
+    assert {{many}}_html(s).contains("Could not load the {{labels}}")
+}

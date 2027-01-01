@@ -33,7 +33,7 @@ layer Leaving.Traced: Leaving needs { sql.Db } {
 
 fn own_schema() -> Vec<sql.Migration> {
     let all = schema()
-    all.push(sql.Migration { version: 3, name: "left", up: "CREATE TABLE left_accounts (id TEXT PRIMARY KEY)" })
+    all.push(sql.Migration { version: 4, name: "left", up: "CREATE TABLE left_accounts (id TEXT PRIMARY KEY)" })
     all
 }
 
@@ -91,6 +91,13 @@ fn own_behaviors() needs { http.App, sql.Db } fails { sql.Error, std.json.Bad } 
     for wrong in ["x", "%25", "${on_phone[..31]}_"] { assert as_user(laptop, .Delete, "/sessions/$wrong").status == 404 }
     assert as_user(laptop, .Delete, "/sessions/$on_phone").status == 204
     assert as_user(phone, .Get, "").status == 401
+
+    // A name of one's own, and none again.
+    let named = std.json.decode<Me.Info>(text(as_user(laptop, .Put, "/name", "{\"name\": \"  Bob <b> \"}")))?
+    assert named.name == "Bob <b>" && std.json.decode<Me.Info>(text(as_user(laptop, .Get, "")))? == named
+    assert std.json.decode<Me.Info>(text(as_user(other, .Get, "")))?.name == ""
+    assert as_user(laptop, .Put, "/name", "{\"name\": \"${"x".repeat(101)}\"}").status == 422
+    assert std.json.decode<Me.Info>(text(as_user(laptop, .Put, "/name", "{\"name\": \"\"}")))? == bob
 
     // A new password ends the other sessions, and needs the old one.
     let tablet = sign_in_as("bob@example.com", "battery staple", "Tablet")

@@ -1,0 +1,90 @@
+/// The {{labels}} of a person: their limits, their API and their queries. `{{many}}_page.blood` is the page.
+///
+/// Made with `stinger generate resource {{command}}`. It is yours now: change what you like.
+namespace app
+
+@derive(sql.Row, std.Json, std.JsonSchema, Eq, Show)
+pub struct {{One}} {
+    id: str,
+    {{row_fields}}
+    created_at: str,
+}
+
+/// What a person or a program may send. The form on the page shows the same limits.
+@derive(std.Json, std.JsonSchema, stinger.http.Input)
+pub struct {{One}}.Input {
+    {{input_fields}}
+}
+
+/// Up to 50 of the {{labels}}, and how many there are in all.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct {{Many}}.Page { items: Vec<{{One}}>, total: i64 }
+
+@derive(http.Api, stinger.http.Declared, stinger.page.Calls)
+pub service {{Many}} {
+    /// The caller's {{labels}}, newest first. `q` finds text, and `page` counts from 1.
+    @http.get(path: "/") @stinger.http.session
+    @http.query_params({{list_names}})
+    fn list({{list_params}}) -> {{Many}}.Page fails { http.Answered }
+
+    @http.get(path: "/{id}") @stinger.http.session
+    fn get(id: str) -> {{One}} fails { http.Answered }
+
+    @http.post(path: "/", status: 201) @stinger.http.session
+    @http.body(input)
+    fn create(input: {{One}}.Input) -> {{One}} fails { http.Answered }
+
+    @http.put(path: "/{id}") @stinger.http.session
+    @http.body(input)
+    fn update(id: str, input: {{One}}.Input) -> {{One}} fails { http.Answered }
+
+    @http.delete(path: "/{id}", status: 204) @stinger.http.session
+    fn delete(id: str) fails { http.Answered }
+}
+
+const {{ONE}}_COLUMNS: sql.Query = sql.frag("id, {{selected}}, created_at")
+
+/// Every query is limited to the caller, so nobody sees or changes the {{labels}} of somebody else.
+pub layer {{Many}}.Sql: {{Many}} needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } {
+    fn list({{list_params}}) -> {{Many}}.Page fails { http.Answered } {
+        let wanted = sql.where_all([
+            sql"account_id = ${stinger.http.caller_id()}",
+            sql.opt(stinger.db.given(q)) { text => sql"lower({{searched}}) LIKE ${stinger.db.containing(text)} ESCAPE '!'" },
+            {{wanted}}
+        ])
+        let skip = (std.num.clamp(page ?? 1, 1, 1_000_000) - 1) * 50
+        {{Many}}.Page {
+            items: stinger.http.db(try sql"SELECT ${{ONE}}_COLUMNS FROM {{many}} $wanted ORDER BY id DESC LIMIT 50 OFFSET $skip".query_as<{{One}}>())?,
+            total: stinger.http.db(try sql"SELECT count(*) FROM {{many}} $wanted".scalar<i64>())?,
+        }
+    }
+
+    fn get(id: str) -> {{One}} fails { http.Answered } {
+        stinger.http.db(try sql"SELECT ${{ONE}}_COLUMNS FROM {{many}} WHERE id = $id AND account_id = ${stinger.http.caller_id()}".query_one<{{One}}>())?
+    }
+
+    fn create(input: {{One}}.Input) -> {{One}} fails { http.Answered } {
+        stinger.http.valid(input)?
+        {{refer}}
+        stinger.http.db(try sql"""
+            INSERT INTO {{many}} (id, account_id, {{names}}, created_at)
+            VALUES (${stinger.http.new_id()?}, ${stinger.http.caller_id()}, {{values}}, ${stinger.http.now()})
+            RETURNING ${{ONE}}_COLUMNS
+            """.returning_one<{{One}}>())?
+    }
+
+    fn update(id: str, input: {{One}}.Input) -> {{One}} fails { http.Answered } {
+        stinger.http.valid(input)?
+        {{refer}}
+        stinger.http.db(try sql"""
+            UPDATE {{many}} SET {{sets}}
+            WHERE id = $id AND account_id = ${stinger.http.caller_id()} RETURNING ${{ONE}}_COLUMNS
+            """.returning_one<{{One}}>())?
+    }
+
+    fn delete(id: str) fails { http.Answered } {
+        let gone = stinger.http.db(try sql"DELETE FROM {{many}} WHERE id = $id AND account_id = ${stinger.http.caller_id()}".exec())?
+        if gone == 0 { fail stinger.http.problem(404, "not_found", "") }
+    }
+}
+{{reference_functions}}

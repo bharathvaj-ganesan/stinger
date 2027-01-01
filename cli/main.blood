@@ -4,6 +4,8 @@ namespace stinger.cli
 const USAGE: str = """
     Usage:
       stinger new <name> [--db sqlite|postgres]   make a project
+      stinger generate resource <name> <field:type> ... [--dry-run]
+                                                  add a table with its API and its page
       stinger dev                                 build, migrate and serve, again after each change
       stinger build [--json]                      make one program for a server: bin/server
       stinger check [--json]                      check and lint the project
@@ -42,6 +44,7 @@ fn run(args: Vec<str>) -> u8
     let rest = args.slice(std.num.min(1, args.len()), args.len())
     match if args.is_empty() { "help" } else { args[0] } {
         "new" => new_project(rest)?,
+        "generate" => generate(rest)?,
         "dev" => dev_project(rest)?,
         "build" => build_project(rest)?,
         "check" => check_project(rest)?,

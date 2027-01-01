@@ -11,7 +11,7 @@ Every operation of every service carries one of these. The server does not start
 | `@stinger.http.admin` | Super admins, who run the app |
 
 These say who may *call* an operation. Whose data it returns is up to your queries: limit each to
-`stinger.http.Current.caller()`, as the example's `owner()` does. There are no other roles yet. Add a column or a table of your own for
+`stinger.http.Current.caller()`. `stinger.http.caller_id()` is the ID of the account. There are no other roles yet. Add a column or a table of your own for
 them, and check it in your operations.
 
 ## Accounts

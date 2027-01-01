@@ -20,5 +20,30 @@ test "limits are checked and can be read" {
     // A browser counts one emoji as two characters.
     assert wrong("aaaa😀", "", "") == "name must have at most 5 characters"
     assert wrong("aaa😀", "@b", "") == "mail must be an email address"
-    assert Person.fields().name == Field { name: "name", required: true, min: 0, max: 5, email: false }
+    assert Person.fields().name == Field { name: "name", required: true, max: 5 }
+}
+
+@derive(Input)
+struct Order {
+    @Input(date: true) due: str,
+    @Input(required: true, choices: "open,closed") state: str,
+    @Input(least: 1, most: 10) count: i64,
+    @Input(least: -1) price: Option<f64>,
+    note: Option<str>,
+}
+
+fn faults(o: Order) -> str { std.text.join(["${e.field} ${e.message}" for e in Input.problems(o)], "; ") }
+
+test "dates, choices and numbers have limits too" {
+    let good = Order { due: "2028-02-29", state: "open", count: 10, price: .Some(-1.0), note: .None }
+    assert faults(good) == ""
+    assert faults(Order { due: "", price: .None, ..good.clone() }) == ""
+    for due in ["2027-02-29", "2027-1-1", "tomorrow", "2027-13-01", "2027-01-01T"] { assert faults(Order { due: due.clone(), ..good.clone() }) == "due must be a date such as 2027-01-31" }
+    for state in ["", "Open", "open,closed"] { assert faults(Order { state: state.clone(), ..good.clone() }).starts_with("state must") }
+    assert faults(Order { count: 0, price: .Some(-1.5), ..good.clone() }).contains("count must be at least 1")
+    assert faults(Order { count: 11, price: .Some(-1.5), ..good.clone() }).contains("price must be at least -1")
+    let f = Order.fields()
+    assert (f.count.whole, f.count.least, f.price.whole, f.price.most) == (true, .Some(1), false, .None)
+    assert f.state.choices == ["open", "closed"]
+    assert f.due.date
 }

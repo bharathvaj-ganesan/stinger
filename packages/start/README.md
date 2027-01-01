@@ -7,8 +7,7 @@ fn serve(c: stinger.start.Config) -> u8 needs { stinger.start.Machine, sql.Db } 
     provide {
         stinger.admin.Inbox.Live(2000), stinger.start.Base, stinger.start.Logs,
         stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None, stinger.page.Assets.Live(app.built_assets(), ".stinger/web"),
-        app.Todos.Sql, app.TodoJobs.Live, app.TodoJobs.Jobs.Handlers, app.TodoTools.Live, app.TodoTools.Mcp,
-        stinger.shell.Shell.Of(app.shell()), app.Screens.Live, app.Site.Live, app.Site.Http.App,
+        app.Resources, stinger.shell.Shell.Of(app.shell()), app.Screens.Live, app.Site.Live, app.Site.Http.App,
     } { stinger.start.serve(c, app.access_rules()) }
 }
 ```
@@ -16,9 +15,9 @@ fn serve(c: stinger.start.Config) -> u8 needs { stinger.start.Machine, sql.Db } 
 `examples/todos/server/app.blood` is the whole of it. `serve.blood` has the one order of everything around the app, with the
 reasons. Change it there and every app follows.
 
-- **A resource** adds its layer to the list, and its routes and rules to the app's `Site`.
-- **Jobs** add two: `TodoJobs.Live` and the derived `TodoJobs.Jobs.Handlers`.
-- **AI tools** add two: `TodoTools.Live` and the derived `TodoTools.Mcp`.
+- **A resource** adds its layer to `Resources` in `app/routes.blood`, and its routes and rules to the app's `Site`.
+- **Jobs** add two there: `TodoJobs.Live` and the derived `TodoJobs.Jobs.Handlers`.
+- **AI tools** add two there: `TodoTools.Live` and the derived `TodoTools.Mcp`.
 - **Turning a feature off** is `features: .{ mcp: false }` in the `Config`, or `files` or `passkeys`. Its routes answer 404. Leave
   its section out of `Config.sections` of the shell as well.
 
@@ -85,7 +84,8 @@ wait longer and longer, as `stinger.auth` describes. `limits` in the `Config` re
 
 ## Tables and cleanup
 
-An app's migrations begin with `stinger.start.migrations()`, versions 1 to 7. Its own start at 8. The job `stinger.cleanup` deletes
+An app's migrations begin with `stinger.start.migrations()`, versions 1 to 7. Its own follow, each with the next free number. Names of accounts came later, so an app adds
+`.{ version: N, name: "account_names", up: stinger.auth.schema_3() }` with its next version. A new project has it. The job `stinger.cleanup` deletes
 what has expired in every package, once an hour.
 
 ## Not joined

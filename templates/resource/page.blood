@@ -1,0 +1,137 @@
+/// The page of the {{labels}}. The server draws it once, and the browser runs the same code from there.
+namespace app
+
+/// What the page shows of the list. It is in the address, so a reload or a link shows the same.
+@derive(http.Query, std.Json, Eq)
+struct {{Many}}.Filter { q: str = "", {{filter_fields}}page: u64 = 1 }
+
+/// Everything the page shows. All of it is sent to the browser.
+@derive(std.Json)
+struct {{Many}}Page {
+    {{many}}: stinger.ui.Loaded<{{Many}}.Page>,
+    filter: {{Many}}.Filter = .{},
+    {{choices_state}}
+    form: stinger.ui.Form = stinger.ui.Form.of([]),
+    open: bool = false,
+    /// The {{label}} in the form, or "" for a new one.
+    editing: str = "",
+    /// The {{label}} that somebody is asked about before it is deleted.
+    deleting: Option<{{One}}> = .None,
+    doing: stinger.shell.Doing = stinger.shell.Doing.none(),
+}
+
+@derive(std.Json)
+enum {{Many}}Page.Msg {
+    Filter { to: {{Many}}.Filter },
+    Reload,
+    Loaded { of: {{Many}}.Filter, reply: stinger.page.Reply<{{Many}}.Page> },
+    New,
+    Edit { {{one}}: {{One}} },
+    Typed { name: str, text: str },
+    Save,
+    Saved { reply: stinger.page.Reply<{{One}}> },
+    Close,
+    Ask { {{one}}: {{One}} },
+    Keep,
+    Delete,
+    Deleted { reply: stinger.page.Reply<stinger.page.Done> },
+}
+
+const {{MANY}}: {{Many}}.Calls = {{Many}}.Calls { base: "/api/{{path}}" }
+
+fn {{Many}}Page.on(mut s: {{Many}}Page, move msg: {{Many}}Page.Msg, mut cmds: stinger.page.Commands<{{Many}}Page.Msg>) {
+    match move msg {
+        .Filter { to } => { s.filter = to; cmds.address(stinger.page.address("/{{path}}", s.filter)); s.load(mut cmds) },
+        .Reload => { s.{{many}}.ask(); s.load(mut cmds) },
+        // An answer to an older search may come late.
+        .Loaded { of, reply } => if of == s.filter { s.{{many}}.take(reply.result()) },
+        .New => { s.editing = ""; s.open = true; s.form = stinger.ui.Form.of([{{new_values}}]) },
+        .Edit { {{one}} } => {
+            s.editing = {{one}}.id.clone()
+            s.open = true
+            s.form = stinger.ui.Form.of([
+                {{edit_values}}
+            ])
+        },
+        .Typed { name, text } => s.form.set(name, text),
+        .Save => {
+            let input = {{One}}.Input {
+                {{read_values}}
+            }
+            if s.form.accepts(stinger.http.Input.problems(input)) && s.doing.start("save") {
+                cmds.call(if s.editing == "" { {{MANY}}.create(input) } else { {{MANY}}.update(s.editing, input) }, { move reply => {{Many}}Page.Msg.Saved { reply } })
+            }
+        },
+        .Saved { reply } => match s.doing.settle("save", reply) {
+            .Ok({{one}}) => { s.open = false; cmds.say(.{ title: "${{{one}}.{{title}}} is saved" }); s.load(mut cmds) },
+            .Err(p) => s.form.refused(p),
+        },
+        .Close => s.open = false,
+        .Ask { {{one}} } => s.deleting = .Some({{one}}),
+        .Keep => s.deleting = .None,
+        .Delete => if s.deleting is .Some({{one}}) && s.doing.start("delete") { cmds.call({{MANY}}.delete({{one}}.id), { move reply => {{Many}}Page.Msg.Deleted { reply } }) },
+        .Deleted { reply } => {
+            let _ = s.doing.end("delete", reply, mut cmds, done: "The {{label}} is deleted", failed: "The {{label}} is still there")
+            s.deleting = .None
+            s.load(mut cmds)
+        },
+    }
+}
+
+fn {{Many}}Page.load(mut s: {{Many}}Page, mut cmds: stinger.page.Commands<{{Many}}Page.Msg>) {
+    let of = s.filter.clone()
+    cmds.call({{MANY}}.list({{of_args}}), { move reply => {{Many}}Page.Msg.Loaded { of: of.clone(), reply } })
+}
+
+impl stinger.page.Page for {{Many}}Page {
+    fn name() -> str { "{{many}}" }
+
+    fn title(s: Self) -> str { "{{Labels}}" }
+
+    fn draw(s: Self) -> html.Html {
+        let search = html.Attrs.new().set("name", "q").set("type", "search").set("placeholder", "Search").set("value", s.filter.q)
+        let nothing = if {{unfiltered}} { stinger.ui.empty("No {{labels}} yet", "Add the first one with the button above.") } else { stinger.ui.empty("Nothing matches", "Try another search or filter.", icon: .Search) }
+        let content = html"""
+            <div class="row" ${stinger.page.on_return({{Many}}Page.Msg.Reload)}>
+            ${stinger.ui.field("Search {{labels}}", search, "", hide_label: true, on: .Some(stinger.page.input({ text => {{Many}}Page.Msg.Filter { to: {{Many}}.Filter { q: text.clone(), page: 1, ..s.filter.clone() } } })))}
+            {{filter_controls}}
+            </div>
+            ${stinger.ui.card(stinger.ui.loaded(s.{{many}}, "the {{labels}}", loading: stinger.ui.skeleton_table({{column_count}}, 5), retry: stinger.page.click({{Many}}Page.Msg.Reload)) { page =>
+                if page.items.is_empty() { nothing.clone() } else { {{many}}_table(s, page.items) }
+            }, flush: true)}
+            ${if s.{{many}} is .Ready { value, .. } { stinger.ui.pagination_here(s.filter.page, (value.total.to_u64() + 49) / 50, { n => stinger.page.click({{Many}}Page.Msg.Filter { to: {{Many}}.Filter { page: n, ..s.filter.clone() } }) }) } else { html.Html.empty() }}
+            ${{{one}}_form(s)}
+            ${stinger.ui.confirm("delete", "Delete ${if s.deleting is .Some(p) { p.{{title}}.clone() } else { "this {{label}}" }}?", "Delete", stinger.page.click({{Many}}Page.Msg.Delete),
+                text: "This cannot be undone.", danger: true, busy: s.doing.is("delete"), open: s.deleting is .Some, close: .Some(stinger.page.click({{Many}}Page.Msg.Keep)))}
+            """
+        stinger.ui.page("{{Labels}}", content, actions: stinger.ui.button("New {{label}}", stinger.page.click({{Many}}Page.Msg.New), icon: .Plus))
+    }
+}
+
+fn {{many}}_table(s: {{Many}}Page, all: [{{One}}]) -> html.Html {
+    let columns = [{{table_columns}}, stinger.ui.Column { label: "Actions", right: true, hide_label: true }]
+    stinger.ui.table("{{Labels}}", columns, [
+        stinger.ui.row(x.id, [
+            {{table_cells}}
+            html"""
+                ${stinger.ui.button("Edit ${x.{{title}}}", stinger.page.click({{Many}}Page.Msg.Edit { {{one}}: x.clone() }), look: .Quiet, size: .Small, icon: .Edit, icon_only: true)}
+                ${stinger.ui.button("Delete ${x.{{title}}}", stinger.page.click({{Many}}Page.Msg.Ask { {{one}}: x.clone() }), look: .Quiet, size: .Small, icon: .Trash, icon_only: true)}
+                """,
+        ]) for x in all
+    ])
+}
+
+/// The dialog to add or change a {{label}}. It is always drawn, so that the focus finds its way back.
+fn {{one}}_form(s: {{Many}}Page) -> html.Html {
+    let fields = {{One}}.Input.fields()
+    let content = html"""
+        <form id="{{one}}" class="stack" novalidate ${stinger.page.submit({{Many}}Page.Msg.Save)}>${s.form.problem()}
+        {{form_lines}}
+        </form>
+        """
+    stinger.ui.dialog("{{one}}-dialog", if s.editing == "" { "New {{label}}" } else { "Edit {{label}}" }, content,
+        footer: stinger.ui.submit("Save", busy: s.doing.is("save"), more: html.Attrs.new().set("form", "{{one}}")),
+        open: s.open, close: .Some(stinger.page.click({{Many}}Page.Msg.Close)), keep: true)
+}
+
+fn {{one}}_typed(name: str) -> html.Attr { stinger.page.input({ text => {{Many}}Page.Msg.Typed { name: name.clone(), text: text.clone() } }) }

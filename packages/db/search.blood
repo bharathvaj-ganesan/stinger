@@ -1,0 +1,19 @@
+namespace stinger.db
+
+/// The pattern for `LIKE ... ESCAPE '!'` that finds `text` anywhere. Wildcards in the text mean themselves:
+///
+///     sql"... WHERE lower(title) LIKE ${stinger.db.containing(q)} ESCAPE '!'"
+pub fn containing(text: str) -> str {
+    "%${std.text.ascii_lower_str(text.trim()).replace("!", "!!").replace("%", "!%").replace("_", "!_")}%"
+}
+
+/// What was sent for a search or a filter. An empty text asks for nothing.
+pub fn given(text: Option<str>) -> Option<str> { match text { .Some(t) if t.trim() != "" => .Some(t.trim().clone()), _ => .None } }
+
+@derive(sql.Row)
+priv struct Choice { id: str, label: str }
+
+/// Rows to choose from in a form, as `(id, label)`, from a query for an `id` and a `label`.
+pub fn choices(query: sql.Query) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    [(c.id.clone(), c.label.clone()) for c in query.query_as<Choice>()?]
+}

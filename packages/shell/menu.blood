@@ -29,17 +29,19 @@ priv enum Does { Go { path: str }, Theme { value: str }, SignOut }
 priv struct Entry {
     label: str, group: str, does: Does, icon: stinger.ui.Icon = .None,
     shortcut: str = "", words: str = "", suggested: bool = false,
+    /// Leads to where the person is.
+    here: bool = false,
 }
 
 /// Everything this person may do, in groups.
-priv fn entries(c: Config, pages: [Destination], sections: [Destination], admin: bool) -> Vec<Entry> {
+priv fn entries(at: str, c: Config, pages: [Destination], sections: [Destination], admin: bool) -> Vec<Entry> {
     let all: Vec<Entry> = []
-    for p in pages { all.push(Entry { label: p.label.clone(), group: "Pages", does: .Go { path: p.path.clone() }, icon: p.icon.clone(), shortcut: p.shortcut.clone(), words: p.words.clone(), suggested: p.primary }) }
+    for p in pages { all.push(Entry { label: p.label.clone(), group: "Pages", does: .Go { path: p.path.clone() }, icon: p.icon.clone(), shortcut: p.shortcut.clone(), words: p.words.clone(), suggested: p.primary, here: p.holds(at) }) }
     for x in c.commands {
         if x.admin && !admin { continue }
         all.push(Entry { label: x.label.clone(), group: x.group.clone(), does: .Go { path: x.path.clone() }, icon: x.icon.clone(), words: x.words.clone(), suggested: x.suggested })
     }
-    for p in sections { all.push(Entry { label: p.label.clone(), group: "Settings", does: .Go { path: p.path.clone() }, icon: p.icon.clone(), words: "${p.words} ${p.finds}" }) }
+    for p in sections { all.push(Entry { label: p.label.clone(), group: "Settings", does: .Go { path: p.path.clone() }, icon: p.icon.clone(), words: "${p.words} ${p.finds}", here: p.holds(at) }) }
     for (value, label, icon) in [("", "System theme", stinger.ui.Icon.Monitor), ("light", "Light theme", .Sun), ("dark", "Dark theme", .Moon)] {
         all.push(Entry { label: label.clone(), group: "Theme", does: .Theme { value: value.clone() }, icon: icon.clone(), words: "appearance mode color" })
     }
@@ -153,7 +155,7 @@ priv fn entry_row(e: Entry, at: u64, active: bool) -> html.Html {
     let same = html.Attrs.new().set("id", "command-$at").set("class", "float-row").set("role", "option").set("tabindex", "-1").set("aria-selected", "$active").flag("data-active", active)
     let inside = html"${stinger.ui.icon(e.icon)}<span class=\"grow\">${e.label}</span>${html.when(e.shortcut != "") { keys_of(e.shortcut) }}"
     match e.does {
-        .Go { path } => html"<a href=\"$path\" $same>$inside</a>",
+        .Go { path } => html"<a href=\"$path\" $same ${html.attr_if("aria-current", "page", e.here)}>$inside</a>",
         .Theme { value } => html"<button type=\"button\" data-theme-choice=\"$value\" ${stinger.page.click(Commands.Msg.Open { open: false })} $same>$inside</button>",
         .SignOut => html"<button type=\"submit\" form=\"sign-out\" $same>$inside</button>",
     }

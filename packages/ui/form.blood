@@ -1,0 +1,107 @@
+/// A form that a page keeps as it is typed.
+namespace stinger.ui
+
+/// What stands in the fields, by name, with what is wrong. Everything is text, as in the browser: a
+/// number is read when the form is sent.
+///
+///     .Typed { name, text } => s.form.set(name, text),
+///     .Save => {
+///         let input = Todo.Input { title: s.form.text("title"), hours: s.form.whole("hours") }
+///         if s.form.accepts(stinger.http.Input.problems(input)) { ... }
+///     }
+@derive(std.Json, Eq)
+pub struct Form { priv values: Vec<Entry>, priv errors: Vec<stinger.http.FieldError>, priv refusal: str }
+
+@derive(std.Json, Eq)
+priv struct Entry { name: str, text: str }
+
+/// A form with these values. One that is not among them is empty.
+pub fn Form.of(values: [(str, str)]) -> Form { Form { values: [Entry { name: n.clone(), text: t.clone() } for (n, t) in values], errors: [], refusal: "" } }
+
+pub fn Form.set(mut f: Form, name: str, text: str) {
+    f.errors.retain({ e => e.field != name })
+    f.refusal = ""
+    for e in mut f.values { if e.name == name { e.text = text.clone(); return } }
+    f.values.push(Entry { name: name.clone(), text: text.clone() })
+}
+
+pub fn Form.text(f: Form, name: str) -> str { for e in f.values { if e.name == name { return e.text.clone() } }; "" }
+pub fn Form.yes(f: Form, name: str) -> bool { f.text(name) == "true" }
+
+/// The number in a field. An empty field or another text is an error of the field, and 0 for now.
+pub fn Form.whole(mut f: Form, name: str) -> i64 { f.maybe_whole(name) ?? { f.missing(name); 0 } }
+pub fn Form.number(mut f: Form, name: str) -> f64 { f.maybe_number(name) ?? { f.missing(name); 0.0 } }
+
+/// The same for a field that may stay empty.
+pub fn Form.maybe_whole(mut f: Form, name: str) -> Option<i64> {
+    let text = f.text(name).trim()
+    if text == "" { return .None }
+    let n: Option<i64> = try std.num.parse_i64(text)
+    if n is .None { f.wrong(name, "must be a whole number") }
+    n
+}
+pub fn Form.maybe_number(mut f: Form, name: str) -> Option<f64> {
+    let text = f.text(name).trim()
+    if text == "" { return .None }
+    let n: Option<f64> = try std.num.parse_f64(text)
+    if n is .None { f.wrong(name, "must be a number") }
+    n
+}
+
+priv fn Form.missing(mut f: Form, name: str) { if f.error(name) == "" { f.wrong(name, "must not be empty") } }
+priv fn Form.wrong(mut f: Form, name: str, message: str) { f.errors.push(stinger.http.FieldError { field: name.clone(), message: message.clone() }) }
+
+/// Adds what the limits say to what could not be read. Whether the form may be sent.
+pub fn Form.accepts(mut f: Form, problems: [stinger.http.FieldError]) -> bool {
+    for p in problems { if f.error(p.field) == "" { f.errors.push(p.clone()) } }
+    f.errors.is_empty()
+}
+
+/// Shows what the server did not like, at the fields or above them.
+pub fn Form.refused(mut f: Form, p: stinger.http.Problem) {
+    f.errors = p.errors.clone()
+    f.refusal = if p.errors.is_empty() { reason(p) } else { "" }
+}
+
+/// What is wrong with a field, or "".
+pub fn Form.error(f: Form, name: str) -> str { error_of(f.errors, name) }
+
+/// Why the server refused the form as a whole.
+pub fn Form.problem(f: Form) -> html.Html { problem(f.refusal) }
+
+/// A labelled line for the field that `input` names: `s.form.line("Title", stinger.page.limits(fields.title), typed("title"))`.
+pub fn Form.line(f: Form, label: str, input: html.Attrs, on: html.Attr) -> html.Html {
+    let name = written(input, "name")
+    field(label, input.clone().set("value", f.text(name)), f.error(name), on: .Some(on.clone()))
+}
+
+/// The same with several lines of text.
+pub fn Form.area(f: Form, label: str, input: html.Attrs, on: html.Attr) -> html.Html {
+    let name = written(input, "name")
+    area(label, input, f.text(name), f.error(name), on: .Some(on.clone()))
+}
+
+/// The same with options to choose from, each `(value, label)`.
+pub fn Form.choice(f: Form, label: str, input: html.Attrs, options: [(str, str)], on: html.Attr) -> html.Html {
+    let name = written(input, "name")
+    select(label, input, options, f.text(name), f.error(name), on: .Some(on.clone()))
+}
+
+/// A value that may be missing as text, which is then empty.
+pub fn or_blank<T: std.Show>(value: Option<T>) -> str { match value { .Some(v) => "$v", .None => "" } }
+
+/// `in_progress` as a person reads it: "In progress".
+pub fn worded(name: str) -> str {
+    let text = name.replace("_", " ").replace("-", " ").trim()
+    if text == "" { "" } else { "${std.text.upper(text[0..1])}${text[1..]}" }
+}
+
+/// The label of a value among options such as those of a select, or "".
+pub fn label_of(options: [(str, str)], value: str) -> str { for (v, label) in options { if v == value { return label.clone() } }; "" }
+
+/// The options with an empty one before them, for a select in which nothing may be chosen.
+pub fn with_blank(label: str, options: [(str, str)]) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [("", label.clone())]
+    for (v, text) in options { all.push((v.clone(), text.clone())) }
+    all
+}

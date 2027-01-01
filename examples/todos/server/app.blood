@@ -21,7 +21,7 @@ fn run(args: Vec<str>, env: stinger.start.Env) -> u8
     }
 }
 
-/// A new resource adds its layer here, and its jobs or tools two: its own and the one derived from it.
+/// What the resources need is in `app.Resources`.
 fn serve(c: stinger.start.Config) -> u8
     needs { stinger.start.Machine, sql.Db } fails { stinger.files.Fault, std.os.Errno } {
     provide {
@@ -29,7 +29,6 @@ fn serve(c: stinger.start.Config) -> u8
         stinger.admin.Inbox.Live(2000), stinger.start.Base, stinger.start.Logs,
         stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None,
         stinger.page.Assets.Live(app.built_assets(), ".stinger/web"),
-        app.Todos.Sql, app.TodoJobs.Live, app.TodoJobs.Jobs.Handlers, app.TodoTools.Live, app.TodoTools.Mcp,
-        stinger.shell.Shell.Of(app.shell()), app.Screens.Live, app.Site.Live, app.Site.Http.App,
+        app.Resources, stinger.shell.Shell.Of(app.shell()), app.Screens.Live, app.Site.Live, app.Site.Http.App,
     } { stinger.start.serve(c, app.access_rules()) }
 }

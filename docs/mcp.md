@@ -26,7 +26,7 @@ pub layer TodoTools.Live: TodoTools needs { Todos } {
   super admins.
 - Types that a tool gives back need `std.Json` and `std.JsonSchema`.
 
-Each such service needs two layers in `server/app.blood`: `app.TodoTools.Live, app.TodoTools.Mcp`.
+Each such service needs two layers in `Resources`, in `app/routes.blood`: `TodoTools.Live, TodoTools.Mcp`.
 
 ## Connect a client
 

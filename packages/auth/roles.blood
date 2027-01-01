@@ -70,7 +70,7 @@ priv fn remove_or_refuse(account_id: str) needs { sql.Db, Leaving, stinger.http.
 /// exit status. Whoever can run it can also read the database, so it asks for nothing.
 pub fn admin_command(args: [str]) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
     if args.len() == 1 && args[0] == "list" {
-        for a in sql"SELECT id, email, role, created_at FROM accounts WHERE role = $SUPER_ADMIN ORDER BY email".query_as<Account>()? { std.sys.Stdio.write_out("${a.email}\n")? }
+        for a in sql"SELECT id, email, name, role, created_at FROM accounts WHERE role = $SUPER_ADMIN ORDER BY email".query_as<Account>()? { std.sys.Stdio.write_out("${a.email}\n")? }
         return 0
     }
     if args.len() != 2 || args[0] != "add" && args[0] != "remove" {

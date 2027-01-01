@@ -137,11 +137,16 @@ pub fn document(status: u16, title: str, body: html.Html) -> http.Response needs
         .with_header("Content-Security-Policy", POLICY)
 }
 
-/// The limits of a field as attributes of its input: `name`, `required`, `minlength`, `maxlength`.
+/// The limits of a field as attributes of its input: `name`, `required`, `minlength`, `maxlength`, and the
+/// type of a date or a number with its `min` and `max`.
 pub fn limits(f: stinger.http.Field) -> html.Attrs {
     let a = html.Attrs.new().set("name", f.name).flag("required", f.required)
     if f.min > 0 { a = a.set("minlength", "${f.min}") }
     if f.max > 0 { a = a.set("maxlength", "${f.max}") }
     if f.email { a = a.set("type", "email") }
+    if f.date { a = a.set("type", "date") }
+    if f.number { a = a.set("type", "number").set("step", if f.whole { "1" } else { "any" }) }
+    if f.least is .Some(n) { a = a.set("min", "$n") }
+    if f.most is .Some(n) { a = a.set("max", "$n") }
     a
 }

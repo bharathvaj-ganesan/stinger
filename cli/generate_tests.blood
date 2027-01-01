@@ -1,0 +1,103 @@
+namespace stinger.cli
+
+fn field_of(text: str) -> str {
+    try { "${parse_field(text)?}" } catch { Failure { message, .. } => message }
+}
+
+fn names_of(line: str) -> str {
+    try { let (n, _, _) = parse_resource(line.split(" "))?; "${n.type_one} ${n.type_many} /${n.path}" } catch { Failure { message, .. } => message }
+}
+
+test "a field is a name, a type and limits" {
+    let f = parse_field("code:text?:unique:min=2:max=8")?
+    assert f == Field { name: "code", kind: .Text, optional: true, unique: true, min: .Some(2), max: .Some(8) }
+    assert parse_field("state:choice(open,in_work)")?.kind == .Choice { of: ["open", "in_work"] }
+    assert parse_field("owner:ref(person)?")? == Field { name: "owner", kind: .Ref { to: "person" }, optional: true }
+}
+
+test "a field that cannot work is refused with the reason" {
+    for (field, why) in [
+        ("name", "name:type"), ("name:string", "no type \"string\""), ("Name:text", "is not a name"), ("a__b:text", "is not a name"), ("2nd:text", "is not a name"), ("match:text", "word of Blood"), ("order:int", "word of SQL"),
+        ("sql:text", "for something else"), ("id:text", "already"), ("page:int", "parameter of every list"), ("done:bool?", "yes or no"), ("due:date:unique", "only text and int"), ("due:date:max=3", "have limits"),
+        ("name:text:max=x", "not a whole number"), ("name:text:max=0", "1 to 1000000"), ("n:int:min=5:max=2", "min is more"), ("name:text:big", "is not unique"), ("s1:choice(a)", "at least two"), ("s1:choice(a,a)", "twice"), ("s1:choice(a,B)", "lower-case"), ("p:ref()", "is not a name"),
+    ] {
+        assert "$field: ${field_of(field).contains(why)}" == "$field: true"
+    }
+}
+
+test "a resource has names for code, addresses and people" {
+    assert names_of("project name:text") == "Project Projects /projects"
+    assert names_of("order_item name:text") == "OrderItem OrderItems /order-items"
+    assert names_of("category name:text") == "Category Categories /categories"
+    assert names_of("box name:text") == "Box Boxes /boxes"
+    assert names_of("person name:text --plural people") == "Person People /people"
+    for (line, why) in [
+        ("name:text", "is not a name"), ("projects name:text", "such as \"project\""), ("match name:text", "word of Blood"), ("project", "needs a field"), ("project size:int", "needs a field"),
+        ("project name:text name:int", "already"), ("project name:text --fast", "does not understand"), ("thing name:text --plural values", "word of SQL"), ("http name:text", "something else"),
+    ] { assert "$line: ${names_of(line).contains(why)}" == "$line: true" }
+}
+
+/// A small project in the folder, with the files of the example that the generator changes.
+fn project_in(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/app")?
+    for name in ["routes", "testing", "migrations", "todos"] { std.sys.write_text("$root/app/$name.blood", read("examples/todos/app/$name.blood")?)? }
+}
+
+fn planned(root: str, line: str) -> Vec<Change> needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let (n, fields, _) = parse_resource(line.split(" "))?
+    plan_resource(root, "templates/resource", n, fields)?
+}
+
+fn refusal_in(root: str, line: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = planned(root, line)?; "" } catch { Failure { message, .. } => message, _ => ? }
+}
+
+fn text_in(all: [Change], path: str) -> str { for c in all { if c.path == path { return c.text.clone() } }; "" }
+
+test "a resource is connected in every place" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("stinger")?
+        defer dir.close() ?? ()
+        let root = dir.join("shop")?
+        project_in(root)?
+        for c in planned(root, "project name:text:unique state:choice(on,off) todo:ref(todo)?")? { std.sys.write_text("$root/${c.path}", c.text)? }
+        let all = planned(root, "task title:text project:ref(project)")?
+        for c in all { assert !c.text.contains("{{") }
+        assert text_in(all, "app/migrations.blood").contains("version: 11,") && text_in(all, "app/migrations.blood").contains("project_id TEXT NOT NULL REFERENCES projects (id),")
+        assert text_in(all, "app/migrations.blood").contains("todo_id TEXT REFERENCES todos (id) ON DELETE SET NULL,")
+        for part in ["needs { Screens, Todos, Projects, Tasks } {", "    Tasks.Sql, TaskTools.Live, TaskTools.Mcp,", "t.is<TasksPage>()", "Tasks.access()", "project_options: task_project_options()?"] { assert text_in(all, "app/routes.blood").contains(part) }
+        assert text_in(all, "app/testing.blood").contains("tasks_refuse()?")
+    }
+}
+
+test "what is taken or not recognized is named" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("stinger")?
+        defer dir.close() ?? ()
+        let root = dir.join("shop")?
+        project_in(root)?
+        assert refusal_in(root, "project name:text")? == ""
+        for (line, why) in [
+            ("todo name:text", "app/todos.blood exists"), ("file name:text", "belongs to the framework"), ("site name:text --plural places", "has a \"Site\""), ("option name:text", "a name of Blood"), ("task name:text project:ref(project)", "no resource \"project\""),
+        ] { assert "$line: ${refusal_in(root, line)?.contains(why)}" == "$line: true" }
+
+        // A table that the framework made.
+        std.sys.Fs.make_dir_all("$root/vendor/stinger/mail")?
+        std.sys.write_text("$root/vendor/stinger/mail/mail.blood", "    CREATE TABLE letters (")?
+        assert refusal_in(root, "letter name:text")?.contains("vendor/stinger/mail/mail.blood makes a table \"letters\"")
+
+        for (file, before, after) in [
+            ("routes", "    t.unknown()", "    unknown(t)"), ("routes", "service Site {", "service Places {"), ("routes", "    all\n}", "    all.clone()\n}"), ("routes", "pub layer Resources = {", "pub layer Everything = {"),
+            ("testing", "fn checks()", "fn tests()"), ("migrations", "    ]\n", "    ].clone()\n"),
+        ] {
+            let was = read("$root/app/$file.blood")?
+            assert was.contains(before)
+            std.sys.write_text("$root/app/$file.blood", was.replace(before, after))?
+            let why = refusal_in(root, "project name:text")?
+            assert "$before: ${why.contains("app/$file.blood has no") && why.contains("nothing was written")}" == "$before: true"
+            std.sys.write_text("$root/app/$file.blood", was)?
+        }
+        std.sys.Fs.remove("$root/app/testing.blood")?
+        assert refusal_in(root, "project name:text")?.contains("There is no app/testing.blood")
+    }
+}

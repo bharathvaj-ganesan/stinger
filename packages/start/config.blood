@@ -80,6 +80,9 @@ priv struct Checked { proxies: stinger.limits.Proxies, party: stinger.passkeys.R
 priv fn checked(c: Config) -> Checked fails { BadStart } {
     let origin = c.env.origin_or_local()
     if c.env.admin_key is .Some(key) && key.expose().len() < 32 { fail BadStart { reason: "ADMIN_AUTH_KEY must have at least 32 characters." } }
+    if !c.migrations.any({ m => m.up == stinger.auth.schema_3() }) {
+        fail BadStart { reason: "Accounts have names now. Add this migration to those of the app, with its next version: `.{ version: 9, name: \"account_names\", up: stinger.auth.schema_3() }`." }
+    }
     let ip = std.sys.Ipv4Addr.parse(c.env.host) catch { _ => fail BadStart { reason: "HOST must be an IPv4 address such as 127.0.0.1 or 0.0.0.0, not \"${c.env.host}\"." } }
     Checked {
         proxies: stinger.limits.Proxies.parse([p.trim() for p in c.env.trusted_proxies.split(",") if p.trim() != ""]) catch {

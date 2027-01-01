@@ -1,0 +1,42 @@
+/// What the {{labels}} must do on any database. `checks` in testing.blood runs it.
+namespace app
+
+/// Makes one for the person with this token, and returns its ID.
+fn a_{{one}}(token: str) -> str needs { http.App } fails { std.json.Bad } {
+    {{before_sample}}
+    let made = send(.Post, "/api/{{path}}", token, "{{sample}}")
+    assert made.status == 201
+    std.json.decode<{{One}}>(text_of(made))?.id
+}
+
+fn {{many}}_work() needs { http.App } fails { std.json.Bad } {
+    let id = a_{{one}}("ada")?
+    let first = std.json.decode<{{One}}>(text_of(send(.Get, "/api/{{path}}/$id", "ada")))?
+    let found = std.json.decode<{{Many}}.Page>(text_of(send(.Get, "/api/{{path}}?q=${first.{{title}}}", "ada")))?
+    assert found == {{Many}}.Page { items: [first.clone()], total: 1 }
+    assert std.json.decode<{{Many}}.Page>(text_of(send(.Get, "/api/{{path}}?q=nothing-like-it", "ada")))?.total == 0
+
+    let input = std.json.decode<{{One}}.Input>(std.json.encode(first))?
+    input.{{title}} = "{{changed}}"
+    let changed = std.json.decode<{{One}}>(text_of(send(.Put, "/api/{{path}}/$id", "ada", std.json.encode(input))))?
+    assert changed == {{One}} { {{title}}: "{{changed}}", ..first.clone() }
+    // The page is complete before any script runs.
+    assert text_of(send(.Get, "/{{path}}", "ada", "", true)).contains("{{changed}}")
+
+    // Nobody sees or changes what belongs to somebody else.
+    assert std.json.decode<{{Many}}.Page>(text_of(send(.Get, "/api/{{path}}", "bob")))?.total == 0
+    for method in [http.Method.Get, .Delete] { assert send(method, "/api/{{path}}/$id", "bob").status == 404 }
+    assert send(.Put, "/api/{{path}}/$id", "bob", std.json.encode(input)).status == {{foreign_status}}
+
+    assert send(.Delete, "/api/{{path}}/$id", "ada").status == 204
+    assert send(.Get, "/api/{{path}}/$id", "ada").status == 404
+}
+
+fn {{many}}_refuse() needs { http.App } fails { std.json.Bad } {
+    assert code_of(send(.Get, "/api/{{path}}"))? == "unauthenticated"
+    let id = a_{{one}}("ada")?
+    let input = std.json.decode<{{One}}.Input>(text_of(send(.Get, "/api/{{path}}/$id", "ada")))?
+    {{refusals}}
+    input.{{title}} = "x".repeat({{too_long}})
+    assert code_of(send(.Post, "/api/{{path}}", "ada", std.json.encode(input)))? == "validation_failed"
+}

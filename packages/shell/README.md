@@ -48,7 +48,7 @@ Its layer needs `stinger.shell.Shell`, `stinger.page.Assets`, `sql.Db` and `stin
 to do in the browser is `stinger.shell.open_plain(path, title, content)?`.
 
 The page is a `stinger.page.Page` and draws what goes into `<main>`, usually a `stinger.ui.page(title, content, ...)`. It
-knows nothing of the shell. It needs its line in `app/browser.blood`, like every page:
+knows nothing of the shell. It needs its line in `in_browser` of `app/routes.blood`, like every page:
 
 ```blood
 if t.is<TodosPage>() { return t.run<TodosPage, TodosPage.Msg>(TodosPage.on) }

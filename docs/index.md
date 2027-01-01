@@ -11,6 +11,7 @@ It is **pre-alpha**. Everything may change, and it is not ready for real users: 
 2. [How a project is laid out](project-layout.md)
 3. [Resources and migrations](resources-and-migrations.md): add a table and its API
 4. [Pages and typed calls](pages.md): add a page for it
+5. [The generator](generator.md): both in one command
 
 **What is in it**
 

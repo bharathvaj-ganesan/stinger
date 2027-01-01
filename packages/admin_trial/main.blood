@@ -67,9 +67,15 @@ fn shell() -> stinger.shell.Config {
     .{ brand: "Trial", pages }
 }
 
+fn migrations() -> Vec<sql.Migration> {
+    let all = stinger.start.migrations()
+    all.push(.{ version: 8, name: "account_names", up: stinger.auth.schema_3() })
+    all
+}
+
 fn run(args: Vec<str>, env: stinger.start.Env) -> u8 needs { stinger.start.Machine, sql.Db } fails { sql.Error } {
     let c = stinger.start.Config {
-        name: "Trial", env: env.clone(), migrations: stinger.start.migrations(), version: "1.2.3", build: "trial",
+        name: "Trial", env: env.clone(), migrations: migrations(), version: "1.2.3", build: "trial",
         passwords: stinger.auth.CHEAP,
     }
     if !args.is_empty() { return stinger.start.command(args, c)? }
