@@ -1,0 +1,39 @@
+namespace stinger.http
+
+fn ip(text: str) -> Option<std.sys.IpAddr> { (try std.sys.IpAddr.parse(text)).ok() }
+
+test "an address belongs to one connection and not to the next in its slot" {
+    provide { Connections } {
+        let first = http.ConnId { slot: 3, gen: 1 }
+        let next = http.ConnId { slot: 3, gen: 2 }
+        Peers.learn(first, ip("192.0.2.1"))
+        Peers.learn(http.ConnId { slot: 4, gen: 1 }, ip("2001:db8::1"))
+        assert Peers.of(first) == ip("192.0.2.1")
+        assert Peers.of(next) is .None
+        // This one was gone before anybody could ask for its address.
+        Peers.learn(next, .None)
+        assert Peers.of(first) is .None
+        assert Peers.of(next) is .None
+        assert Peers.of(http.ConnId { slot: 4, gen: 1 }) == ip("2001:db8::1")
+    }
+}
+
+/// Answers with what `peer` says at each stage.
+layer Peer.App: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        // Trailers as a client can send them: whole header lines, such as these.
+        req.trailers = req.head.headers
+        let claimed = peer(req) ?? "none"
+        set_peer(mut req, ip("2001:DB8::0:1"))
+        let set = peer(req) ?? "none"
+        set_peer(mut req, .None)
+        http.Response.ok("$claimed $set ${peer(req) ?? "none"}")
+    }
+}
+
+test "trailers of a client are never its address" {
+    provide { Peer.App } {
+        for line in ["A: 6.6.6.6", "6.6.6.6: 6.6.6.6", "A: ::1"] { assert body_of(http.call(.Get, "/", line)) == "none 2001:db8::1 none" }
+    }
+}

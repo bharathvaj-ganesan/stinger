@@ -65,5 +65,7 @@ test "all forwarding lines count, in their order" {
         assert seen("X-Forwarded-For: 6.6.6.6\r\nX-Forwarded-For: ,, ") == "6.6.6.6"
         assert seen("X-Forwarded-Form: 6.6.6.6") == "127.0.0.1"
     }
+    // Outside a server nobody sent the request.
+    provide { Peer.Socket, Client.Behind(trusting(["127.0.0.1"])), Address.App } { assert seen("X-Forwarded-For: 1.1.1.1") == "nobody" }
     provide { Peer.Unknown, Client.Behind(trusting(["127.0.0.1"])), Address.App } { assert seen("X-Forwarded-For: 1.1.1.1") == "nobody" }
 }

@@ -3,11 +3,15 @@
 /// After Groot's client-address.ts, https://github.com/AshikNesin/groot, MIT, Ashik Nesin.
 namespace stinger.limits
 
-/// The other end of the connection. Blood 0.0.29 does not tell an `http.App`, so the server says.
+/// The other end of the connection.
 pub service Peer {
     /// The IP address that sent `req`, without a port, or `None` when it is not known.
     fn address(req: http.Request) -> Option<str>
 }
+
+/// What the server knows, which is the right one when it runs with `stinger.http.serve_with_peers`.
+/// Under plain `serve` nobody is known.
+pub layer Peer.Socket: Peer { fn address(req: http.Request) -> Option<str> { stinger.http.peer(req) } }
 
 /// Every request comes from one address. Right for a server that listens on the loopback address
 /// only, behind a proxy on the same machine: `Peer.Fixed("127.0.0.1")`.
