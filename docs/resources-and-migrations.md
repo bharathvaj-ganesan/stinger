@@ -1,6 +1,7 @@
 # Resources and migrations
 
-A *resource* is a table, the rules for it and its JSON API. This page adds one: short notes.
+A *resource* is a table, the rules for it and its JSON API. This page adds one by hand: short notes.
+[`stinger generate resource`](generator.md) writes all of it for you, with a page.
 
 ## 1. The table
 
@@ -51,14 +52,12 @@ pub service Notes {
 
 pub layer Notes.Sql: Notes needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } {
     fn list() -> Vec<Note> fails { http.Answered } {
-        stinger.http.db(try sql"SELECT id, text, created_at FROM notes WHERE account_id = ${owner()} ORDER BY id DESC".query_as<Note>())?
+        stinger.http.db(try sql"SELECT id, text, created_at FROM notes WHERE account_id = ${stinger.http.caller_id()} ORDER BY id DESC".query_as<Note>())?
     }
 
     fn add(input: Note.Input) -> Note fails { http.Answered } {
         stinger.http.valid(input)?
-        let id = match try std.Uuid.v7() { .Ok(new) => "$new", .Err(_) => fail stinger.http.problem(503, "no_randomness", "Try again.") }
-        let now = std.time.format_rfc3339(std.sys.Clock.wall())
-        stinger.http.db(try sql"INSERT INTO notes (id, account_id, text, created_at) VALUES ($id, ${owner()}, ${input.text.trim()}, $now) RETURNING id, text, created_at".returning_one<Note>())?
+        stinger.http.db(try sql"INSERT INTO notes (id, account_id, text, created_at) VALUES (${stinger.http.new_id()?}, ${stinger.http.caller_id()}, ${input.text.trim()}, ${stinger.http.now()}) RETURNING id, text, created_at".returning_one<Note>())?
     }
 }
 ```
@@ -70,7 +69,7 @@ What happens here:
 - **Limits are written once**, on `Note.Input`. `valid` refuses what breaks them with 422 and a message for each field. The form on a page
   shows the same limits.
 - **Values in `sql"…"` are parameters.** They are never pasted into the SQL.
-- **Every query is limited to the caller** with `owner()`, which the example defines in `todos.blood`. Nobody else checks this
+- **Every query is limited to the caller** with `stinger.http.caller_id()`. Nobody else checks this
   for you, so test it: see [Testing](testing.md).
 - **`stinger.http.db(…)`** turns a database error into the right answer: 404 for no row, 409 for a duplicate, 503 when the database is busy
   or away, and 500 for the rest. The cause goes to the log and never to the client.
@@ -100,7 +99,7 @@ and its rules to `access_rules`:
 for rule in stinger.http.rules("/api/notes", Notes.Http.contract(), Notes.access()) { all.push(rule.clone()) }
 ```
 
-Then add `app.Notes.Sql` after `app.Todos.Sql` in `server/app.blood`, and `Notes.Sql` after `Todos.Sql` in `app/testing.blood`.
+Then add `Notes.Sql` to `Resources` at the end of the file. The server and the tests stand on it.
 
 Save, and `stinger dev` makes the table. In the browser's console, while signed in:
 

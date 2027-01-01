@@ -8,7 +8,6 @@ A Stinger app in [Blood](https://blood-lang.org) 0.0.29. Blood is new: do not gu
 | `app/todos.blood` | An example resource: routes, rules, limits, queries |
 | `app/todos_page.blood` | Its page: state, messages, drawing. `todos_page_tests.blood` tests it without a browser |
 | `app/routes.blood` | Every resource and page, where it is mounted, and the access rules of all of them |
-| `app/browser.blood` | The pages that go on in the browser |
 | `app/migrations.blood` | The schema, in order |
 | `app/todo_jobs.blood`, `app/todo_tools.blood` | A background job, and what AI clients can do |
 | `app/name.blood` | The name of the app, as people see it |
@@ -19,6 +18,7 @@ A Stinger app in [Blood](https://blood-lang.org) 0.0.29. Blood is new: do not gu
 | `vendor/stinger` | The framework. Do not edit it |
 
 ```sh
+stinger generate resource project name:text 'due:date?'   # a table, its API, page, tools and tests
 stinger dev                  # build, migrate and serve, again after each change
 stinger check                # types, ownership and lint. --json for tools
 stinger test                 # takes the arguments of `blood test`, such as -k todos
@@ -32,7 +32,7 @@ stinger build                # bin/server, one program for a server
 
 - Every operation has one of `@stinger.http.public`, `@stinger.http.session` and `@stinger.http.admin`. The server does not
   start without it. `stinger.http.Current.caller()` is who is calling.
-- Limit every query to what the caller may see, as `owner()` does in `todos.blood`.
+- Limit every query to what the caller may see, with `stinger.http.caller_id()`.
 - Put values into SQL as `$name` inside `sql"..."`, never by building text.
 - Wrap queries in `stinger.http.db(try ...)?`. It answers 404, 409 or 503 when it should. For other refusals use
   `stinger.http.problem(status, "stable_code", "For a person.")` and `stinger.http.invalid([...])`.
@@ -44,9 +44,9 @@ stinger build                # bin/server, one program for a server
 - `app/` must not depend on a database driver or on native code, because it also runs in the browser.
 - Never edit a migration that was applied anywhere. Add one with the next version. Show a person the plan of a destructive
   one before you approve it.
-- A new resource needs its file, its migration, a mount and its rules in `app/routes.blood`, and its layer in the `provide`
-  of `server/app.blood` and of `app/testing.blood`. Jobs and AI tools need two layers there: their own and the derived one.
+- Start a new resource with `stinger generate resource NAME field:type ...`: `stinger help` and `docs/generator.md` of Stinger say how.
+  By hand it needs its file, its migration, and an entry in each list of `app/routes.blood`. Jobs and AI tools need two layers in
+  `Resources`: their own and the derived one.
 - The framework has routes of its own, such as `/api/me`, `/api/files` and `/admin/api`. `vendor/stinger/start/README.md` lists them.
   Migrations of the app start at version 8.
-- A new page also needs a line in `app/browser.blood`.
 - Nothing in the app needs Node or npm.

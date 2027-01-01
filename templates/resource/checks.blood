@@ -3,7 +3,7 @@ namespace app
 
 /// Makes one for the person with this token, and returns its ID.
 fn a_{{one}}(token: str) -> str needs { http.App } fails { std.json.Bad } {
-    let n = std.sync.next_unique_id()
+    let n = 1_111_111 + std.sync.next_unique_id()
     {{parents}}
     let made = send(.Post, "/api/{{path}}", token, "{{sample}}")
     assert made.status == 201

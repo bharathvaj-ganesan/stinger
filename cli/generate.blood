@@ -73,6 +73,8 @@ fn parse_resource(args: Vec<str>) -> (Names, Vec<Field>, bool) fails { Failure }
         many = plural_of(one)
     }
     if refusal_of(many) is .Some(why) { fail wrong_usage(why) }
+    if one_of(SQL_WORDS, many) { fail wrong_usage("\"$many\" is a word of SQL and cannot name a table. Use another --plural.") }
+    if one_of("deleting doing editing filter form open", many) { fail wrong_usage("the generated page uses \"$many\" for something else. Use another --plural.") }
     if many == one { fail wrong_usage("One and several need different names.") }
     if !fields.any({ f => f.kind is .Text }) { fail wrong_usage("A resource needs a field of the type text, which names it in lists. For example: stinger generate resource $one name:text") }
     let shell: Vec<str> = [if w.contains("(") || w.contains("?") { "'$w'" } else { w.clone() } for w in words]
@@ -99,6 +101,7 @@ fn plan_resource(root: str, templates: str, n: Names, fields: Vec<Field>) -> Vec
         if one_of(PRELUDE, name) { fail taken("\"$name\" is a name of Blood.") }
         for (path, text) in app { if defines(text, name) { fail taken("$path has a \"$name\" already.") } }
     }
+    for (name, text) in app { if text.contains("path: \"/${n.path}\"") || text.contains("path: \"/api/${n.path}\"") { fail taken("$name has the address /${n.path} already.") } }
     for (path, text) in all_sources(root)? { if text.contains("CREATE TABLE ${n.many} (") { fail taken("$path makes a table \"${n.many}\" already.") } }
 
     let parents: Vec<Parent> = []
@@ -109,10 +112,15 @@ fn plan_resource(root: str, templates: str, n: Names, fields: Vec<Field>) -> Vec
         out.push(Change { path: "app/${n.many}$name.blood", text: fill(read("$templates/$template.blood")?, words), is_new: true })
     }
     for c in out { if std.sys.Fs.exists("$root/${c.path}")? { fail taken("${c.path} exists already.") } }
-    out.push(Change { path: "app/migrations.blood", text: with_migration(read("$root/app/migrations.blood")?, n, fields, parents)?, is_new: false })
-    out.push(Change { path: "app/routes.blood", text: with_routes(read("$root/app/routes.blood")?, n, fields, words)?, is_new: false })
-    out.push(Change { path: "app/testing.blood", text: with_checks(read("$root/app/testing.blood")?, n)?, is_new: false })
+    out.push(Change { path: "app/migrations.blood", text: with_migration(existing(root, "app/migrations.blood")?, n, fields, parents)?, is_new: false })
+    out.push(Change { path: "app/routes.blood", text: with_routes(existing(root, "app/routes.blood")?, n, fields, words)?, is_new: false })
+    out.push(Change { path: "app/testing.blood", text: with_checks(existing(root, "app/testing.blood")?, n)?, is_new: false })
     out
+}
+
+fn existing(root: str, path: str) -> str needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if !std.sys.Fs.exists("$root/$path")? { fail Failure { code: "not_recognized", message: "There is no $path, where a resource is connected. Nothing was written." } }
+    read("$root/$path")?
 }
 
 fn taken(why: str) -> Failure { Failure { code: "taken", message: "$why Nothing was written." } }

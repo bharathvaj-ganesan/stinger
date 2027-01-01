@@ -155,7 +155,7 @@ fn form_line(n: Names, f: Field) -> str {
 
 fn plain_value(f: Field) -> str {
     let value = match f.kind {
-        .Int | .Number => if f.optional { ".None" } else if f.kind is .Int { "${f.min ?? 1}" } else { "${f.min ?? 1}.0" },
+        .Int | .Number => if f.optional { ".None" } else if f.kind is .Int { "${within(f)}" } else { "${within(f)}.0" },
         .Bool => "false", .Choice { of } => "\"${of[0]}\"", .Date => "\"2027-01-31\"", .Ref => "\"1\"",
         _ => "\"${sized("Text", f.min ?? 0, f.max ?? 200)}\"",
     }
@@ -168,26 +168,36 @@ fn sized(text: str, min: i64, max: i64) -> str {
     if long.len().to_i64() > max { long[0..max.to_u64()].clone() } else { long }
 }
 
+/// A text that is different each time. `n` has seven digits, so the length is known.
+fn unique_text(min: i64, max: i64) -> str {
+    if max < 7 { return "$${n % 1${"0".repeat(max.to_u64())}}" }
+    "${sized("Sample", min - 7, max - 7)}$$n"
+}
+
 /// JSON inside of a Blood text, where `n` is a number that is different each time.
 fn sample(f: Field) -> str {
     match f.kind {
-        // The number makes it different each time, for what is unique.
-        .Text => { let room = (f.max ?? 200) - 6; "\\\"${if room < 1 { "" } else { sized("Sample-", f.min ?? 0, room) }}$$n\\\"" },
+        .Text if f.unique => "\\\"${unique_text(f.min ?? 0, f.max ?? 200)}\\\"",
+        .Text => "\\\"${sized("Sample", f.min ?? 0, f.max ?? 200)}\\\"",
         .LongText => "\\\"${sized("Text", f.min ?? 0, f.max ?? 200)}\\\"",
-        .Int => if f.unique { "$${n.to_i64() + ${f.min ?? 0}}" } else { "${within(f)}" },
+        .Int if f.unique => match f.max {
+            .Some(max) => { let least = f.min ?? max - 1000; "$${$least + n.to_i64() % ${max - least + 1}}" },
+            .None => "$${n.to_i64() + ${f.min ?? 0}}",
+        },
+        .Int => "${within(f)}",
         .Number => "${within(f)}",
         .Bool => "true",
         .Date => "\\\"2027-01-31\\\"",
         .Choice { of } => "\\\"${of[0]}\\\"",
-        .Ref { to } => "\\\"$$$to\\\"",
+        .Ref { to } => "\\\"$$${to}_id\\\"",
     }
 }
 
 fn within(f: Field) -> i64 { std.num.clamp(1, f.min ?? std.i64.MIN, f.max ?? std.i64.MAX) }
 
 fn parent_line(p: Parent) -> str {
-    if p.sample == "" { return "let ${p.names.one} = a_${p.names.one}(token)?" }
-    "let ${p.names.one} = std.json.decode<${p.names.type_one}>(text_of(send(.Post, \"/api/${p.names.path}\", token, \"${p.sample}\")))?.id"
+    if p.sample == "" { return "let ${p.names.one}_id = a_${p.names.one}(token)?" }
+    "let ${p.names.one}_id = std.json.decode<${p.names.type_one}>(text_of(send(.Post, \"/api/${p.names.path}\", token, \"${p.sample}\")))?.id"
 }
 
 fn refusal(n: Names, f: Field) -> str {

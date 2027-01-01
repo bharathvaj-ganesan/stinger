@@ -19,7 +19,8 @@ fn parse_field(text: str) -> Field fails { Failure } {
     if one_of("id account_id created_at", name) { fail bad_field(text, "every resource has \"$name\" already.") }
     if one_of("q page", name) { fail bad_field(text, "\"$name\" is a parameter of every list.") }
     let optional = parts[1].ends_with("?")
-    let f = Field { name, kind: kind_of(text, parts[1][0..parts[1].len() - if optional { 1 } else { 0 }])?, optional }
+    let f = Field { name: name.clone(), kind: kind_of(text, parts[1][0..parts[1].len() - if optional { 1 } else { 0 }])?, optional }
+    if !(f.kind is .Ref) && one_of(SQL_WORDS, name) { fail bad_field(text, "\"$name\" is a word of SQL.") }
     if optional && f.kind is .Bool { fail bad_field(text, "a bool is yes or no. Leave out the \"?\".") }
     for part in parts.slice(2, parts.len()) {
         let limit = part.split("=")
@@ -77,7 +78,7 @@ fn one_of(words: str, word: str) -> bool { words.split(" ").contains(word) }
 fn refusal_of(name: str) -> Option<str> {
     if !is_plain(name) { return .Some("\"$name\" is not a name. Use lower-case letters, digits and _, starting with a letter.") }
     if one_of(BLOOD_WORDS, name) { return .Some("\"$name\" is a word of Blood.") }
-    if one_of(SQL_WORDS, name) { return .Some("\"$name\" is a word of SQL.") }
+    if one_of("app cmds crypto html http msg s server sql std stinger", name) { return .Some("the generated code uses \"$name\" for something else.") }
     .None
 }
 

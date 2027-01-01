@@ -22,8 +22,8 @@ Three rules explain most of it:
 
 - **`app/` also runs in the browser.** It is compiled twice, for the server and to WebAssembly. So it must not use a database
   driver or native code. Those belong to `server/`.
-- **Everything is listed.** There is no folder that is scanned for routes or jobs. A resource works once it is in `routes.blood` and in the
-  list in `server/app.blood`. A mistake is found when you build, or when the server starts.
+- **Everything is listed.** There is no folder that is scanned for routes or jobs. A resource works once it is in the lists of
+  `routes.blood`. A mistake is found when you build, or when the server starts.
 - **The framework is in your project.** `stinger new` copies it into `vendor/stinger`, so the project builds anywhere. Do not edit it.
 
 ## Updating the framework
@@ -37,6 +37,7 @@ elsewhere, and replace your `vendor/stinger` with the one of that project. Then 
 | | |
 | --- | --- |
 | `stinger dev` | Builds, migrates and serves, again after each change |
+| `stinger generate resource` | A table with its API, page and tests: see [The generator](generator.md) |
 | `stinger check` | Types, ownership and lint |
 | `stinger test` | The tests. Takes the arguments of `blood test`, such as `-k todos` |
 | `stinger db status`, `plan`, `migrate` | See [Resources and migrations](resources-and-migrations.md) |
