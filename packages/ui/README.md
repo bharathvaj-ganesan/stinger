@@ -53,9 +53,8 @@ stinger.ui.button` explains one, `blood map --sig 'stinger.ui.*'` lists them all
 its top: change them in `:root` of `app.css`.
 
 `ui.js` adds arrow keys, typing to find, search, right clicks, tooltips, fading toasts and the theme to what the browser
-does by itself. It belongs into `app.js`, after that of `stinger.page`. Without it the page still reads well: menus and dialogs
+does by itself. `stinger dev` and `stinger build` put it into `app.js`. Without it the page still reads well: menus and dialogs
 open, and forms are sent.
 
-`theme_choice()` lets a person choose light or dark. The choice is the cookie `theme`. A server that writes
-`<html data-theme="${stinger.ui.theme_of(cookies)}">` paints it right the first time; otherwise `ui.js` corrects it a moment
-after.
+`theme_choice()` lets a person choose light or dark. The choice is the cookie `theme`, which `stinger.http` puts on `<html>` as
+`data-theme`, so the first paint is right. Without a choice the page follows the system.

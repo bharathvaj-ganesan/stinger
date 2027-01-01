@@ -247,7 +247,7 @@
     }
   }, 1000)
 
-  /* The theme. The server may read the cookie too, so that the first paint is right. */
+  /* The theme. The server reads the cookie too, so that the first paint is right. */
 
   const theme = () => document.cookie.match(/(?:^|; )theme=(light|dark)/)?.[1] ?? ''
   addEventListener('click', event => {
