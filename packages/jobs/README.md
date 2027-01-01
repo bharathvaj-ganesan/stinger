@@ -95,7 +95,7 @@ provide {
   that it gives them back without using up a retry, and cancels them. A handler that waits (`std.tasks.sleep`, a channel, the
   network) is woken by this and by its timeout. One that computes is not, and the process ends when it does.
 - A handler that traps ends the process, as any trap does. Its job counts as timed out.
-- `stinger.jobs.run_tick(.{})` does one pass of everything and returns what it did, for tests and for a runtime that calls it on a
+- `stinger.jobs.run_tick(.{})` does one pass of everything and returns what it did, for tests and for a program that calls it on a
   timer.
 - Time is the clock of each process. Servers that share a queue need clocks that agree to within a small part of the shortest
   timeout.
