@@ -1,0 +1,78 @@
+/// Errors as RFC 9457 `application/problem+json`, always with a stable `code` and the request ID.
+namespace stinger.http
+
+/// One input the caller has to correct.
+@derive(std.Json, Eq, Show)
+pub struct FieldError { pub field: str, pub message: str }
+
+/// The body of every error response.
+@derive(std.Json, Eq, Show)
+pub struct Problem {
+    pub status: u16,
+    /// Stays the same between releases. Programs compare this, never `title` or `detail`.
+    pub code: str,
+    pub title: str,
+    @std.Json(omit_empty) pub detail: str = "",
+    @std.Json(omit_empty) pub errors: Vec<FieldError> = [],
+    @std.Json(omit_empty) pub request_id: str = "",
+}
+
+/// A failure an operation answers on purpose. Operations that use it declare `fails { http.Answered }`.
+pub fn problem(status: u16, code: str, detail: str) -> http.Answered {
+    answered(Problem { status, code: code.clone(), title: http.reason(status), detail: detail.clone() })
+}
+
+/// 422 for input that parsed but is not acceptable, naming each field.
+pub fn invalid(errors: Vec<FieldError>) -> http.Answered {
+    answered(Problem { status: 422, code: "validation_failed", title: http.reason(422), detail: "Some fields are not valid.", errors: errors.clone() })
+}
+
+priv fn answered(p: Problem) -> http.Answered { http.Answered { answer: http.Response.problem_json(p.status, p) } }
+
+/// What Blood's own responses may contain beside a `Problem`.
+@derive(std.Json)
+priv struct Draft {
+    code: str = "", title: str = "", detail: str = "",
+    errors: Vec<FieldError> = [],
+    /// Set when a JSON body did not decode.
+    expected: str = "", field: Option<str> = .None,
+}
+
+/// Rewrites any error response as a `Problem`, keeping its headers. A server error says nothing
+/// about its cause, unless a handler gave it a code of its own.
+priv fn as_problem(move res: http.Response, request_id: str) -> http.Response {
+    let status = if res.status <= 599 { res.status } else { 500 }
+    let text = match res.body { .Text(t) => t.clone(), _ => "" }
+    let draft = if res.content_type == http.PROBLEM_MEDIA_TYPE { std.json.decode<Draft>(text) ?? Draft {} } else { Draft {} }
+    let p = Problem { status, code: draft.code, title: http.reason(status), detail: draft.detail, errors: draft.errors, request_id: request_id.clone() }
+    if p.code == "" {
+        p.code = if draft.expected != "" { "invalid_body" } else { http.status_error_code(status) }
+        if status >= 500 { p.detail = "" }
+        if draft.field is .Some(field) { p.errors = [FieldError { field, message: "expected ${draft.expected}" }] }
+    }
+    let out = http.Response.problem_json(status, p)
+    out.headers = res.headers
+    out
+}
+
+/// The result of a query, or the problem to answer: 404 when a query for exactly one row finds
+/// none, 409 for a duplicate, 503 when the database is busy or away. The cause of a 500 goes to the
+/// log and not to the client.
+///
+///     stinger.http.db(try sql"SELECT ... WHERE id = $id".query_one<Note>())?
+pub fn db<T>(move result: Result<T, sql.Error>) -> T needs { Current } fails { http.Answered } {
+    match move result {
+        .Ok(value) => value,
+        .Err(e) => {
+            let answer = match e {
+                .NotFound => problem(404, "not_found", ""),
+                .UniqueViolation => problem(409, "already_exists", "This already exists."),
+                .ForeignKeyViolation => problem(409, "still_referenced", "Something this refers to is missing, or something still refers to it."),
+                .Connection | .Busy | .Timeout => problem(503, "database_unavailable", "The database did not answer. Try again."),
+                .Constraint | .Syntax { .. } | .Decode | .Transaction | .MigrationMismatch { .. } | .Usage | .Internal => problem(500, "internal_server_error", ""),
+            }
+            if answer.answer.status >= 500 { Current.explain("$e") }
+            fail answer
+        },
+    }
+}

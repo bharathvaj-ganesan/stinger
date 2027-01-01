@@ -1,0 +1,120 @@
+/// Everything a request passes before and after its handler.
+namespace stinger.http
+
+pub struct Options {
+    /// Origins that browsers may call from. None by default.
+    pub cors: http.CorsConfig = http.CorsConfig {},
+    /// The largest request body in bytes. `max_body` in a route's `@http.post(...)` replaces it.
+    pub max_body: u64 = 1_048_576,
+    /// Added to every response that does not set them itself.
+    pub headers: Vec<(str, str)> = security_headers(),
+}
+
+/// Defaults for an API. A handler that returns a page sets its own `Content-Security-Policy`.
+pub fn security_headers() -> Vec<(str, str)> {
+    [
+        ("Cache-Control", "no-store"),
+        ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+    ]
+}
+
+/// Only [[Stack]] provides this and [[serve]] asks for it, so an app cannot be served around the
+/// access rules.
+pub service Guarded {
+    /// The largest body the route takes. An unknown route has the default limit.
+    fn max_body(route_id: u32) -> u64
+}
+
+/// Wraps the app to its left in `provide`. It fails to open unless every route has one rule.
+///
+///     provide { Notes.Http.App, stinger.http.Stack(rules, .{}) } { stinger.http.serve(8080, .{})? }
+pub layer Stack(rules: Vec<Rule>, options: Options): http.App, Guarded
+    needs { http.App, Auth, Current, std.Log, std.sys.Clock, std.sys.Random }
+    fails { BadRoutes } {
+    let router: http.Router = compile_routes()?
+    let access: Vec<Access> = resolve_access(router, rules)?
+
+    fn max_body(route_id: u32) -> u64 { body_limit(router, route_id, options) }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let started = std.sys.Clock.now()
+        let id = req.header(REQUEST_ID) ?? ""
+        if !is_request_id(id) { id = new_request_id() }
+        let has_cors = !options.cors.allow_origins.is_empty()
+
+        let outer = Current.swap(.Some(Context { request_id: id.clone(), caller: .None }))
+        let limit = body_limit(router, req.route_id, options)
+        let preflight: Option<http.Response> = if has_cors { req.cors_preflight(options.cors) } else { .None }
+        let res = if preflight is .Some(answer) { answer }
+            else if body_size(req) > limit { problem(413, "content_too_large", "The body may have at most $limit bytes.").answer }
+            else if req.match_status != 200 { http.App.handle(mut req) }
+            else if refusal(access[req.route_id.to_u64()], req, id) is .Some(answer) { answer }
+            else { http.App.handle(mut req) }
+        let context = Current.swap(outer) ?? Context { request_id: "", caller: .None }
+        let caller = match context.caller { .Some(c) => c.id.clone(), .None => "" }
+
+        if res.status >= 400 { res = as_problem(move res, id) }
+        if has_cors { req.apply_cors(mut res, options.cors) }
+        for (name, value) in options.headers {
+            if res.header(name) is .None { res = res.with_added_header(name, value) }
+        }
+        res = res.with_header(REQUEST_ID, id)
+
+        let level: std.log.Level = if res.status >= 500 { .Error } else { .Info }
+        let path = std.text.from_utf8_lossy(req.path())
+        let took = (std.sys.Clock.now() - started) / 1000
+        // The query is left out: it may hold secrets.
+        std.Log.log(level, "stinger.http", "request", [
+            .Str("request_id", id), .Str("method", http.method_name(req.method())), .Str("route", req.pattern), .Str("path", path),
+            .Uint("status", res.status.to_u64()), .Uint("bytes", res.body.len()), .Uint("duration_us", took), .Str("caller", caller),
+            .Str("cause", context.cause),
+        ])
+        res
+    }
+}
+
+const REQUEST_ID: str = "X-Request-Id"
+
+/// Identifies the caller, remembers them for the handler, and returns the refusal if they may not pass.
+priv fn refusal(access: Access, req: http.Request, id: str) -> Option<http.Response> needs { Auth, Current } {
+    let (caller, failed): (Option<Caller>, bool) = match try Auth.identify(req) { .Ok(c) => (c, false), .Err(_) => (.None, true) }
+    let admin = caller is .Some(c) && c.admin
+    let known = caller.is_some()
+    let _ = Current.swap(.Some(Context { request_id: id.clone(), caller }))
+    if access is .Public { return .None }
+    if failed { return .Some(problem(503, "auth_unavailable", "Who is calling could not be checked. Try again.").answer) }
+    if !known { return .Some(problem(401, "unauthenticated", "This needs a signed-in caller.").answer.with_header("WWW-Authenticate", "Bearer")) }
+    if access is .Admin && !admin { return .Some(problem(403, "forbidden", "This needs an administrator.").answer) }
+    .None
+}
+
+priv fn body_limit(router: http.Router, route_id: u32, options: Options) -> u64 {
+    let .Some(policy) = router.policy(route_id) else { return options.max_body }
+    policy.max_body ?? options.max_body
+}
+
+/// The declared size counts before the body has arrived.
+priv fn body_size(req: http.Request) -> u64 { std.num.max(req.head.content_length, req.body_span.len.to_u64()) }
+
+/// Accepts an ID from a proxy only if it is safe in headers, logs and shell commands.
+priv fn is_request_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn new_request_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    // Without randomness the ID is still unique in this process, which is all a log needs.
+    match try std.Uuid.v7() { .Ok(id) => "$id", .Err(_) => "local-${std.sync.next_unique_id()}" }
+}
+
+/// What [[Stack]] needs in a test, beside an `Auth` layer. Nothing is logged.
+pub layer TestHost = { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, Current.Live }

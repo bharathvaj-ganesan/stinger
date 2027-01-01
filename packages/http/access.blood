@@ -1,0 +1,141 @@
+/// Who may call each route. Every operation of a service carries one of `public`, `session` and
+/// `admin`, and a server whose routes do not all have a rule refuses to start.
+namespace stinger.http
+
+/// Anyone may call this operation: `@stinger.http.public`.
+pub trait public {}
+
+/// A signed-in caller may call this operation: `@stinger.http.session`.
+pub trait session {}
+
+/// Only an administrator may call this operation: `@stinger.http.admin`.
+pub trait admin {}
+
+@derive(Copy, Eq, Show)
+pub enum Access { Public, Session, Admin }
+
+/// The rules of one service by operation name. `@derive(stinger.http.Declared)` writes them as
+/// `{T}.access()`.
+pub struct Marks { pub items: Vec<(str, Access)> }
+
+pub fn Marks.none() -> Marks { Marks { items: [] } }
+
+pub fn Marks.with(move m: Marks, operation: str, access: Access) -> Marks {
+    m.items.push((operation.clone(), access))
+    m
+}
+
+/// The access rule of one route.
+@derive(Eq, Show)
+pub struct Rule { pub method: http.Method, pub path: str, pub access: Access }
+
+/// Joins the routes of a service with its marks. `mount` is the path the service is mounted at, or
+/// "". An operation without a mark gets no rule, which [[Stack]] refuses.
+///
+///     stinger.http.rules("/notes", Notes.Http.contract(), Notes.access())
+pub fn rules(mount: str, contract: http.ApiContract, marks: Marks) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for (operation, access) in marks.items {
+        if contract.find(operation) is .Some(ep) {
+            let path = if mount != "" && ep.path == "/" { mount } else { "$mount${ep.path}" }
+            out.push(Rule { method: ep.method, path, access })
+        }
+    }
+    out
+}
+
+/// The routes cannot be served as they are declared, so the server must not start.
+@derive(Eq, Show)
+pub struct BadRoutes { pub reason: str }
+
+priv fn compile_routes() -> http.Router needs { http.App } fails { BadRoutes } {
+    http.compile_app() catch { e => fail BadRoutes { reason: "$e" } }
+}
+
+/// The access of each route by route id. This reads the compiled routes rather than a contract, so
+/// it also covers routes that were added by hand.
+priv fn resolve_access(router: http.Router, rules: [Rule]) -> Vec<Access> fails { BadRoutes } {
+    let found: Vec<Option<Access>> = Vec.filled(router.len(), .None)
+    let unused: Vec<str> = []
+    let undeclared: Vec<str> = []
+    for rule in rules {
+        let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+        // A pattern matches itself, because a `{name}` segment accepts the text "{name}".
+        if router.match_bytes(rule.method, rule.path, mut spans) is .Found { index, .. } {
+            let id = index.to_u32()
+            if (router.route_pattern(id) ?? "") == rule.path {
+                found[index] = .Some(rule.access)
+                continue
+            }
+        }
+        unused.push("${http.method_name(rule.method)} ${rule.path}")
+    }
+    let out: Vec<Access> = []
+    for i in 0..found.len() {
+        match found[i] {
+            .Some(access) => out.push(access),
+            .None => undeclared.push(route_name(router, i.to_u32())),
+        }
+    }
+    if !undeclared.is_empty() {
+        fail BadRoutes { reason: "No access rule for ${std.text.join(undeclared, ", ")}. Mark each operation @stinger.http.public, @stinger.http.session or @stinger.http.admin, and give Stack the rules of its service." }
+    }
+    if !unused.is_empty() { fail BadRoutes { reason: "Access rules for routes that do not exist: ${std.text.join(unused, ", ")}." } }
+    out
+}
+
+/// `GET /notes/{id}`. The router keeps no method by id, so this asks it about each one.
+priv fn route_name(router: http.Router, id: u32) -> str {
+    let path = (router.route_pattern(id) ?? "").to_owned()
+    for method in METHODS {
+        let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+        if router.match_bytes(method, path, mut spans) is .Found { index, .. } && index == id.to_u64() {
+            return "${http.method_name(method)} $path"
+        }
+    }
+    path
+}
+
+priv const METHODS: [http.Method; 7] = [.Get, .Post, .Put, .Patch, .Delete, .Options, .Head]
+
+/// Writes `{T}.access()` from the access marks on the operations of a service.
+@deriver(
+    derive_declared,
+    outputs: ["fn {T}.access"],
+    uses: [public, session, admin, Access, Marks, Marks.none, Marks.with],
+)
+pub trait Declared {}
+
+@budget(max_steps: 2000000)
+pub fn derive_declared(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "only a service can declare access" }
+    }
+    let access = std.meta.declared_use(s, "stinger.http.Access")?
+    let with_mark = std.meta.declared_use(s, "stinger.http.Marks.with")?
+    let b = std.meta.builder(s)
+    let body = std.meta.fn_call(mut b, std.meta.declared_use(s, "stinger.http.Marks.none")?, [])
+    for op in ops {
+        let marks = 0u64
+        for (name, variant) in [("public", "Public"), ("session", "Session"), ("admin", "Admin")] {
+            let mark = std.meta.declared_use(s, "stinger.http.$name")?
+            for a in op.attrs {
+                if a.by.id != mark.id { continue }
+                marks += 1
+                let operation = std.meta.str_lit(mut b, op.sig.name)
+                let level = std.meta.enum_unit(mut b, access, variant)
+                body = std.meta.fn_call(mut b, with_mark, [
+                    std.meta.CallArg { convention: .Move, value: body },
+                    std.meta.read_arg(operation), std.meta.read_arg(level),
+                ])
+            }
+        }
+        if marks > 1 { fail std.meta.Refused { field: op.sig.name.clone(), reason: "an operation has one access rule" } }
+    }
+    let marks_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "stinger.http.Marks")?)
+    .Items {
+        types: b.types, pats: b.pats, exprs: b.exprs,
+        items: [.Fn { name: "${info.name}.access", params: [], return_type: marks_ty, needs: [], overflow: .Default, body }],
+    }
+}

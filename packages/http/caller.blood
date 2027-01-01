@@ -1,0 +1,74 @@
+/// Who is calling. `Auth` decides it once per request, and `Current` tells the handlers.
+namespace stinger.http
+
+/// An authenticated caller. `id` is whatever the `Auth` layer uses to name an account.
+@derive(Eq, Show)
+pub struct Caller { pub id: str, pub admin: bool = false }
+
+/// The caller could not be identified just now, for example because the database did not answer.
+/// Routes that need a caller answer 503, not 401: the credentials may be fine.
+@derive(Copy, Eq, Show)
+pub struct AuthUnavailable {}
+
+/// The authentication seam. It runs for every matched route, on a thread that may wait.
+pub service Auth {
+    /// Who sent `req`, or `None` when it carries no valid credentials.
+    fn identify(req: http.Request) -> Option<Caller> fails { AuthUnavailable }
+}
+
+/// Knows nobody, so only public routes answer.
+pub layer Auth.Nobody: Auth {
+    fn identify(_req: http.Request) -> Option<Caller> fails { AuthUnavailable } { .None }
+}
+
+/// Knows callers by a fixed `Authorization: Bearer` token. For tests and for trying an app out.
+pub layer Auth.Tokens(callers: Vec<(std.Redacted<str>, Caller)>): Auth {
+    fn identify(req: http.Request) -> Option<Caller> fails { AuthUnavailable } {
+        let .Some(given) = req.bearer() else { return .None }
+        let found: Option<Caller> = .None
+        // Compares every token, each in constant time, so timing says nothing about them.
+        for (token, caller) in callers { if token.eq_str(given) { found = .Some(caller.clone()) } }
+        found
+    }
+}
+
+/// The request being answered.
+priv struct Context { request_id: str, caller: Option<Caller>, cause: str = "" }
+
+/// What a handler may ask about the request it answers. A task it forks has no request of its own:
+/// read these first and pass them on.
+pub service Current {
+    fn request_id() -> str
+    fn caller() -> Option<Caller>
+    /// Puts the cause of a failure on the log line of this request. The client never sees it.
+    fn explain(cause: str)
+
+    priv fn swap(context: Option<Context>) -> Option<Context>
+}
+
+/// Keeps each context under the id of the job that answers the request.
+pub layer Current.Live: Current {
+    let active: std.sync.Mutex<Map<u64, Context>> = std.sync.Mutex.new(Map.new<u64, Context>())
+    defer close_contexts(move active)
+
+    fn request_id() -> str {
+        active.with { mut m => match m.get_view(std.tasks.job_id()) { .Some(c) => c.request_id.clone(), .None => "" } }
+    }
+    fn caller() -> Option<Caller> {
+        active.with { mut m => match m.get_view(std.tasks.job_id()) { .Some(c) => c.caller.clone(), .None => .None } }
+    }
+    fn explain(cause: str) {
+        active.with { mut m =>
+            if m.remove(std.tasks.job_id()) is .Some(c) { m.insert(std.tasks.job_id(), Context { cause: cause.clone(), ..c }) }
+        }
+    }
+    fn swap(context: Option<Context>) -> Option<Context> {
+        active.with { mut m =>
+            let before = m.remove(std.tasks.job_id())
+            if context is .Some(c) { m.insert(std.tasks.job_id(), c.clone()) }
+            before
+        }
+    }
+}
+
+priv fn close_contexts(move active: std.sync.Mutex<Map<u64, Context>>) { let _ = std.sync.Mutex.into_inner(move active) }

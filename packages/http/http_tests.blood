@@ -1,0 +1,192 @@
+namespace stinger.http
+
+@derive(std.Json, Eq, Show)
+struct Echo { text: str }
+
+@derive(http.Api, Declared)
+service Demo {
+    @http.get(path: "/open") @public
+    fn open() -> str
+
+    @http.get(path: "/mine") @session
+    fn mine() -> str
+
+    @http.get(path: "/admin/{id}") @admin
+    fn admin_only(id: u64) -> str
+
+    @http.post(path: "/echo", status: 201) @public
+    @http.body(body)
+    fn echo(body: Echo) -> Echo fails { http.Answered }
+
+    @http.post(path: "/small", max_body: 16) @public
+    @http.body(body)
+    fn small(body: Echo) -> Echo
+
+    @http.post(path: "/large", max_body: 2_000_000) @public
+    @http.body(body)
+    fn large(body: Echo) -> u64
+
+    @http.get(path: "/broken") @public
+    fn broken() -> str fails { std.sys.IoError }
+
+    @http.get(path: "/busy") @public
+    fn busy() -> str fails { http.Answered }
+}
+
+layer Demo.Live: Demo needs { Current } {
+    fn open() -> str { "id ${Current.request_id()}" }
+    fn mine() -> str { match Current.caller() { .Some(c) => c.id, .None => "nobody" } }
+    fn admin_only(id: u64) -> str { "admin $id" }
+    fn echo(body: Echo) -> Echo fails { http.Answered } {
+        if body.text == "" { fail invalid([FieldError { field: "text", message: "must not be empty" }]) }
+        body.clone()
+    }
+    fn small(body: Echo) -> Echo { body.clone() }
+    fn large(body: Echo) -> u64 { body.text.len() }
+    fn broken() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "/secret/path") }
+    fn busy() -> str fails { http.Answered } { fail problem(503, "backlog_full", "Try later.") }
+}
+
+fn demo_rules() -> Vec<Rule> { rules("", Demo.Http.contract(), Demo.access()) }
+
+fn demo_callers() -> Vec<(std.Redacted<str>, Caller)> {
+    [(std.Redacted.new("user-token"), Caller { id: "ada" }), (std.Redacted.new("admin-token"), Caller { id: "root", admin: true })]
+}
+
+fn body_of(res: http.Response) -> str { match res.body { .Text(t) => t.clone(), _ => "" } }
+
+fn code_of(res: http.Response) -> str fails { std.json.Bad } {
+    assert res.content_type == "application/problem+json"
+    let p = std.json.decode<Problem>(body_of(res))?
+    assert p.status == res.status
+    assert res.header("X-Request-Id") == .Some(p.request_id)
+    p.code
+}
+
+test "each access level lets the right callers in" {
+    provide { TestHost, Auth.Tokens(demo_callers()), Demo.Live, Demo.Http.App, Stack(demo_rules(), .{}) } {
+        let user = "Authorization: Bearer user-token"
+        let root = "Authorization: Bearer admin-token"
+        assert http.call(.Get, "/open").status == 200
+
+        let refused = http.call(.Get, "/mine")
+        assert refused.status == 401
+        assert refused.header("WWW-Authenticate") == .Some("Bearer")
+        assert code_of(refused)? == "unauthenticated"
+        assert http.call(.Get, "/mine", "Authorization: Bearer nope").status == 401
+        assert body_of(http.call(.Get, "/mine", user)) == "ada"
+
+        assert http.call(.Get, "/admin/7").status == 401
+        let denied = http.call(.Get, "/admin/7", user)
+        assert denied.status == 403
+        assert code_of(denied)? == "forbidden"
+        assert body_of(http.call(.Get, "/admin/7", root)) == "admin 7"
+        // HEAD follows the rule of GET.
+        assert http.call(.Head, "/admin/7").status == 401
+    }
+}
+
+layer Auth.Down: Auth { fn identify(_req: http.Request) -> Option<Caller> fails { AuthUnavailable } { fail AuthUnavailable {} } }
+
+test "a caller who cannot be checked gets 503 and public routes still answer" {
+    provide { TestHost, Auth.Down, Demo.Live, Demo.Http.App, Stack(demo_rules(), .{}) } {
+        assert code_of(http.call(.Get, "/mine"))? == "auth_unavailable"
+        assert http.call(.Get, "/open").status == 200
+    }
+}
+
+@derive(http.Api, Declared)
+service Gap {
+    @http.get(path: "/ok") @public
+    fn ok() -> str
+    @http.delete(path: "/things/{id}")
+    fn remove(id: u64) -> str
+}
+layer Gap.Live: Gap {
+    fn ok() -> str { "ok" }
+    fn remove(_id: u64) -> str { "gone" }
+}
+
+fn open_with(rules: Vec<Rule>) -> str needs { http.App, Auth, Current, std.Log, std.sys.Clock, std.sys.Random } {
+    try { provide { Stack(rules, .{}) } { "answers ${http.call(.Get, "/ok").status}" } } catch { BadRoutes { reason } => reason }
+}
+
+test "an app with an undeclared route does not open" {
+    provide { TestHost, Auth.Nobody, Gap.Live, Gap.Http.App } {
+        let declared = rules("", Gap.Http.contract(), Gap.access())
+        assert open_with(declared).contains("No access rule for DELETE /things/{id}.")
+        declared.push(Rule { method: .Delete, path: "/things/{id}", access: .Admin })
+        assert open_with(declared) == "answers 200"
+        declared.push(Rule { method: .Get, path: "/things/{id}", access: .Public })
+        assert open_with(declared) == "Access rules for routes that do not exist: GET /things/{id}."
+    }
+}
+
+test "every error is a problem with a stable code" {
+    provide { TestHost, Auth.Nobody, Demo.Live, Demo.Http.App, Stack(demo_rules(), .{}) } {
+        assert code_of(http.call(.Get, "/nowhere"))? == "not_found"
+        let wrong = http.call(.Put, "/open")
+        assert wrong.status == 405
+        assert wrong.header("Allow") is .Some
+        assert code_of(wrong)? == "method_not_allowed"
+
+        let bad = http.call(.Post, "/echo", "", "{\"text\": 5}")
+        assert bad.status == 422
+        assert code_of(bad)? == "invalid_body"
+        assert std.json.decode<Problem>(body_of(bad))?.errors[0].field == "text"
+
+        let blank = http.call(.Post, "/echo", "", "{\"text\": \"\"}")
+        assert code_of(blank)? == "validation_failed"
+        assert std.json.decode<Problem>(body_of(blank))?.errors == [FieldError { field: "text", message: "must not be empty" }]
+
+        // The cause of a server error stays in the server, unless the handler chose its words.
+        let broken = http.call(.Get, "/broken")
+        assert code_of(broken)? == "internal_server_error"
+        assert !body_of(broken).contains("secret")
+        assert std.json.decode<Problem>(body_of(http.call(.Get, "/busy")))?.detail == "Try later."
+    }
+}
+
+test "bodies are limited, by route where it says so" {
+    provide { TestHost, Auth.Nobody, Demo.Live, Demo.Http.App, Stack(demo_rules(), .{}) } {
+        let body = "{\"text\": \"${"x".repeat(1_100_000)}\"}"
+        assert code_of(http.call(.Post, "/echo", "", body))? == "content_too_large"
+        assert http.call(.Post, "/large", "", body).status == 200
+        assert http.call(.Post, "/small", "", "{\"text\":\"ok\"}").status == 200
+        assert http.call(.Post, "/small", "", "{\"text\":\"too long\"}").status == 413
+    }
+}
+
+test "request ids, security headers and CORS" {
+    let options = Options { cors: http.CorsConfig { allow_origins: ["https://app.example"] } }
+    provide { TestHost, Auth.Nobody, Demo.Live, Demo.Http.App, Stack(demo_rules(), options) } {
+        let kept = http.call(.Get, "/open", "X-Request-Id: proxy-1")
+        assert kept.header("X-Request-Id") == .Some("proxy-1")
+        assert body_of(kept) == "id proxy-1"
+        let replaced = http.call(.Get, "/open", "X-Request-Id: no spaces")
+        assert (replaced.header("X-Request-Id") ?? "").len() == 36
+        assert kept.header("X-Content-Type-Options") == .Some("nosniff")
+        assert kept.header("Access-Control-Allow-Origin") is .None
+
+        let allowed = http.call(.Get, "/open", "Origin: https://app.example")
+        assert allowed.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+        let other = http.call(.Get, "/open", "Origin: https://evil.example")
+        assert other.header("Access-Control-Allow-Origin") is .None
+        let preflight = http.call(.Options, "/mine", "Origin: https://app.example\r\nAccess-Control-Request-Method: GET")
+        assert preflight.status == 204
+        assert preflight.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+    }
+}
+
+test "one log line per request" {
+    let lines = log.Ring.Buffer.new(8)
+    defer lines.close()
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, log.Ring(lines), Current.Live, Auth.Tokens(demo_callers()), Demo.Live, Demo.Http.App, Stack(demo_rules(), .{}) } {
+        let _ = http.call(.Get, "/admin/7?token=hidden", "Authorization: Bearer admin-token\r\nX-Request-Id: r1")
+        let records = lines.snapshot()
+        assert records.len() == 1
+        let text = "${records[0]}"
+        for part in ["r1", "/admin/{id}", "/admin/7", "root"] { assert text.contains(part) }
+        assert !text.contains("hidden")
+    }
+}

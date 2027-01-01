@@ -1,0 +1,94 @@
+/// The server on a real socket.
+namespace stinger.http
+
+/// Holds a handler back until the test opens it.
+service Gate {
+    fn wait()
+    fn waiting() -> u64
+    fn open()
+}
+
+layer Gate.Live: Gate needs { std.tasks.Tasks } {
+    let held: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let is_open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn wait() {
+        let _ = held.fetch_add(1, .AcqRel)
+        while is_open.load(.Acquire) == 0 { std.tasks.sleep(std.time.millis(5)) ?? () }
+        let _ = held.fetch_sub(1, .AcqRel)
+    }
+    fn waiting() -> u64 { held.load(.Acquire) }
+    fn open() { is_open.store(1, .Release) }
+}
+
+@derive(http.Api, Declared)
+service Live {
+    @http.get(path: "/slow") @public
+    fn slow() -> str
+    @http.get(path: "/fast") @public
+    fn fast() -> str
+    @http.post(path: "/echo") @public
+    @http.body(body)
+    fn echo(body: Echo) -> Echo
+}
+
+layer Live.App: Live needs { Gate, Current } {
+    fn slow() -> str { Gate.wait(); "slow ${Current.request_id()}" }
+    fn fast() -> str { "fast ${Current.request_id()}" }
+    fn echo(body: Echo) -> Echo { body.clone() }
+}
+
+fn get(url: str, id: str) -> str needs { http.Client } {
+    let req = http.ClientRequest.get(url).with_header("X-Request-Id", id) ?? http.ClientRequest.get(url)
+    match try http.Client.execute(req) { .Ok(res) => res.text() ?? "not text", .Err(e) => e.describe() }
+}
+
+fn until_waiting(n: u64) needs { Gate, std.tasks.Tasks } {
+    while Gate.waiting() != n { std.tasks.sleep(std.time.millis(5)) ?? () }
+}
+
+/// Returns what the server answered, in the order it did.
+fn talk(base: str, server: http.ServerHandle) -> Vec<str> needs { Gate, http.Client, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    let seen: Vec<str> = []
+    scope {
+        let first = fork { get("$base/slow", "a") }
+        let second = fork { get("$base/slow", "b") }
+        until_waiting(2)
+        // Two workers wait. The third answers everyone else, each with its own context.
+        let all = true
+        for i in 0..20 { all = all && get("$base/fast", "f$i") == "fast f$i" }
+        if all { seen.push("fast") }
+
+        let big = http.ClientRequest.post("$base/echo").with_json_body("{\"text\": \"${"x".repeat(1_100_000)}\"}")
+        if (try http.Client.execute(big)) is .Ok(res) && (try res.json<Problem>()) is .Ok(p) { seen.push("${res.status} ${p.code}") }
+
+        std.sys.Signals.Test.inject(.Term)
+        while !server.is_stopping() { std.tasks.sleep(std.time.millis(5)) ?? () }
+        Gate.open()
+        seen.push(first.join_ok())
+        seen.push(second.join_ok())
+    }
+    seen
+}
+
+@timeout(ms: 30000)
+test "a slow request holds up nobody, and a signal lets it finish" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        std.Log.Null, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup,
+        http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
+        Gate.Live, Current.Live, Auth.Nobody, Live.App, Live.Http.App, Stack(rules("", Live.Http.contract(), Live.access()), .{}),
+    } {
+        let options = ServeOptions { workers: 3 }
+        let signals = std.sys.Signals.open([.Term])?
+        defer signals.close() ?? ()
+        let router = compile_routes()?
+        let (server, handle) = bind(0, router, options)?
+        defer handle.release()
+        scope {
+            let client = fork { talk("http://127.0.0.1:${handle.port()}", handle) }
+            let ended = try { run(move server, router, signals, options)?; "stopped" } catch { BadRoutes { reason } => reason, std.sys.IoError { kind, .. } => "$kind" }
+            assert client.join_ok() == ["fast", "413 content_too_large", "slow a", "slow b"]
+            assert ended == "stopped"
+        }
+    } }
+}

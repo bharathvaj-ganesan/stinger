@@ -1,0 +1,170 @@
+/// Runs an app on Blood's HTTP server. One thread does all socket I/O and hands each request to a
+/// worker, so a handler that waits for a database holds up nobody else.
+///
+/// Blood's own `http.WorkerPool` needs a `shareable` handler, which an `http.App` is not. Scoped
+/// forks check the layers they really capture instead, so this fills the same `http.WorkerLane`
+/// seam with forks.
+namespace stinger.http
+
+@derive(Copy)
+pub struct ServeOptions {
+    /// `http.ANY_ADDR` accepts connections from other machines.
+    pub addr: u32 = http.LOOPBACK,
+    /// Requests handled at the same time. Lowered when the machine allows fewer threads.
+    pub workers: u64 = 16,
+    /// Open connections. Each has at most one request in progress, so this bounds the queue too.
+    pub max_connections: u64 = 1024,
+    /// How long open requests may take to finish after SIGINT or SIGTERM.
+    pub drain_ms: u64 = 10_000,
+}
+
+/// Serves the provided app until SIGINT or SIGTERM, lets open requests finish and returns, so the
+/// caller's `defer`s still run.
+pub fn serve(port: u16, options: ServeOptions = ServeOptions {})
+    needs { http.App, Guarded, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, BadRoutes } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let router = compile_routes()?
+    let (server, handle) = bind(port, router, options)?
+    defer handle.release()
+    std.Log.log(.Info, "stinger.http", "listening", [.Uint("port", handle.port().to_u64())])
+    run(move server, router, signals, options)?
+    std.Log.log(.Info, "stinger.http", "stopped")
+}
+
+/// Opens the port without answering yet. Port 0 picks a free one.
+priv fn bind(port: u16, router: http.Router, options: ServeOptions) -> (http.BoundServer, http.ServerHandle)
+    needs { Guarded, std.sys.Net } fails { std.sys.IoError } {
+    // Chunked bodies have no declared size, so the connection reads up to the largest limit of any
+    // route and `Stack` applies the one of the route.
+    let largest: u64 = 0
+    for id in 0..router.len() { largest = std.num.max(largest, Guarded.max_body(id.to_u32())) }
+    http.BoundServer.bind(http.ServerConfig {
+        addr: options.addr, port, max_conns: options.max_connections, drain_ms: options.drain_ms,
+        config: http.Config { max_body: largest },
+    })?
+}
+
+priv fn run(move server: http.BoundServer, router: http.Router, signals: std.sys.SignalWatcher, options: ServeOptions)
+    needs { http.App, Guarded, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, BadRoutes } {
+    let lane = Lane.new(options.max_connections)
+    defer lane.release()
+    answer_all(move server, signals, router, lane, std.num.clamp(options.workers, 1, http.WorkerPool.max_workers()))?
+}
+
+priv fn answer_all(move server: http.BoundServer, signals: std.sys.SignalWatcher, router: http.Router, lane: Lane, workers: u64)
+    needs { http.App, Guarded, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, BadRoutes } {
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers { running.push_linear(fork { work(lane, router) }) }
+        defer join(move running)
+        // Ends the workers on every way out. They finish the request they have.
+        defer lane.jobs.close()
+        provide { Workers(lane), Entry(router), http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+            try { server.run_on_signals(signals)? } catch {
+                std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+                _ => fail BadRoutes { reason: "two routes conflict" },
+            }
+        }
+    }
+}
+
+/// Sends every request to a worker, which finds the route. It answers a request itself only when
+/// the head already settles it.
+priv layer Entry(router: http.Router): http.Exchange needs { http.App, Guarded } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..METHODS.len() { b.add_with_plan(METHODS[i], "/*path", i.to_u32(), .Worker {})? }
+    }
+
+    /// Refuses a body that is too large before reading it.
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.head.content_length == 0 { return .Proceed }
+        let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+        let route = match router.match_bytes(req.method(), req.path(), mut spans) { .Found { index, .. } => index.to_u32(), _ => http.NO_ROUTE }
+        if req.head.content_length <= Guarded.max_body(route) { return .Proceed }
+        let head = req.clone()
+        .Reply(http.dispatch(router, mut head))
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.dispatch(router, mut req))
+    }
+}
+
+/// A request on its way to a worker, with the means to answer it.
+priv linear struct Job { job: http.OffloadJob<http.Outcome>, req: http.Request }
+
+/// The queue between the connection thread and the workers.
+priv struct Lane {
+    jobs: std.sync.Channel<Job>,
+    /// Takes the answers back. The server sets it when it starts.
+    answers: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>,
+    capacity: u64,
+}
+
+priv fn Lane.new(capacity: u64) -> Lane {
+    Lane { jobs: std.sync.Channel.new<Job>(capacity), answers: std.sync.Mutex.new<Option<http.OffloadQueue<http.Outcome>>>(.None), capacity }
+}
+
+priv fn Lane.release(move lane: Lane) {
+    let Lane { jobs, answers, .. } = move lane
+    jobs.close_drain({ move j => cancel(move j) })
+    if move std.sync.Mutex.into_inner(move answers) is .Some(q) { q.release() }
+}
+
+priv fn cancel(move j: Job) {
+    let Job { job, req: _ } = move j
+    job.cancel()
+}
+
+priv fn join(move running: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } { for t in move running { t.join_ok() } }
+
+priv fn work(lane: Lane, router: http.Router) needs { http.App } {
+    while true {
+        let Job { job, req } = lane.jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let answer = http.Outcome.Reply(http.dispatch(router, mut req))
+        // The server has stopped waiting when this is refused.
+        let _ = job.complete(move answer)
+    }
+}
+
+priv layer Workers(lane: Lane): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { lane.jobs.is_closed() }
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    fn claim_reactor(_id: u64, move wake: http.OffloadWake) -> bool {
+        let fresh: Option<http.OffloadQueue<http.Outcome>> = .Some(http.OffloadQueue.with_wake<http.Outcome>(http.OffloadOptions { max_in_flight: lane.capacity }, move wake))
+        let old = lane.answers.with { mut slot => std.mem.replace(mut slot, std.mem.take(mut fresh)) }
+        if move old is .Some(q) { q.release() }
+        if move fresh is .Some(q) { q.release() }
+        true
+    }
+    fn release_reactor(_id: u64) {
+        let old = lane.answers.with { mut slot => std.mem.take(mut slot) }
+        if move old is .Some(q) { q.release() }
+    }
+    fn try_submit(_id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let full = http.Overloaded { in_flight: lane.capacity, max_in_flight: lane.capacity, retry_after_secs: .Some(1) }
+        let job: Result<http.OffloadJob<http.Outcome>, http.Overloaded> = lane.answers.with { mut slot => match slot { .Some(q) => try q.try_submit(conn), .None => .Err(full) } }
+        match move job {
+            .Err(e) => .Err((e, move req)),
+            .Ok(j) => match lane.jobs.try_send(Job { job: move j, req }) {
+                .Ok(_) => .Ok(()),
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    let Job { job: unused, req: back } = move item
+                    unused.cancel()
+                    .Err((full, move back))
+                },
+            },
+        }
+    }
+    fn drain_into(_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        lane.answers.with { mut slot => match slot { .Some(q) => q.drain_into(mut out), .None => 0 } }
+    }
+    fn in_flight() -> u64 {
+        lane.answers.with { mut slot => match slot { .Some(q) => q.in_flight(), .None => 0 } }
+    }
+}
