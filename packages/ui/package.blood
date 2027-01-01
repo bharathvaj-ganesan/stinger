@@ -1,0 +1,11 @@
+/// The look of Stinger: a few components and `stinger.css`.
+Package {
+    name: "stinger.ui"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "stinger.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "stinger.page", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

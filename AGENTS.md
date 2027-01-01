@@ -9,8 +9,11 @@ A full-stack framework in [Blood](https://blood-lang.org), pinned to Blood 0.0.2
 | --- | --- |
 | `packages/http` | `stinger.http`: access rules, errors, the request stack, the server |
 | `packages/db` | `stinger.db`: migrations, their risk, the `db` commands, test databases |
+| `packages/page` | `stinger.page`: pages, typed calls, assets, and `app.js`, the only JavaScript |
+| `packages/ui` | `stinger.ui`: components and `stinger.css` |
+| `packages/auth` | `stinger.auth`: accounts, passwords, sessions, setup, and their pages |
 | `cli` | `stinger.cli`: the `stinger` command |
-| `examples/notes` | The example app. `stinger new` copies it to `app/` of a project, so keep it exemplary |
+| `examples/todos` | The example app. `stinger new` copies its `app` and `server` into a project, so keep it exemplary |
 | `templates` | Other files of a new project. `common` is for all, `sqlite` and `postgres` replace files of the example. `dot-x` becomes `.x` and `{{name}}` the project's name |
 | `scripts` | What CI runs |
 
@@ -20,7 +23,8 @@ A full-stack framework in [Blood](https://blood-lang.org), pinned to Blood 0.0.2
 blood check && blood lint                 # both must be clean
 blood test --skip-tag postgres
 blood test                                # also needs PostgreSQL, see below
-scripts/smoke.sh sqlite                   # makes a project and uses it over HTTP
+scripts/smoke.sh sqlite                   # makes a project and uses it over HTTP. PORT=... when 18080 is taken
+BROWSER=1 SHOTS=/tmp/shots scripts/smoke.sh sqlite         # also in headless Chrome, which needs Node 22
 DATABASE_URL=postgres://... scripts/smoke.sh postgres      # needs an empty database
 blood build stinger.cli.main -o bin/stinger
 ```
@@ -45,7 +49,16 @@ docker run -d --rm --name stinger-test-pg -e POSTGRES_PASSWORD=stinger -p 127.0.
 - After changing a manifest, run `blood pkg lock`.
 - Conventional Commits.
 
+- `app` of a project has no database driver and no native code, because it is also compiled to WebAssembly. Those belong to
+  `server`.
+- SQL of a released `schema_N()` never changes. Add `schema_N+1()`.
+- Node is only for `scripts/*.mjs`, which test in Chrome.
+- Colors, radii and type sizes come from the tokens in `packages/ui/stinger.css`.
+
 ## Traps
+
+- The closure given to `cmds.call` runs at once with a placeholder. It may only put the reply into a message.
+- A struct derives `stinger.http.Input` for limits. `Field` and `Input.Limits` must name the same things.
 
 - `provide { TestDb(...) }` and `sql.tx_write` in the same function do not compile. Call a function with `needs { sql.Db }`.
 - `[a, b]` is an array. Write `let xs: Vec<T> = [a, b]` to push to it or to pass it as a `Vec`.

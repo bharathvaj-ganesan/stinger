@@ -1,0 +1,23 @@
+namespace stinger.auth
+
+/// The tables of this package, for a migration of the app. This text never changes, because apps
+/// have applied it: a later version of Stinger adds another function.
+pub fn schema_1() -> str {
+    """
+        CREATE TABLE accounts (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE sessions (
+            token_hash TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+            created_at BIGINT NOT NULL,
+            expires_at BIGINT NOT NULL
+        );
+        CREATE INDEX sessions_account ON sessions (account_id);
+        CREATE TABLE setup (key TEXT PRIMARY KEY);
+        """
+}

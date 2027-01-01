@@ -107,7 +107,7 @@ layer Gap.Live: Gap {
     fn remove(_id: u64) -> str { "gone" }
 }
 
-fn open_with(rules: Vec<Rule>) -> str needs { http.App, Auth, Current, std.Log, std.sys.Clock, std.sys.Random } {
+fn open_with(rules: Vec<Rule>) -> str needs { http.App, Auth, Current, ErrorPages, std.Log, std.sys.Clock, std.sys.Random } {
     try { provide { Stack(rules, .{}) } { "answers ${http.call(.Get, "/ok").status}" } } catch { BadRoutes { reason } => reason }
 }
 
@@ -181,12 +181,47 @@ test "request ids, security headers and CORS" {
 test "one log line per request" {
     let lines = log.Ring.Buffer.new(8)
     defer lines.close()
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, log.Ring(lines), Current.Live, Auth.Tokens(demo_callers()), Demo.Live, Demo.Http.App, Stack(demo_rules(), .{}) } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, log.Ring(lines), Current.Live, ErrorPages.None, Auth.Tokens(demo_callers()), Demo.Live, Demo.Http.App, Stack(demo_rules(), .{}) } {
         let _ = http.call(.Get, "/admin/7?token=hidden", "Authorization: Bearer admin-token\r\nX-Request-Id: r1")
         let records = lines.snapshot()
         assert records.len() == 1
         let text = "${records[0]}"
         for part in ["r1", "/admin/{id}", "/admin/7", "root"] { assert text.contains(part) }
         assert !text.contains("hidden")
+    }
+}
+
+layer ErrorPages.Words: ErrorPages {
+    fn page(_req: http.Request, p: Problem) -> Option<http.Response> { .Some(http.Response.text(p.status, "sorry: ${p.code}")) }
+}
+
+test "browsers get error pages and programs get problems" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, Current.Live, ErrorPages.Words } {
+        provide { Auth.Nobody, Demo.Live, Demo.Http.App, Stack(demo_rules(), .{}) } {
+            assert body_of(http.call(.Get, "/nowhere", "Accept: text/html,*/*")) == "sorry: not_found"
+            assert body_of(http.call(.Get, "/mine", "Accept: text/html")) == "sorry: unauthenticated"
+            assert code_of(http.call(.Get, "/mine", "Accept: application/json"))? == "unauthenticated"
+        }
+    }
+}
+
+test "another site cannot act with someone's cookie" {
+    provide { TestHost, Auth.Nobody, Demo.Live, Demo.Http.App, Stack(demo_rules(), .{}) } {
+        let body = "{\"text\":\"x\"}"
+        for (headers, want) in [
+            ("Cookie: session=1", 403u16),
+            ("Cookie: session=1\r\nOrigin: https://evil.example", 403),
+            ("Cookie: session=1\r\nOrigin: null", 403),
+            ("Cookie: session=1\r\nSec-Fetch-Site: cross-site\r\nOrigin: http://app.example", 403),
+            ("Cookie: session=1\r\nSec-Fetch-Site: same-site", 403),
+            ("Cookie: session=1\r\nOrigin: https://app.example", 201),
+            ("Cookie: session=1\r\nSec-Fetch-Site: same-origin", 201),
+            ("Cookie: session=1\r\nAuthorization: Bearer token", 201),
+            ("Origin: https://evil.example", 201),
+        ] {
+            let status = http.call(.Post, "/echo", "Host: app.example\r\n$headers", body).status
+            assert "$headers: $status" == "$headers: $want"
+        }
+        assert http.call(.Get, "/open", "Cookie: session=1\r\nOrigin: https://evil.example").status == 200
     }
 }

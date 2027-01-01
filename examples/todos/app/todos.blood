@@ -1,0 +1,66 @@
+/// An example resource: its routes, its rules and its queries. `todos_page.blood` is its page.
+namespace app
+
+@derive(sql.Row, std.Json, Eq, Show)
+struct Todo { id: str, title: str, done: bool, created_at: str }
+
+/// The form on the page shows the same limits that the API enforces.
+@derive(std.Json, stinger.http.Input)
+struct Todo.Input {
+    @stinger.http.Input(required: true, max: 200) title: str,
+    done: bool = false,
+}
+
+@derive(http.Api, stinger.http.Declared, stinger.page.Calls)
+service Todos {
+    /// The caller's todos, newest first.
+    @http.get(path: "/") @stinger.http.session
+    fn list() -> Vec<Todo> fails { http.Answered }
+
+    @http.get(path: "/{id}") @stinger.http.session
+    fn get(id: str) -> Todo fails { http.Answered }
+
+    @http.post(path: "/", status: 201) @stinger.http.session
+    @http.body(input)
+    fn create(input: Todo.Input) -> Todo fails { http.Answered }
+
+    @http.put(path: "/{id}") @stinger.http.session
+    @http.body(input)
+    fn update(id: str, input: Todo.Input) -> Todo fails { http.Answered }
+
+    @http.delete(path: "/{id}", status: 204) @stinger.http.session
+    fn delete(id: str) fails { http.Answered }
+}
+
+layer Todos.Sql: Todos needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } {
+    fn list() -> Vec<Todo> fails { http.Answered } { todos_of(owner())? }
+
+    fn get(id: str) -> Todo fails { http.Answered } {
+        stinger.http.db(try sql"SELECT id, title, done, created_at FROM todos WHERE id = $id AND account_id = ${owner()}".query_one<Todo>())?
+    }
+
+    fn create(input: Todo.Input) -> Todo fails { http.Answered } {
+        stinger.http.valid(input)?
+        // Version 7 IDs rise with time, so ordering by ID is ordering by age.
+        let id = match try std.Uuid.v7() { .Ok(new) => "$new", .Err(_) => fail stinger.http.problem(503, "no_randomness", "An ID could not be made. Try again.") }
+        let now = std.time.format_rfc3339(std.sys.Clock.wall())
+        stinger.http.db(try sql"INSERT INTO todos (id, account_id, title, done, created_at) VALUES ($id, ${owner()}, ${input.title.trim()}, ${input.done}, $now) RETURNING id, title, done, created_at".returning_one<Todo>())?
+    }
+
+    fn update(id: str, input: Todo.Input) -> Todo fails { http.Answered } {
+        stinger.http.valid(input)?
+        stinger.http.db(try sql"UPDATE todos SET title = ${input.title.trim()}, done = ${input.done} WHERE id = $id AND account_id = ${owner()} RETURNING id, title, done, created_at".returning_one<Todo>())?
+    }
+
+    fn delete(id: str) fails { http.Answered } {
+        let gone = stinger.http.db(try sql"DELETE FROM todos WHERE id = $id AND account_id = ${owner()}".exec())?
+        if gone == 0 { fail stinger.http.problem(404, "not_found", "") }
+    }
+}
+
+/// Every query is limited to the caller, so nobody sees or changes the todos of somebody else.
+fn owner() -> str needs { stinger.http.Current } { match stinger.http.Current.caller() { .Some(c) => c.id, .None => "" } }
+
+fn todos_of(account_id: str) -> Vec<Todo> needs { sql.Db, stinger.http.Current } fails { http.Answered } {
+    stinger.http.db(try sql"SELECT id, title, done, created_at FROM todos WHERE account_id = $account_id ORDER BY id DESC".query_as<Todo>())?
+}

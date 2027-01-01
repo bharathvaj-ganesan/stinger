@@ -1,0 +1,42 @@
+namespace app
+
+/// From the environment or `.env`. Every problem is reported at once, and never a secret.
+@derive(config.Config)
+pub struct Settings {
+    @config.Config(env: "PORT") port: u16 = 8080,
+    @config.Config(env: "DATABASE_URL") database_url: str,
+}
+
+pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    config.Loader.new().with_dotenv_file(".env", true).with_env_keys(["PORT", "DATABASE_URL"]).decode<Settings>()?
+}
+
+/// `server` serves. `server db ...` reviews and applies migrations. Returns the exit status.
+pub fn run(args: Vec<str>, settings: Settings) -> u8 needs { std.sys.Host, std.Log, std.tasks.Tasks, sql.Db, crypto.Crypto } fails { sql.Error } {
+    try {
+        if args.len() > 0 && args[0] == "db" { return stinger.db.command(args.slice(1, args.len()), migrations())? }
+        stinger.db.ensure_current(migrations())?
+        stinger.auth.announce_setup()?
+        serve(settings)?
+        0
+    } catch {
+        stinger.db.NotCurrent { status } => stop("${status.complaint()} See `db plan`, then run `db migrate`."),
+        stinger.http.BadRoutes { reason } => stop(reason),
+        std.sys.IoError { path, kind } => stop("$kind $path"),
+        e => fail e,
+    }
+}
+
+fn serve(settings: Settings)
+    needs { std.sys.Host, std.Log, std.tasks.Tasks, sql.Db, crypto.Crypto } fails { std.sys.IoError, stinger.http.BadRoutes } {
+    provide {
+        stinger.page.Assets.Live(built_assets(), ".stinger/web"), stinger.page.Files.Live,
+        stinger.http.Current.Live, stinger.ui.ErrorPages("Todos", "/login"),
+        // Two hashes at once keep memory and other requests safe when many people sign in.
+        stinger.auth.Passwords.Argon2(stinger.auth.STRONG, 2), stinger.auth.Sessions, stinger.auth.Pages.Live("Todos"),
+        Todos.Sql, Site.Live, Site.Http.App, stinger.http.Stack(access_rules(), .{ quiet: ["/assets/news"] }),
+    } { stinger.http.serve(settings.port)? }
+}
+
+/// Says why the program ends.
+pub fn stop(reason: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(reason); 1 }

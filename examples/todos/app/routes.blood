@@ -1,0 +1,39 @@
+/// Every resource and page of the app, where it is mounted and who may call it.
+namespace app
+
+@derive(http.Api, stinger.http.Declared)
+service Site {
+    @http.get(path: "/") @stinger.http.session
+    fn home() -> http.Response fails { http.Answered }
+
+    @http.mount(path: "/api/todos")
+    fn todos(mut r: http.At<Todos.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/assets")
+    fn files(mut r: http.At<stinger.page.Files.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/")
+    fn accounts(mut r: http.At<stinger.auth.Pages.Http.Routes>) -> http.Response
+}
+
+layer Site.Live: Site needs { Todos, stinger.page.Files, stinger.auth.Pages, stinger.page.Assets, sql.Db, stinger.http.Current } {
+    fn home() -> http.Response fails { http.Answered } {
+        let account = stinger.auth.current_account()?
+        stinger.page.open(TodosPage { email: account.email, todos: todos_of(account.id)? })
+    }
+    fn todos(mut r: http.At<Todos.Http.Routes>) -> http.Response { Todos.Http.handle(mut r) }
+    fn files(mut r: http.At<stinger.page.Files.Http.Routes>) -> http.Response { stinger.page.Files.Http.handle(mut r) }
+    fn accounts(mut r: http.At<stinger.auth.Pages.Http.Routes>) -> http.Response { stinger.auth.Pages.Http.handle(mut r) }
+}
+
+/// The server does not start unless this covers every route.
+fn access_rules() -> Vec<stinger.http.Rule> {
+    let all: Vec<stinger.http.Rule> = []
+    for part in [
+        stinger.http.rules("", Site.Http.contract(), Site.access()),
+        stinger.http.rules("/api/todos", Todos.Http.contract(), Todos.access()),
+        stinger.http.rules("/assets", stinger.page.Files.Http.contract(), stinger.page.Files.access()),
+        stinger.http.rules("", stinger.auth.Pages.Http.contract(), stinger.auth.Pages.access()),
+    ] { for rule in part { all.push(rule.clone()) } }
+    all
+}

@@ -39,15 +39,17 @@ test "a vendored manifest loses what only its tests need" {
         """
 }
 
-test "a project is complete, named and has a token of its own" {
+test "a project is complete and named" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("stinger")?
         defer dir.close() ?? ()
         let home = dir.join("home")?
         for (path, text) in [
-            ("examples/notes/main.blood", "namespace app\n"), ("templates/common/dot-gitignore", "/bin/\n"), ("templates/common/README.md", "# {{name}}\n"),
-            ("templates/sqlite/dot-env", "DATABASE_URL=app.db\n"), ("templates/postgres/app/main.blood", "// postgres\n"), ("templates/postgres/dot-env", "DATABASE_URL={{name}}\n"),
-            ("packages/http/stack.blood", "// {{name}}\n"), ("packages/http/http_tests.blood", ""), ("packages/db/db.blood", ""), ("packages/db/.DS_Store", ""), ("LICENSE", "MIT\n"),
+            ("examples/todos/app/todos.blood", "namespace app\n"), ("examples/todos/server/main.blood", "// sqlite\n"),
+            ("templates/common/dot-gitignore", "/bin/\n"), ("templates/common/README.md", "# {{name}}\n"),
+            ("templates/sqlite/dot-env", "DATABASE_URL=app.db\n"), ("templates/postgres/server/main.blood", "// postgres\n"), ("templates/postgres/dot-env", "DATABASE_URL={{name}}\n"),
+            ("packages/auth/a.blood", ""), ("packages/page/app.js", "// {{name}}\n"), ("packages/ui/stinger.css", ""),
+            ("packages/http/http_tests.blood", ""), ("packages/db/db.blood", ""), ("packages/db/.DS_Store", ""), ("LICENSE", "MIT\n"), ("NOTICE", "Groot\n"),
         ] {
             let file = std.path.join(home, path)
             std.sys.Fs.make_dir_all(std.path.parent(file)?)?
@@ -55,18 +57,16 @@ test "a project is complete, named and has a token of its own" {
         }
         let lite = dir.join("lite")?
         write_project(home, lite, "sqlite")?
-        assert read("$lite/app/main.blood")? == "namespace app\n"
-        assert read("$lite/.gitignore")? == "/bin/\n"
-        assert read("$lite/vendor/stinger/http/stack.blood")? == "// {{name}}\n"
+        for (path, text) in [
+            ("app/todos.blood", "namespace app\n"), ("server/main.blood", "// sqlite\n"), (".gitignore", "/bin/\n"), (".env", "DATABASE_URL=app.db\n"),
+            ("vendor/stinger/page/app.js", "// {{name}}\n"), ("vendor/stinger/NOTICE", "Groot\n"),
+        ] { assert read("$lite/$path")? == text }
         assert !std.sys.Fs.exists("$lite/vendor/stinger/http/http_tests.blood")?
         assert !std.sys.Fs.exists("$lite/vendor/stinger/db/.DS_Store")?
-        let env = read("$lite/.env")?
-        assert env.starts_with("DATABASE_URL=app.db\nAPI_TOKEN=")
-        assert env.len() == "DATABASE_URL=app.db\nAPI_TOKEN=\n".len() + 32
 
         let large = dir.join("large")?
         write_project(home, large, "postgres")?
-        assert read("$large/app/main.blood")? == "// postgres\n"
+        assert read("$large/server/main.blood")? == "// postgres\n"
         assert read("$large/README.md")? == "# $large\n"
     }
 }

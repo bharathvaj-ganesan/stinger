@@ -1,0 +1,65 @@
+/// The side of a page that runs in the browser. `app.js` calls one exported function of the app with
+/// a turn: start a page, deliver a message or a reply. It answers what to show and what to do.
+namespace stinger.page
+
+/// What `app.js` asks, as JSON.
+@derive(std.Json)
+pub struct Turn {
+    priv op: str, priv page: str, priv live: str = "",
+    /// The state to start from, or a message.
+    priv data: str = "",
+    priv ticket: u64 = 0, priv status: u16 = 0, priv body: str = "",
+}
+
+/// What `app.js` gets back, as JSON.
+@derive(std.Json)
+priv struct Answer { live: str = "", error: str = "", title: str = "", html: str = "", calls: Vec<Sent> = [], visit: str = "" }
+
+/// A page that is open in the browser.
+priv struct Live<S> { state: S, waiting: Vec<Sent>, ticket: u64, last: str }
+
+/// Handles one turn. `route` picks the page and calls [[Turn.run]]. Returns the length of the answer:
+/// when that is more than `out` holds, `app.js` asks again with more room.
+pub fn answer(input: [u8], mut out: [u8], route: (Turn) -> str) -> u32 {
+    let text = match try std.json.decode_bytes<Turn>(input) { .Ok(turn) => route(turn), .Err(_) => failed("the turn was not understood") }
+    let bytes: [u8] = text
+    for i in 0..std.num.min(bytes.len(), out.len()) { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}
+
+pub fn Turn.is<S: Page>(t: Turn) -> bool { t.page == S.name() }
+
+/// For a page that is not in `route`.
+pub fn Turn.unknown(t: Turn) -> str { failed("the page ${t.page} is not in the browser build") }
+
+priv fn failed(why: str) -> str { std.json.encode(Answer { error: why.clone() }) }
+
+pub fn Turn.run<S: Page + std.Json + std.Storable, M: std.Json + std.Storable>(t: Turn, on: (mut S, move M, mut Commands<M>) -> ()) -> str {
+    if t.op == "start" {
+        let .Ok(state) = try std.json.decode<S>(t.data) else { return failed("the state has another shape") }
+        let page = Live { state, waiting: [], ticket: TICKETS, last: "" }
+        return std.json.encode(Answer { live: "${std.hot.box_new<Live<S>>(move page)}" })
+    }
+    let handle = std.num.parse_u64(t.live) ?? 0
+    if t.op == "stop" { let _ = std.hot.try_box_drop<Live<S>>(handle); return "{}" }
+    let .Some(page) = std.hot.try_box_take<Live<S>>(handle) else { return failed("the page is gone") }
+    defer { std.hot.box_put<Live<S>>(handle, move page) }
+    if t.op == "again" { return page.last.clone() }
+    if t.op == "state" { return std.json.encode(page.state) }
+
+    if t.op == "draw" { return std.json.encode(Answer { live: t.live.clone(), title: Page.title<S>(page.state), html: Page.draw<S>(page.state).into_str() }) }
+
+    let message = t.data.clone()
+    if t.op == "reply" {
+        let .Some(i) = page.waiting.find_index({ w => w.ticket == t.ticket }) else { return failed("nobody waits for this reply") }
+        message = fill(page.waiting[i].message, t.ticket, t.status, t.body)
+        page.waiting = [w.clone() for w in page.waiting if w.ticket != t.ticket]
+    }
+    let .Ok(msg) = try std.json.decode<M>(message) else { return failed("a message was not understood") }
+    let cmds = Commands<M> { calls: [], visit: "", ticket: page.ticket }
+    on(mut page.state, move msg, mut cmds)
+    page.ticket = cmds.ticket
+    for c in cmds.calls { page.waiting.push(c.clone()) }
+    page.last = std.json.encode(Answer { live: t.live.clone(), title: Page.title<S>(page.state), html: Page.draw<S>(page.state).into_str(), calls: cmds.calls, visit: cmds.visit })
+    page.last.clone()
+}
