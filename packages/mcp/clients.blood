@@ -122,7 +122,10 @@ struct Registered {
     @std.Json(omit_empty) logo_uri: Option<str>,
 }
 
-priv fn register(body: [u8]) -> Registered
+/// How long a registered client is kept without anybody using it.
+priv const CLIENT_SECONDS: i64 = 30 * 86_400
+
+priv fn register(settings: Settings, body: [u8]) -> Registered
     needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { Refusal, http.Answered } {
     let asked = std.json.decode_bytes<Registration>(body) catch {
         std.json.Bad { field, expected, .. } => fail refuse("invalid_client_metadata", "${field ?? "The body"}: expected $expected."),
@@ -140,13 +143,18 @@ priv fn register(body: [u8]) -> Registered
         fail refuse("invalid_client_metadata", "client_name must have 1 to 200 bytes and no control characters.")
     }
 
+    // Requests at the same moment may pass together, so the limit is not exact.
+    if stinger.http.db(try sql"SELECT count(*) FROM mcp_clients WHERE unused = 1".scalar<i64>())? >= settings.max_unused_clients {
+        fail refuse("temporarily_unavailable", "Too many registered clients were never connected, so no more can register now. Try again later.", 503)
+    }
+
     let id = random_text(16)?
     let secret: Option<str> = if method == "none" { .None } else { .Some(new_secret(CLIENT_PREFIX)?) }
     let secret_hash: Option<str> = match secret { .Some(s) => .Some(hash(s)), .None => .None }
     let uri = link(asked.client_uri)
     let logo = link(asked.logo_uri)
     let now = now()
-    let _ = stinger.http.db(try sql"INSERT INTO mcp_clients (id, name, redirect_uris, auth_method, secret_hash, client_uri, logo_uri, created_at) VALUES ($id, $name, ${std.json.encode(asked.redirect_uris)}, $method, $secret_hash, $uri, $logo, $now)".exec())?
+    let _ = stinger.http.db(try sql"INSERT INTO mcp_clients (id, name, redirect_uris, auth_method, secret_hash, client_uri, logo_uri, created_at, unused, review_at) VALUES ($id, $name, ${std.json.encode(asked.redirect_uris)}, $method, $secret_hash, $uri, $logo, $now, 1, ${now + CLIENT_SECONDS})".exec())?
     Registered {
         client_id: id, client_secret: secret.clone(), client_secret_expires_at: if secret.is_some() { .Some(0) } else { .None },
         client_id_issued_at: now, client_name: name, redirect_uris: asked.redirect_uris.clone(),

@@ -241,7 +241,8 @@ fn refresh_tokens_work_once() needs { http.App } fails { std.json.Bad, mcp.oauth
 }
 
 fn tokens_expire() needs { http.App, std.sys.Clock.TestControl } fails { std.json.Bad, mcp.oauth.Error } {
-    let f = flow()?
+    // A registered client would go together with its last grant.
+    let f = connect_as(public(DOCUMENT), "http://localhost:4567/callback")?
     std.sys.Clock.Test.advance(std.time.seconds(3599))
     assert ask(f.tokens.access_token).status == 200
     std.sys.Clock.Test.advance(std.time.seconds(1))

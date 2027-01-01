@@ -56,7 +56,6 @@ priv fn park(settings: Settings, query: Vec<(str, str)>) -> str
     needs { Documents, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { Refusal, http.Answered } {
     let id = field(query, "client_id")
     if id == "" { fail refuse("invalid_request", "client_id is missing.") }
-    sweep()
     let client = find_client(settings, id)?
     let redirect_uri = field(query, "redirect_uri")
     if redirect_uri == "" && client.redirect_uris.len() == 1 { redirect_uri = client.redirect_uris[0].clone() }
@@ -80,7 +79,9 @@ priv fn park(settings: Settings, query: Vec<(str, str)>) -> str
         redirect_uri, state, challenge, resource: settings.resource(),
     }
     let request = random_text(32)?
-    let _ = stinger.http.db(try sql"INSERT INTO mcp_requests (id, details, expires_at) VALUES ($request, ${std.json.encode(parked)}, ${now() + REQUEST_SECONDS})".exec())?
+    let insert = sql"INSERT INTO mcp_requests (id, details, expires_at) VALUES ($request, ${std.json.encode(parked)}, ${now() + REQUEST_SECONDS})"
+    let stored = if parked.verified { stinger.http.db(try insert.exec())? == 1 } else { stinger.http.db(try keep_client(parked.client_id, now() + ANSWER_SECONDS, insert))? }
+    if !stored { fail refuse("invalid_client", "This client is not registered here.", 401) }
     with_query(CONSENT_PATH, "request", request)
 }
 
@@ -92,12 +93,50 @@ priv fn is_scope(text: str) -> bool {
     true
 }
 
+/// Longer than a request and its code live together, so no client goes while one is open.
+priv const ANSWER_SECONDS: i64 = 3600
+
+/// Stores a request and puts off the review of its client, both or neither. The update locks the
+/// client, and [[sweep_clients]] looks at the time again after waiting for it. False when the client
+/// is gone.
+priv fn keep_client(id: str, until: i64, insert: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        if tx.exec(sql"UPDATE mcp_clients SET review_at = CASE WHEN review_at < $until THEN $until ELSE review_at END WHERE id = $id")? == 0 { return false }
+        let _ = tx.exec(insert)?
+        true
+    })?
+}
+
+priv const REVIEW_SECONDS: i64 = 86_400
+
+/// Deletes registered clients that were not used for 30 days. One with a grant is looked at again a
+/// day later. Each run takes at most 100 that are due, by an index, however many clients there are.
+priv fn sweep_clients() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now()
+    let _ = sql"""
+        DELETE FROM mcp_clients WHERE id IN (SELECT id FROM mcp_clients WHERE review_at <= $now ORDER BY review_at LIMIT 100)
+        AND review_at <= $now AND NOT EXISTS (SELECT 1 FROM mcp_grants g WHERE g.client_id = mcp_clients.id)
+        """.exec()?
+    let _ = sql"""
+        UPDATE mcp_clients SET review_at = ${now + REVIEW_SECONDS} WHERE id IN (SELECT id FROM mcp_clients WHERE review_at <= $now ORDER BY review_at LIMIT 100)
+        AND review_at <= $now AND EXISTS (SELECT 1 FROM mcp_grants g WHERE g.client_id = mcp_clients.id)
+        """.exec()?
+}
+
+/// Sweeps at most once a minute in this process, whatever the load. `last` is when it did.
+priv fn sweep_sometimes(last: std.sync.Mutex<i64>) needs { sql.Db, std.sys.Clock } {
+    let now = now()
+    let due = last.with { mut at => if now - at < 60 { false } else { at = now; true } }
+    if due { sweep() }
+}
+
 /// Deletes what has expired. Nothing depends on it, as every query checks the time itself.
 priv fn sweep() needs { sql.Db, std.sys.Clock } {
     let now = now()
     let _ = (try sql"DELETE FROM mcp_requests WHERE expires_at <= $now".exec()).ok()
     let _ = (try sql"DELETE FROM mcp_codes WHERE expires_at <= $now".exec()).ok()
     let _ = (try sql"DELETE FROM mcp_grants WHERE refresh_expires_at <= $now".exec()).ok()
+    let _ = (try sweep_clients()).ok()
 }
 
 priv fn no_request() -> http.Answered {
@@ -156,7 +195,6 @@ priv fn redeem(settings: Settings, form: [(str, str)], client: str) -> Tokens
     let verifier = field(form, "code_verifier")
     if code == "" { fail refuse("invalid_request", "code is missing.") }
     if verifier == "" { fail refuse("invalid_request", "code_verifier is missing.") }
-    sweep()
     let code_hash = hash(code)
     let row = stinger.http.db(try sql"SELECT account_id, details, expires_at FROM mcp_codes WHERE code_hash = $code_hash".query_opt<Code>())?
     let .Some(found) = row else { return reused_code(code_hash)? }
@@ -175,7 +213,7 @@ priv fn redeem(settings: Settings, form: [(str, str)], client: str) -> Tokens
         INSERT INTO mcp_grants (id, account_id, client_id, client_name, scope, resource, code_hash, family_hash, access_hash, access_expires_at, refresh_hash, refresh_expires_at, created_at)
         VALUES ($id, ${found.account_id}, $client, ${parked.client_name}, $SCOPE, ${parked.resource}, $code_hash, ${hash(family)}, ${secrets.access_hash}, ${secrets.access_expires_at}, ${secrets.refresh_hash}, ${secrets.refresh_expires_at}, ${now()})
         """
-    if !stinger.http.db(try use_code(code_hash, insert))? { return reused_code(code_hash)? }
+    if !stinger.http.db(try use_code(code_hash, client, now() + REVIEW_SECONDS, insert))? { return reused_code(code_hash)? }
     tokens
 }
 
@@ -194,9 +232,10 @@ priv fn check_code(settings: Settings, form: [(str, str)], client: str, found: C
 
 /// Uses up the code and stores its grant, both or neither. False when somebody else used it first:
 /// their grant is then stored, as the deletion waits for it.
-priv fn use_code(code_hash: str, insert: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn use_code(code_hash: str, client: str, review_at: i64, insert: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         if tx.exec(sql"DELETE FROM mcp_codes WHERE code_hash = $code_hash")? == 0 { return false }
+        let _ = tx.exec(sql"UPDATE mcp_clients SET unused = 0, review_at = CASE WHEN review_at < $review_at THEN $review_at ELSE review_at END WHERE id = $client")?
         let _ = tx.exec(insert)?
         true
     })?

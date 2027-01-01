@@ -88,6 +88,10 @@ anybody can choose it: show it as plain text.
   refreshes run at the same time, the grant ends: nobody can tell the client from a thief. A client that refreshes in
   parallel has to ask the person again.
 - Tokens are bound to `<origin>/mcp`, and open nothing else. API keys too.
+- A registered client that holds no grant goes after 30 days, and later than any open request or code of its own. It is
+  then looked at once a day. A process cleans up at most once a minute, and at most 100 clients at a time.
+- Registration answers 503 while `max_unused_clients` (10,000) registered clients were never connected. Somebody can
+  fill that up on purpose, which is what `Limits` is for. Clients with a metadata document are not affected.
 - Only SHA-256 hashes of secrets are stored. Each secret holds 32 random bytes.
 - A metadata document is fetched over HTTPS, without redirects, from public addresses as they are after resolving the
   name, and with at most 64 KB and 5 seconds.

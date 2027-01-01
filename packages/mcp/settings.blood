@@ -27,6 +27,9 @@ pub struct Settings {
     pub allowed_origins: Vec<str> = [],
     /// Let clients register themselves at `/oauth/register` (RFC 7591).
     pub dynamic_registration: bool = true,
+    /// How many registered clients may exist that nobody ever connected. Registration is open to
+    /// everyone, so it stops there.
+    pub max_unused_clients: i64 = 10_000,
     /// Accept clients that are named by the URL of their metadata document. Needs a [[Documents]]
     /// layer that can fetch.
     pub metadata_documents: bool = true,

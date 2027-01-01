@@ -23,8 +23,12 @@ pub fn schema_1() -> str {
         secret_hash TEXT,
         client_uri TEXT,
         logo_uri TEXT,
-        created_at BIGINT NOT NULL
+        created_at BIGINT NOT NULL,
+        unused BIGINT NOT NULL,
+        review_at BIGINT NOT NULL
     );
+    CREATE INDEX mcp_clients_unused ON mcp_clients (unused);
+    CREATE INDEX mcp_clients_review ON mcp_clients (review_at);
     CREATE TABLE mcp_requests (
         id TEXT PRIMARY KEY,
         details TEXT NOT NULL,
@@ -56,6 +60,7 @@ pub fn schema_1() -> str {
         last_used_at BIGINT
     );
     CREATE INDEX mcp_grants_account ON mcp_grants (account_id);
+    CREATE INDEX mcp_grants_client ON mcp_grants (client_id);
     CREATE INDEX mcp_grants_expiry ON mcp_grants (refresh_expires_at);
     """
 }

@@ -75,6 +75,8 @@ pub service Protocol {
 pub layer Protocol.Live(settings: Settings): Protocol
     needs { Toolbox, Accounts, Documents, Limits, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { BadSetup } {
     let _checked: () = check_setup(settings)?
+    let swept: std.sync.Mutex<i64> = std.sync.Mutex.new(-60)
+    defer close_swept(move swept)
 
     fn message(req: http.Request) -> http.Response fails { http.Answered } { serve(settings, req)? }
     fn listen(req: http.Request) -> http.Response fails { http.Answered } { serve(settings, req)? }
@@ -86,17 +88,20 @@ pub layer Protocol.Live(settings: Settings): Protocol
 
     fn authorize(req: http.Request) -> http.Response fails { http.Answered } {
         check_limit(req)?
+        sweep_sometimes(swept)
         let query = std.bytes.to_str(req.query()) catch { _ => fail stinger.http.problem(400, "invalid_request", "The query is not text.") }
         http.Response.empty(302).with_header("Location", authorize(settings, query)?)
     }
     fn token(req: http.Request) -> Tokens fails { http.Answered } {
         check_limit(req)?
+        sweep_sometimes(swept)
         try { exchange(settings, req)? } catch { Refusal { status, code, detail } => fail oauth_error(status, code, detail), e => fail e }
     }
     fn register(req: http.Request) -> Registered fails { http.Answered } {
         check_limit(req)?
         if !settings.dynamic_registration { fail stinger.http.problem(403, "invalid_request", "Clients cannot register themselves here.") }
-        try { register(req.body_bytes())? } catch { Refusal { status, code, detail } => fail oauth_error(status, code, detail), e => fail e }
+        sweep_sometimes(swept)
+        try { register(settings, req.body_bytes())? } catch { Refusal { status, code, detail } => fail oauth_error(status, code, detail), e => fail e }
     }
     fn revoke(req: http.Request) -> http.Response fails { http.Answered } {
         check_limit(req)?
@@ -104,6 +109,8 @@ pub layer Protocol.Live(settings: Settings): Protocol
         http.Response.empty(200)
     }
 }
+
+priv fn close_swept(move swept: std.sync.Mutex<i64>) { let _ = std.sync.Mutex.into_inner(move swept) }
 
 priv fn check_setup(settings: Settings) needs { Toolbox } fails { BadSetup } {
     check_settings(settings)?

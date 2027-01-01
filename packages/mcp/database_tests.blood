@@ -1,9 +1,9 @@
 /// Every behavior on SQLite and on PostgreSQL, each in an empty database of its own.
 namespace stinger.mcp
 
-const BEHAVIORS: u64 = 15
+const BEHAVIORS: u64 = 17
 
-fn behave(which: u64) needs { http.App, sql.Db, People, std.sys.Clock.TestControl }
+fn behave(which: u64) needs { http.App, sql.Db, People, stinger.http.Current, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl }
     fails { sql.Error, std.json.Bad, mcp.client.Error, mcp.Error, mcp.oauth.Error } {
     match which {
         0 => clients_use_tools()?,
@@ -20,6 +20,8 @@ fn behave(which: u64) needs { http.App, sql.Db, People, std.sys.Clock.TestContro
         11 => secrets_are_checked()?,
         12 => the_consent_page_is_answered()?,
         13 => keys_are_managed()?,
+        14 => unused_clients_go()?,
+        15 => unused_clients_are_limited()?,
         _ => accounts_are_forgotten()?,
     }
 }
@@ -110,6 +112,35 @@ fn races_end_the_grant() needs { Accounts, sql.Db, stinger.http.Current, std.sys
     }
 }
 
+/// "parked", or why not.
+fn try_park(client: str) -> str needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } {
+    provide { Documents.None } {
+        let query = http.Form.parse("client_id=$client&response_type=code&code_challenge_method=S256&code_challenge=${s256("v")}")
+        try { park(settings(), query)?; "parked" } catch { Refusal { code, .. } => code, http.Answered { answer } => "status ${answer.status}" }
+    }
+}
+
+/// A client that comes back in the moment it would be deleted stays with its request, or was gone
+/// before.
+fn races_keep_a_client_with_its_request() needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error } {
+    for i in 0..40 {
+        let id = "late$i"
+        let _ = sql"INSERT INTO mcp_clients (id, name, redirect_uris, auth_method, created_at, unused, review_at) VALUES ($id, ${"c"}, ${"[\"https://a.example/\"]"}, ${"none"}, 0, 1, 0)".exec()?
+        let said = ""
+        scope {
+            let coming = fork { try_park(id) }
+            let first = fork { sweep() }
+            let second = fork { sweep() }
+            said = coming.join_ok()
+            first.join_ok()
+            second.join_ok()
+        }
+        assert said == "parked" || said == "invalid_client"
+        let left = sql"SELECT count(*) FROM mcp_clients WHERE id = $id".scalar<i64>()?
+        assert left == (if said == "parked" { 1 } else { 0 })
+    }
+}
+
 @timeout(ms: 60000)
 test "races for a code and for a refresh token on sqlite" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -118,6 +149,7 @@ test "races for a code and for a refresh token on sqlite" {
         provide { sql.sqlite.Open(dir.join("app.db")?, .{ readers: 4 }), stinger.http.Current.Live, People.Two } {
             let _ = sql.migrate(schema())?
             races_end_the_grant()?
+            races_keep_a_client_with_its_request()?
         }
     }
 }
@@ -138,6 +170,7 @@ test "races for a code and for a refresh token on postgres" {
             provide { sql.pg.Pooled(pool), stinger.http.Current.Live, People.Two } {
                 let _ = sql.migrate(schema())?
                 races_end_the_grant()?
+                races_keep_a_client_with_its_request()?
             }
         }
     }
