@@ -1,0 +1,97 @@
+/// One error: when it happened, what led to it, and whether somebody took care of it.
+namespace stinger.admin.pages
+
+@derive(std.Json)
+pub struct ErrorPage {
+    id: str,
+    detail: stinger.ui.Loaded<stinger.admin.ErrorGroup.Detail>,
+    asking: bool = false,
+    doing: stinger.shell.Doing = stinger.shell.Doing.none(),
+}
+
+@derive(std.Json)
+pub enum ErrorPage.Msg {
+    Reload, Got { reply: stinger.page.Reply<stinger.admin.ErrorGroup.Detail> },
+    Resolve, Reopen, Changed { reply: stinger.page.Reply<stinger.admin.ErrorGroup> },
+    Delete, Deleted { reply: stinger.page.Reply<stinger.page.Done> },
+}
+
+fn ErrorPage.on(mut s: ErrorPage, move msg: ErrorPage.Msg, mut cmds: stinger.page.Commands<ErrorPage.Msg>) {
+    match move msg {
+        .Reload => {
+            if s.asking { return }
+            s.asking = true
+            s.detail.ask()
+            cmds.call(ADMIN.error(s.id), { move reply => ErrorPage.Msg.Got { reply } })
+        },
+        .Got { reply } => { s.asking = false; s.detail.take(reply.result()) },
+        .Resolve => if s.doing.start("change") { cmds.call(ADMIN.resolve(s.id), { move reply => ErrorPage.Msg.Changed { reply } }) },
+        .Reopen => if s.doing.start("change") { cmds.call(ADMIN.reopen(s.id), { move reply => ErrorPage.Msg.Changed { reply } }) },
+        .Changed { reply } => if s.doing.end("change", reply, mut cmds, failed: "The error was not changed") is .Some(now) {
+            if now.state == "open" { cmds.say(.{ title: "The error is open again" }) } else { cmds.say(.{ title: "The error is resolved", text: "It opens again if it happens again." }) }
+            s.detail.change({ mut d => d.error = now.clone() })
+        },
+        .Delete => if s.doing.start("delete") { cmds.call(ADMIN.delete_error(s.id), { move reply => ErrorPage.Msg.Deleted { reply } }) },
+        .Deleted { reply } => if s.doing.end("delete", reply, mut cmds, done: "The error is deleted", failed: "The error was not deleted").is_some() { cmds.visit("$BASE/errors") },
+    }
+}
+
+impl stinger.page.Page for ErrorPage {
+    fn name() -> str { "stinger.admin.error" }
+    fn title(s: Self) -> str { "Error" }
+    fn draw(s: Self) -> html.Html {
+        let reload = stinger.page.click(ErrorPage.Msg.Reload)
+        let busy = s.doing.is("change")
+        let title = "Error"
+        let place = ""
+        let beside = html.Html.empty()
+        let change = html.Html.empty()
+        if s.detail is .Ready { value, .. } {
+            title = value.error.message.clone()
+            place = where_of(value.error)
+            beside = html"<span role=\"status\">${error_status(value.error.state)}</span>"
+            change = if value.error.state == "open" { stinger.ui.button("Resolve", stinger.page.click(ErrorPage.Msg.Resolve), icon: .Check, busy: busy) }
+                else { stinger.ui.button("Open again", stinger.page.click(ErrorPage.Msg.Reopen), look: .Outline, busy: busy) }
+        }
+        let actions = html"${refresh(reload, s.asking)}${stinger.ui.button("Delete", stinger.ui.opens("forget"), look: .Danger, icon: .Trash, busy: s.doing.is("delete"))}$change"
+        let content = html"""
+            <div class="stack">${stinger.ui.loaded(s.detail, "the error", loading: stinger.ui.skeleton_card(4), retry: reload.clone()) { d => error_detail(d) }}</div>
+            ${stinger.ui.confirm("forget", "Delete this error?", "Delete error", stinger.page.click(ErrorPage.Msg.Delete), text: "Its occurrences go too. If it happens again, it counts as a new one.", danger: true)}
+            """
+        frame("/admin/errors", title, content, text: place, beside: beside, actions: actions, trail: stinger.ui.trail([("Errors", "/admin/errors")], "Error"))
+    }
+}
+
+priv fn error_detail(d: stinger.admin.ErrorGroup.Detail) -> html.Html {
+    let e = d.error
+    let facts: Vec<(str, html.Html)> = [("Times", html"${count_of(e.times)}"), ("First", time_ms(e.first_seen)), ("Last", time_ms(e.last_seen))]
+    if e.last_request_id != "" { facts.push(("Last request", request_link(e.last_request_id))) }
+    if e.resolved_at > 0 { facts.push(("Resolved", time_ms(e.resolved_at))) }
+    let all = [occurrence(d.occurrences[i], i == 0) for i in 0..d.occurrences.len()]
+    html"""
+        ${stinger.ui.card(stinger.ui.facts(facts), title: "Details", text: "Times are in UTC.")}
+        ${stinger.ui.section("Occurrences", html"<div class=\"stack\">$all</div>", text: "The last ones, newest first.")}
+        """
+}
+
+/// Leads to everything that was logged about the same request.
+fn request_link(id: str) -> html.Html {
+    let safe = ""
+    std.url.encode_component(mut safe, id)
+    html"<a href=\"/admin/logs?request_id=$safe\" title=\"Logs of this request\">${stinger.ui.code(id)}</a>"
+}
+
+priv fn occurrence(o: stinger.admin.Occurrence, open: bool) -> html.Html {
+    let content = html"""
+        <div class="stack">${html.when(o.request_id != "") { html"<p>Request ${request_link(o.request_id)}</p>" }}
+        ${html.when(!o.steps.is_empty()) { html"<section><h3 class=\"caption\">What the request did before</h3><ol class=\"steps\">${[step(x) for x in o.steps]}</ol></section>" }}
+        ${pairs([p.clone() for p in o.fields if p.name != "request_id"])}</div>
+        """
+    let at = rfc_of(o.at)
+    html"<div data-key=\"${o.id}\" class=\"card card-body\">${stinger.ui.collapsible("${at[0..10]} ${at[11..19]} · ${o.message}", content, open)}</div>"
+}
+
+priv fn step(x: stinger.log.Step) -> html.Html {
+    let data: Vec<str> = ["${p.name}: ${p.value}" for p in x.data]
+    html"<li>${stinger.ui.badge(x.source, outline: true)}<span class=\"grow\">${x.message} <span class=\"meta\">${std.text.join(data, ", ")}</span></span><span class=\"meta\">${time_ms(x.at)}</span></li>"
+}

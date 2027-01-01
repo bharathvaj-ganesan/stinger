@@ -23,6 +23,9 @@ pub fn stat_filter(label: str, value: str, chosen: bool, on: html.Attr, o: Stat 
     html"<button type=\"button\" class=\"stat\" aria-pressed=\"$chosen\" $on>${o.inside(label, value)}</button>"
 }
 
+/// A number that leads to the page with more about it.
+pub fn stat_link(label: str, value: str, href: str, o: Stat = .{}) -> html.Html { html"<a class=\"stat\" href=\"$href\">${o.inside(label, value)}</a>" }
+
 pub fn stats(tiles: [html.Html]) -> html.Html { html"<div class=\"stats\">$tiles</div>" }
 
 priv fn Stat.inside(o: Stat, label: str, value: str) -> html.Html {

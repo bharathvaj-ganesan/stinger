@@ -40,6 +40,10 @@ pub fn on_return<M: std.Json>(msg: M) -> html.Attr { html.attr("data-return", st
 /// Copies `text` when the element is clicked, and says so.
 pub fn copies(text: str) -> html.Attrs { html.Attrs.new().set("data-copy", text) }
 
+/// Sends `msg` every so many seconds while the element is there and somebody can see the page. Draw it
+/// only for as long as there is something to wait for.
+pub fn every<M: std.Json>(seconds: u64, msg: M) -> html.Attrs { html.Attrs.new().set("data-every", "$seconds").set("data-tick", std.json.encode(msg)) }
+
 /// Hears the event `name` of another script on the document. `to` makes a message of its `detail`,
 /// which arrives as JSON.
 pub fn hear<M: std.Json>(name: str, to: (str) -> M) -> html.Attrs {

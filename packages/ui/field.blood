@@ -85,7 +85,7 @@ pub fn error_of(errors: [stinger.http.FieldError], name: str) -> str {
 /// "must not be empty" becomes "Must not be empty."
 pub fn sentence(text: str) -> str {
     if text.is_empty() || text.byte(0) >= 128 { return text.clone() }
-    "${std.text.upper(text[0..1])}${text[1..]}${if text.ends_with(".") { "" } else { "." }}"
+    "${std.text.ascii_upper_str(text[0..1].clone())}${text[1..]}${if text.ends_with(".") { "" } else { "." }}"
 }
 
 /// Something went wrong. Screen readers say it at once. Nothing for an empty text.

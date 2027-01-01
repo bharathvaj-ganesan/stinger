@@ -65,7 +65,7 @@ priv fn start(c: Config, app_rules: Vec<stinger.http.Rule>)
         stinger.passkeys.Passkeys.Sql, stinger.passkeys.Ceremonies.Sql(known.party), stinger.files.Api.Live, stinger.page.Files.Live,
         stinger.mcp.Protocol.Live(known.mcp), stinger.mcp.Connections.Live(known.mcp), stinger.kv.Settings.Live, stinger.jobs.Admin.Sql,
         stinger.settings.Settings.Live, stinger.health.Health.Live, stinger.admin.Admin.Live(.{ name: c.name.clone(), version: c.version.clone(), build: c.build.clone(), migrations: c.migrations.clone() }),
-        PartsLive(c.features), WithParts,
+        stinger.admin.pages.Screens.Live, PartsLive(c.features, has_admin_pages(stinger.shell.Shell.config())), WithParts,
 
         // What a request passes, from the inside out: the limit that its route has, the caller and the
         // access rules with one log line for the whole, the form that AI clients want errors in, and the

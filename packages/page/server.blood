@@ -46,7 +46,7 @@ pub layer Assets.None: Assets {
     fn build_news() -> str { "" }
 }
 
-pub const ASSET_NAMES: [str; 5] = ["app.css", "app.js", "app.wasm", "shell.wasm", "settings.wasm"]
+pub const ASSET_NAMES: [str; 6] = ["app.css", "app.js", "app.wasm", "shell.wasm", "settings.wasm", "admin.wasm"]
 
 priv fn hash_of(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes))[0..16].clone() }
 

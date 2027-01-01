@@ -1,0 +1,38 @@
+namespace stinger.admin.pages
+
+test "a mistake is found where a person would look for it, and explained" {
+    let cases: Vec<(str, u64, u64, str)> = [
+        ("", 1, 1, "There is nothing here yet."),
+        ("{", 1, 2, "The text ends too early."),
+        ("{\"a\": 1", 1, 8, "The text ends where a } is missing."),
+        ("[1, 2\n\n", 1, 6, "The text ends where a ] is missing."),
+        ("{\"a\"", 1, 5, "The text ends where a : is missing."),
+        ("{\"a\": \"b}", 1, 10, "A text in double quotes does not end."),
+        ("{\"a\" 1}", 1, 6, "A : is missing after the name."),
+        ("{\"a\": }", 1, 7, "A value is missing."),
+        ("{\n  \"a\": 1,\n}", 3, 1, "Take out the comma before the }."),
+        ("[1,]", 1, 4, "Take out the comma before the ]."),
+        ("{\"a\": 1\n \"b\": 2}", 2, 2, "A comma is missing, or the bracket does not fit."),
+        ("{a: 1}", 1, 2, "Names need double quotes."),
+        ("{'a': 1}", 1, 2, "Texts and names need double quotes, not single ones."),
+        ("{\"a\": yes}", 1, 7, "Texts need double quotes. Without them there are only true, false and null."),
+        ("{\"ä\": 01}", 1, 7, "This is no number that JSON knows."),
+        ("1 // one", 1, 3, "There is something after the end."),
+        ("[/* x */ 1]", 1, 2, "JSON has no comments."),
+    ]
+    for (text, line, column, why) in cases {
+        let m = mistake_in(text)
+        let got = match m { .Some(x) => "${x.line}:${x.column} ${x.why}", .None => "none" }
+        if got != "$line:$column $why" { assert "$text -> $got" == "$line:$column $why" }
+    }
+    for text in ["1", " {\"a\": [1, 2.5e3, \"x\\n\", null, true]} ", "\"é\""] { assert mistake_in(text) is .None }
+}
+
+test "the mistake is marked in its line" {
+    let m = mistake_in("{\n  \"a\": é,\n}")
+    assert m == .Some(Mistake { line: 2, column: 8, why: "A value is missing, or this does not belong here.", before: "  \"a\": ", wrong: "é", after: "," })
+    let shown = json_editor(Editor { label: "Input", name: "x", text: "{\n  \"a\": <,\n}", error: "" }, .None, stinger.page.click(1u64)).into_str()
+    assert shown.contains("<mark>&lt;</mark>") && shown.contains("Line 2, column 8:") && shown.contains("aria-invalid=\"true\"")
+    assert tidied("{\"a\":[1]}") == "{\n  \"a\": [\n    1\n  ]\n}"
+    assert tidied("{\"a\":") == "{\"a\":"
+}

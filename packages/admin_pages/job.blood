@@ -1,0 +1,145 @@
+/// One job with everything that is known about it, and its log while it is written.
+namespace stinger.admin.pages
+
+@derive(std.Json)
+pub struct JobPage {
+    id: str,
+    detail: stinger.ui.Loaded<stinger.jobs.Detail>,
+    lines: stinger.ui.Loaded<Vec<stinger.jobs.LogLine>>,
+    /// Whether earlier lines were dropped.
+    cut: bool = false,
+    /// Answers that have not come yet.
+    waiting: u64 = 0,
+    sure: Option<Sure> = .None,
+    doing: stinger.shell.Doing = stinger.shell.Doing.none(),
+}
+
+@derive(std.Json)
+pub enum JobPage.Msg {
+    Reload,
+    Got { reply: stinger.page.Reply<stinger.jobs.Detail> },
+    Logged { reply: stinger.page.Reply<Vec<stinger.jobs.LogLine>> },
+    Act { action: stinger.jobs.Action }, Yes, No,
+    Acted { action: stinger.jobs.Action, reply: stinger.page.Reply<stinger.page.Done> },
+    Copied { reply: stinger.page.Reply<stinger.jobs.Enqueued> },
+}
+
+/// The lines that the page keeps, and those of one answer.
+const MOST_LINES: u64 = 1000
+const LINES_AT_ONCE: u64 = 500
+
+fn JobPage.on(mut s: JobPage, move msg: JobPage.Msg, mut cmds: stinger.page.Commands<JobPage.Msg>) {
+    match move msg {
+        .Reload => load_job(mut s, mut cmds),
+        .Got { reply } => { s.waiting = std.u64.saturating_sub(s.waiting, 1); s.detail.take(reply.result()) },
+        .Logged { reply } => {
+            s.waiting = std.u64.saturating_sub(s.waiting, 1)
+            match reply.result() {
+                .Ok(new) => {
+                    let known: Vec<stinger.jobs.LogLine> = match s.lines { .Ready { value, .. } => value.clone(), _ => [] }
+                    for l in new { known.push(l.clone()) }
+                    if known.len() > MOST_LINES { known = known.slice(known.len() - MOST_LINES, known.len()); s.cut = true }
+                    s.lines = stinger.ui.Loaded.ready(known)
+                    if new.len() == LINES_AT_ONCE { s.waiting += 1; more_lines(s, mut cmds) }
+                },
+                .Err(p) => s.lines.take(.Err(p)),
+            }
+        },
+        .Act { action } => if asks_first(action) { s.sure = .Some(Sure { id: s.id.clone(), action }) } else { act_on(mut s, action, mut cmds) },
+        .Yes => if s.sure is .Some(x) { let action = x.action; s.sure = .None; act_on(mut s, action, mut cmds) },
+        .No => s.sure = .None,
+        .Acted { action, reply } => {
+            let done = s.doing.end("act", reply, mut cmds, done: done_words(action), failed: failed_words(action)).is_some()
+            if done && action is .Delete { cmds.visit("$BASE/jobs") } else { load_job(mut s, mut cmds) }
+        },
+        .Copied { reply } => if s.doing.end("act", reply, mut cmds, done: done_words(.Rerun), failed: failed_words(.Rerun)) is .Some(made) { cmds.visit("$BASE/jobs/${made.id}") },
+    }
+}
+
+/// A slow server is not asked again before it has answered.
+priv fn load_job(mut s: JobPage, mut cmds: stinger.page.Commands<JobPage.Msg>) {
+    if s.waiting > 0 { return }
+    s.waiting = 2
+    s.detail.ask()
+    cmds.call(JOBS.get(s.id), { move reply => JobPage.Msg.Got { reply } })
+    more_lines(s, mut cmds)
+}
+
+priv fn more_lines(s: JobPage, mut cmds: stinger.page.Commands<JobPage.Msg>) {
+    let last: Option<i64> = match s.lines { .Ready { value, .. } if !value.is_empty() => .Some(value[value.len() - 1].id), _ => .None }
+    cmds.call(JOBS.logs(s.id, last, .Some(LINES_AT_ONCE)), { move reply => JobPage.Msg.Logged { reply } })
+}
+
+priv fn act_on(mut s: JobPage, action: stinger.jobs.Action, mut cmds: stinger.page.Commands<JobPage.Msg>) {
+    if !s.doing.start("act") { return }
+    if action is .Rerun { cmds.call(JOBS.rerun(s.id), { move reply => JobPage.Msg.Copied { reply } }); return }
+    cmds.call(request_for(s.id, action), { move reply => JobPage.Msg.Acted { action, reply } })
+}
+
+/// Whether the job may still change by itself.
+priv fn JobPage.is_live(s: JobPage) -> bool { match s.detail { .Ready { value, .. } => !value.job.state.is_final(), _ => false } }
+
+priv fn name_of(s: JobPage) -> str { match s.detail { .Ready { value, .. } => value.job.name.clone(), _ => "Job" } }
+
+impl stinger.page.Page for JobPage {
+    fn name() -> str { "stinger.admin.job" }
+    fn title(s: Self) -> str { name_of(s) }
+    fn draw(s: Self) -> html.Html {
+        let reload = stinger.page.click(JobPage.Msg.Reload)
+        let live = s.is_live()
+        let beside = html.Html.empty()
+        let actions = html.Html.empty()
+        if s.detail is .Ready { value, .. } {
+            beside = html"<span role=\"status\">${job_status(value.job.state)}</span>"
+            actions = html"${[action_button(a, s.doing.is("act")) for a in value.job.state.actions()]}"
+        }
+        let content = html"""
+            <div class="stack" ${if live { stinger.page.every(2, JobPage.Msg.Reload) } else { html.Attrs.new() }}>
+            ${stinger.ui.loaded(s.detail, "the job", loading: stinger.ui.skeleton_card(4), retry: reload.clone()) { d => detail_of(d) }}
+            ${stinger.ui.card(log_of(s, reload), title: "Log", text: if live { "New lines appear every two seconds." } else { "" }, flush: true)}</div>
+            ${sure_dialog(s.sure, stinger.page.click(JobPage.Msg.Yes), stinger.page.click(JobPage.Msg.No))}
+            """
+        frame("/admin/jobs", name_of(s), content, text: s.id.clone(), beside: beside, actions: actions, trail: stinger.ui.trail([("Jobs", "/admin/jobs")], name_of(s)))
+    }
+}
+
+priv fn action_button(a: stinger.jobs.Action, busy: bool) -> html.Html {
+    let (label, icon) = action_words(a)
+    stinger.ui.button(label, stinger.page.click(JobPage.Msg.Act { action: a }), look: if a is .Delete { .Danger } else { .Outline }, icon: icon, busy: busy)
+}
+
+priv fn detail_of(d: stinger.jobs.Detail) -> html.Html {
+    let j = d.job
+    let failed = j.state is .Failed
+    let facts: Vec<(str, html.Html)> = [
+        ("Created", time_of(j.created_at)), ("Runs at", time_of(j.run_at)), ("Started", maybe_time(j.started_at)), ("Finished", maybe_time(j.finished_at)),
+        ("Attempts", html"${j.attempts}"), ("Retries", html"${j.retries_used} of ${j.retries} used"), ("Wait before a retry", html"${j.retry_delay_seconds} s, doubling"),
+        ("Time limit", html"${j.timeout_seconds} s"), ("Priority", html"${j.priority}"),
+    ]
+    if j.singleton_key is .Some(key) { facts.push(("Only one of", stinger.ui.code(key))) }
+    html"""
+        ${if j.error is .Some(e) { stinger.ui.alert(if failed { "The job failed" } else { "The last attempt failed" }, tone: if failed { .Danger } else { .Warning }, text: e.clone()) } else { html.Html.empty() }}
+        ${stinger.ui.card(stinger.ui.facts(facts), title: "Details", text: "Times are in UTC.")}
+        ${stinger.ui.card(json_block("Input", d.input), title: "Input")}
+        ${html.when(!(d.output is .Null)) { stinger.ui.card(json_block("Output", d.output), title: "Output") }}
+        """
+}
+
+priv fn log_of(s: JobPage, reload: html.Attr) -> html.Html {
+    let none = stinger.ui.empty("Nothing was logged", if s.is_live() { "The job has not said anything yet." } else { "The job said nothing." }, icon: .File)
+    stinger.ui.loaded_list(s.lines, "the log", none, loading: stinger.ui.skeleton_list(3), retry: reload.clone()) { lines => html"""
+        ${html.when(s.cut) { html"<p class=\"meta card-body\">Only the last $MOST_LINES lines are shown.</p>" }}
+        ${stinger.ui.list("Log of the job", [stinger.ui.list_row("${l.id}", line_of(l)) for l in lines])}
+        """ }
+}
+
+priv fn line_of(l: stinger.jobs.LogLine) -> html.Html {
+    html"""
+        <div class="log-line"><span class="meta">${time_of(l.logged_at)}</span>${level_badge(l.level)}<div class="grow"><p>${l.message}</p>
+        ${html.when(!(l.data is .Null)) { html"<code class=\"meta\">${std.json.encode(l.data)}</code>" }}</div></div>
+        """
+}
+
+fn level_badge(level: str) -> html.Html {
+    stinger.ui.badge(level, tone: match level { "error" => .Danger, "warn" => .Warning, _ => .Neutral })
+}

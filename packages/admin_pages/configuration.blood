@@ -1,0 +1,130 @@
+/// The settings of the app that can change while it runs.
+namespace stinger.admin.pages
+
+@derive(std.Json)
+pub struct ConfigurationPage {
+    settings: stinger.ui.Loaded<stinger.kv.Setting.List>,
+    asking: bool = false,
+    form: SettingForm = .{},
+    going: str = "",
+    doing: stinger.shell.Doing = stinger.shell.Doing.none(),
+}
+
+@derive(std.Json)
+struct SettingForm { open: bool = false, editing: bool = false, key: str = "", value: str = "", description: str = "", errors: Vec<stinger.http.FieldError> = [], problem: str = "" }
+
+@derive(std.Json)
+pub enum ConfigurationPage.Msg {
+    Reload, Loaded { reply: stinger.page.Reply<stinger.kv.Setting.List> },
+    More, Next { reply: stinger.page.Reply<stinger.kv.Setting.List> },
+    New, Edit { key: str }, Close,
+    Key { text: str }, Value { text: str }, About { text: str }, Tidy,
+    Save, Saved { reply: stinger.page.Reply<stinger.kv.Setting> },
+    Delete { key: str }, Yes, No, Deleted { key: str, reply: stinger.page.Reply<stinger.page.Done> },
+}
+
+fn ConfigurationPage.on(mut s: ConfigurationPage, move msg: ConfigurationPage.Msg, mut cmds: stinger.page.Commands<ConfigurationPage.Msg>) {
+    match move msg {
+        .Reload => load_settings(mut s, mut cmds),
+        .Loaded { reply } => { s.asking = false; s.settings.take(reply.result()) },
+        .More => {
+            let next = next_of(s)
+            if next == "" || s.asking { return }
+            s.asking = true
+            cmds.call(SETTINGS.list(.Some(next)), { move reply => ConfigurationPage.Msg.Next { reply } })
+        },
+        .Next { reply } => {
+            s.asking = false
+            match reply.result() {
+                .Ok(more) => s.settings.change({ mut l => for x in more.settings { l.settings.push(x.clone()) }; l.next = more.next.clone() }),
+                .Err(p) => cmds.say(.{ title: "The other settings did not load", text: stinger.ui.reason(p), failed: true }),
+            }
+        },
+        .New => s.form = SettingForm { open: true },
+        .Edit { key } => for x in settings_of(s) {
+            if x.key == key { s.form = SettingForm { open: true, editing: true, key: x.key.clone(), value: std.json.encode_pretty(x.value), description: x.description.clone() } }
+        },
+        .Close => s.form.open = false,
+        .Key { text } => { s.form.key = text; s.form.errors = [] },
+        .Value { text } => { s.form.value = text; s.form.errors = [] },
+        .About { text } => { s.form.description = text; s.form.errors = [] },
+        .Tidy => s.form.value = tidied(s.form.value),
+        .Save => save_setting(mut s, mut cmds),
+        .Saved { reply } => match s.doing.settle("save", reply) {
+            .Ok(x) => { s.form.open = false; cmds.say(.{ title: "${x.key} is saved" }); load_settings(mut s, mut cmds) },
+            .Err(p) => { s.form.errors = p.errors.clone(); s.form.problem = if p.errors.is_empty() { stinger.ui.reason(p) } else { "" } },
+        },
+        .Delete { key } => s.going = key,
+        .No => s.going = "",
+        .Yes => {
+            let key = s.going.clone()
+            s.going = ""
+            if key != "" && s.doing.start(key) { cmds.call(SETTINGS.delete(key), { move reply => ConfigurationPage.Msg.Deleted { key: key.clone(), reply } }) }
+        },
+        .Deleted { key, reply } => { let _ = s.doing.end(key, reply, mut cmds, done: "The setting is deleted", failed: "The setting was not deleted"); load_settings(mut s, mut cmds) },
+    }
+}
+
+priv fn load_settings(mut s: ConfigurationPage, mut cmds: stinger.page.Commands<ConfigurationPage.Msg>) {
+    if s.asking { return }
+    s.asking = true
+    s.settings.ask()
+    cmds.call(SETTINGS.list(.None), { move reply => ConfigurationPage.Msg.Loaded { reply } })
+}
+
+priv fn settings_of(s: ConfigurationPage) -> Vec<stinger.kv.Setting> { match s.settings { .Ready { value, .. } => value.settings.clone(), _ => [] } }
+priv fn next_of(s: ConfigurationPage) -> str { match s.settings { .Ready { value, .. } => value.next.clone(), _ => "" } }
+
+priv fn save_setting(mut s: ConfigurationPage, mut cmds: stinger.page.Commands<ConfigurationPage.Msg>) {
+    let errors: Vec<stinger.http.FieldError> = []
+    let key = s.form.key.trim()
+    if key == "" { errors.push(.{ field: "key", message: "must not be empty" }) }
+    // Saving a new one under a name that is taken would replace the other without a word.
+    if !s.form.editing && settings_of(s).any({ x => x.key == key }) { errors.push(.{ field: "key", message: "is taken by another setting" }) }
+    let value = match json_of(s.form.value) { .Ok(v) => v, .Err(why) => { errors.push(.{ field: "value", message: why }); std.json.Value.Null } }
+    s.form.errors = errors
+    s.form.problem = ""
+    if !s.form.errors.is_empty() || !s.doing.start("save") { return }
+    cmds.call(SETTINGS.write(key, stinger.kv.Setting.Input { value, description: s.form.description.trim() }), { move reply => ConfigurationPage.Msg.Saved { reply } })
+}
+
+impl stinger.page.Page for ConfigurationPage {
+    fn name() -> str { "stinger.admin.configuration" }
+    fn title(s: Self) -> str { "Configuration" }
+    fn draw(s: Self) -> html.Html {
+        let reload = stinger.page.click(ConfigurationPage.Msg.Reload)
+        let list = stinger.ui.loaded(s.settings, "the settings", loading: stinger.ui.skeleton_table(3, 4), retry: reload.clone()) { l =>
+            if l.settings.is_empty() { stinger.ui.empty("No settings yet", "The app uses its defaults until a setting says otherwise.", icon: .Settings) }
+            else { stinger.ui.table("Settings", [stinger.ui.column("Setting"), stinger.ui.column("Value"), stinger.ui.column("Changed"), stinger.ui.Column { label: "Actions", right: true, hide_label: true }], [setting_row(x, s.doing.is(x.key)) for x in l.settings]) }
+        }
+        let sure = stinger.ui.confirm("unset", "Delete ${s.going}?", "Delete setting", stinger.page.click(ConfigurationPage.Msg.Yes), text: "The app uses its default again.", danger: true, open: s.going != "", close: .Some(stinger.page.click(ConfigurationPage.Msg.No)))
+        let content = html"""
+            <div class="stack" ${stinger.page.on_return(ConfigurationPage.Msg.Reload)}>${stinger.ui.card(list, flush: true)}
+            ${html.when(next_of(s) != "") { html"<div>${stinger.ui.button("Show more", stinger.page.click(ConfigurationPage.Msg.More), look: .Outline, busy: s.asking)}</div>" }}</div>${setting_dialog(s)}$sure
+            """
+        frame("/admin/configuration", "Configuration", content, text: "Settings that the app reads while it runs. Every administrator can read them, so no secrets belong here. Times are in UTC.",
+            actions: html"${refresh(reload, s.asking)}${stinger.ui.button("Add a setting", stinger.page.click(ConfigurationPage.Msg.New), icon: .Plus)}")
+    }
+}
+
+priv fn setting_row(x: stinger.kv.Setting, busy: bool) -> stinger.ui.Row {
+    let key = x.key
+    stinger.ui.row(key, [
+        html"<div class=\"message\">${stinger.ui.code(key)}${html.when(x.description != "") { html"<div class=\"meta\">${x.description}</div>" }}</div>",
+        html"<code class=\"clip\">${std.json.encode(x.value)}</code>", time_of(x.updated_at),
+        edit_and_delete(key, stinger.page.click(ConfigurationPage.Msg.Edit { key: key.clone() }), stinger.page.click(ConfigurationPage.Msg.Delete { key: key.clone() }), busy),
+    ])
+}
+
+priv fn setting_dialog(s: ConfigurationPage) -> html.Html {
+    let f = s.form
+    let key = if f.editing { stinger.ui.facts([("Setting", stinger.ui.code(f.key))]) }
+        else { stinger.ui.field("Name", exact("setting-key", f.key, "signup.open").set("maxlength", "200"), stinger.ui.error_of(f.errors, "key"), about: "Letters, digits, and - _ . :", on: on_type({ text => ConfigurationPage.Msg.Key { text: text.clone() } })) }
+    let form = html"""
+        <form class="stack" id="setting-form" ${stinger.page.submit(ConfigurationPage.Msg.Save)}>${stinger.ui.problem(f.problem)}$key
+        ${json_editor(Editor { label: "Value", name: "setting-value", text: f.value.clone(), error: input_error(f.errors) }, on_type({ text => ConfigurationPage.Msg.Value { text: text.clone() } }), stinger.page.click(ConfigurationPage.Msg.Tidy))}
+        ${stinger.ui.field("What it does", html.Attrs.new().set("name", "setting-about").set("value", f.description).set("maxlength", "500").set("autocomplete", "off"), stinger.ui.error_of(f.errors, "description"), on: on_type({ text => ConfigurationPage.Msg.About { text: text.clone() } }))}</form>
+        """
+    let close = stinger.page.click(ConfigurationPage.Msg.Close)
+    stinger.ui.dialog("setting", if f.editing { "Edit the setting" } else { "Add a setting" }, form, footer: form_buttons("setting-form", "Save", close, s.doing.is("save")), wide: true, open: f.open, close: .Some(close), keep: true)
+}

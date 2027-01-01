@@ -53,7 +53,7 @@ fn framework_home() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fa
 }
 
 /// What `stinger.start` joins, and `ai` and `report`, which an app adds by naming them in a manifest.
-const FRAMEWORK: [str; 20] = ["admin", "ai", "auth", "db", "files", "health", "http", "jobs", "kv", "limits", "log", "mcp", "page", "passkeys", "peer", "report", "settings", "shell", "start", "ui"]
+const FRAMEWORK: [str; 21] = ["admin", "admin_pages", "ai", "auth", "db", "files", "health", "http", "jobs", "kv", "limits", "log", "mcp", "page", "passkeys", "peer", "report", "settings", "shell", "start", "ui"]
 
 /// Writes the files of project `name` into the folder of that name.
 fn write_project(home: str, name: str, db: str) needs { std.sys.Fs } fails { std.sys.IoError } {

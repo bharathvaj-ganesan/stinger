@@ -1,4 +1,4 @@
-/// The resources and pages of this app, where they are mounted and who may call them.
+/// The pages and resources of this app, where they are mounted and who may call them.
 namespace app
 
 /// The pages. A page is declared here once, which makes its route, its place in the sidebar or the
@@ -21,6 +21,8 @@ layer Screens.Live: Screens needs { stinger.shell.Shell, stinger.page.Assets, sq
 pub fn shell() -> stinger.shell.Config {
     let pages = Screens.pages("")
     pages.append_cloned(stinger.settings.Settings.pages(""))
+    // Jobs, errors, logs and settings of the app, for administrators. Without this line there is no /admin.
+    pages.push(stinger.admin.pages.entry())
     .{ brand: NAME, pages, sections: stinger.settings.Settings.sections("") }
 }
 
@@ -39,7 +41,7 @@ layer Site.Live: Site needs { Screens, Todos } {
 }
 
 /// The server does not start unless this covers every route above. The framework adds its own, which
-/// `stinger.start` lists: signing in, `/api/me`, `/api/files`, `/mcp`, `/admin/api` and more.
+/// `stinger.start` lists: signing in, `/api/me`, `/api/files`, `/mcp`, `/admin` and more.
 pub fn access_rules() -> Vec<stinger.http.Rule> {
     let all = stinger.http.rules("", Screens.Http.contract(), Screens.access())
     for rule in stinger.http.rules("/api/todos", Todos.Http.contract(), Todos.access()) { all.push(rule.clone()) }

@@ -265,6 +265,18 @@ addEventListener('blur', () => { left ||= Date.now() })
 addEventListener('focus', back)
 document.addEventListener('visibilitychange', back)
 
+/* Once a second, so that an element may come and go at any time. Seconds in which nobody can see the page
+   do not count. */
+const waited = new WeakMap()
+setInterval(() => {
+  if (document.hidden) return
+  for (const element of document.querySelectorAll('[data-every]')) {
+    const seconds = (waited.get(element) ?? 0) + 1, due = seconds >= Number(element.dataset.every)
+    waited.set(element, due ? 0 : seconds)
+    if (due) send(partOf(element), element.dataset.tick)
+  }
+}, 1000)
+
 const heard = new Set()
 /** Listens to what the parts on screen want to hear. */
 function listen() {

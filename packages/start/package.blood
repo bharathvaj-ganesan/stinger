@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "stinger.admin", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "stinger.admin.pages", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "stinger.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "stinger.db", caps: [.Clock, .Stdio] }
         Dep { name: "stinger.files", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

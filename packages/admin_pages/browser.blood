@@ -1,0 +1,18 @@
+/// What the browser runs of /admin: a program of its own, which nobody else has to load.
+namespace stinger.admin.pages
+
+fn route(t: stinger.page.Turn) -> str {
+    if t.is<OverviewPage>() { return t.run<OverviewPage, OverviewPage.Msg>(OverviewPage.on) }
+    if t.is<JobsPage>() { return t.run<JobsPage, JobsPage.Msg>(JobsPage.on) }
+    if t.is<JobPage>() { return t.run<JobPage, JobPage.Msg>(JobPage.on) }
+    if t.is<SchedulesPage>() { return t.run<SchedulesPage, SchedulesPage.Msg>(SchedulesPage.on) }
+    if t.is<ErrorsPage>() { return t.run<ErrorsPage, ErrorsPage.Msg>(ErrorsPage.on) }
+    if t.is<ErrorPage>() { return t.run<ErrorPage, ErrorPage.Msg>(ErrorPage.on) }
+    if t.is<LogsPage>() { return t.run<LogsPage, LogsPage.Msg>(LogsPage.on) }
+    if t.is<SystemPage>() { return t.run<SystemPage, SystemPage.Msg>(SystemPage.on) }
+    if t.is<ConfigurationPage>() { return t.run<ConfigurationPage, ConfigurationPage.Msg>(ConfigurationPage.on) }
+    t.unknown()
+}
+
+@export("stinger_turn")
+pub fn turn(input: [u8], mut out: [u8]) -> u32 { stinger.page.answer(input, mut out, route) }

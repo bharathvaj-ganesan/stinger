@@ -14,7 +14,7 @@ fn build_project(args: Vec<str>) -> u8
     std.sys.Fs.remove_tree(copy) ?? ()
     for folder in ["app", "server", "vendor"] { copy_tree("$root/$folder", "$copy/$folder")? }
     for file in ["workspace.blood", "package.lock"] { std.sys.write_text("$copy/$file", read("$root/$file")?)? }
-    std.sys.write_text("$copy/app/assets.blood", assets_source("$root/.stinger/release-web")?)?
+    std.sys.write_text("$copy/app/assets.blood", assets_source("$root/.stinger/release-web", web_files(root)?)?)?
     std.sys.Fs.make_dir_all("$root/bin")?
     must_build(start("blood", ["build", "server.main", "-o", "../../bin/server"], copy, true)?, "The app does not build.")?
     std.sys.Fs.remove_tree(copy) ?? ()

@@ -60,7 +60,7 @@ pub struct LogLine {
 pub struct LogLine.List { pub lines: Vec<LogLine>, @std.Json(omit_empty) pub next: str = "" }
 
 /// Mount it where pages of the area can call it, such as `/admin/api`.
-@derive(http.Api, stinger.http.Declared)
+@derive(http.Api, stinger.http.Declared, stinger.page.Calls)
 pub service Admin {
     @http.get(path: "/overview") @stinger.http.admin
     fn overview() -> Overview

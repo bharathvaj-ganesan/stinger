@@ -1,0 +1,72 @@
+/// What the pages of /admin share.
+namespace stinger.admin.pages
+
+/// A page of the area: its title below the way to the others.
+fn frame(here: str, title: str, content: html.Html, move o: stinger.ui.PageFrame = .{}) -> html.Html {
+    let pages = [
+        ("/admin", "Overview"), ("/admin/jobs", "Jobs"), ("/admin/schedules", "Schedules"), ("/admin/errors", "Errors"), ("/admin/logs", "Logs"),
+        ("/admin/system", "System"), ("/admin/configuration", "Configuration"),
+    ]
+    o.trail = html"${stinger.ui.tab_links("Administration", pages, here)}${o.trail}"
+    o.width = .Wide
+    stinger.ui.page(title, content, o)
+}
+
+fn refresh(on: html.Attr, busy: bool) -> html.Html {
+    stinger.ui.button("Refresh", on, look: .Outline, icon: .Refresh, icon_only: true, busy: busy)
+}
+
+/// `None` for an empty text, as the APIs take a filter that is not set.
+fn some(text: str) -> Option<str> { if text == "" { .None } else { .Some(text.clone()) } }
+
+/// A time of an API, in RFC 3339, for a person. Every time in the area is in UTC, like those in logs.
+fn time_of(text: str) -> html.Html {
+    if text.len() < 19 { return html"<span class=\"meta\">—</span>" }
+    html"<time class=\"number\" datetime=\"$text\" title=\"$text\">${text[0..10]} ${text[11..19]}</time>"
+}
+fn maybe_time(text: Option<str>) -> html.Html { time_of(text ?? "") }
+fn rfc_of(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+fn time_ms(ms: i64) -> html.Html { time_of(rfc_of(ms)) }
+
+/// An ID in a table. Its end tells more, since IDs made at the same time begin alike.
+fn short_id(id: str) -> str { if id.len() <= 12 { id.clone() } else { "…${id[id.len() - 8..id.len()]}" } }
+
+/// A number with its thousands apart.
+fn count_of(n: i64) -> str {
+    let digits = "${if n < 0 { -n } else { n }}"
+    let out = if n < 0 { "-" } else { "" }
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// The attributes of a search field. It is sent with Enter, also without scripts.
+fn search_field(name: str, value: str, hint: str) -> html.Attrs {
+    html.Attrs.new().set("name", name).set("value", value).set("type", "search").set("placeholder", hint).set("autocomplete", "off").set("maxlength", "200")
+}
+
+fn on_type<M: std.Json>(to: (str) -> M) -> Option<html.Attr> { .Some(stinger.page.input(to)) }
+
+/// Names and values of a record, which are text.
+fn pairs(all: [stinger.log.Pair]) -> html.Html {
+    stinger.ui.facts([(p.name.clone(), html"<span class=\"code\">${p.value}</span>") for p in all if p.value != ""])
+}
+
+/// JSON to read.
+fn json_block(label: str, value: std.json.Value) -> html.Html { stinger.ui.code_block(label, std.json.encode_pretty(value)) }
+
+/// Takes the answer to a list. What was there stays after a failure only while the filters are the same:
+/// under others it would be wrong.
+fn take_list<T: std.Storable>(mut list: stinger.ui.Loaded<T>, mut changed: bool, move answer: Result<T, stinger.http.Problem>) {
+    match move answer {
+        .Ok(value) => { changed = false; list = stinger.ui.Loaded.ready(move value) },
+        .Err(p) => {
+            if changed { list = .Loading }
+            // A filter that the server does not take is best explained in its words.
+            if !p.errors.is_empty() { p.detail = stinger.ui.sentence("${p.errors[0].field} ${p.errors[0].message}") }
+            list.take(.Err(p))
+        },
+    }
+}

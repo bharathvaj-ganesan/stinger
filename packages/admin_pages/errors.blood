@@ -1,0 +1,91 @@
+/// The errors of the app, each kind once.
+namespace stinger.admin.pages
+
+@derive(http.Query, std.Json, Eq, Show)
+pub struct ErrorFilters {
+    /// Empty for the open ones, or `resolved` or `all`.
+    pub state: str = "", pub q: str = "", pub after: str = "",
+}
+
+@derive(std.Json)
+pub struct ErrorsPage {
+    errors: stinger.ui.Loaded<stinger.admin.ErrorGroup.List>,
+    filters: ErrorFilters = .{},
+    search: str = "",
+    asked: u64 = 0, answered: u64 = 0,
+    /// The filters have changed since the last list.
+    changed: bool = false,
+}
+
+@derive(std.Json)
+pub enum ErrorsPage.Msg {
+    Search { text: str }, Find, State { to: str }, After { mark: str }, Clear, Reload,
+    Listed { asked: u64, reply: stinger.page.Reply<stinger.admin.ErrorGroup.List> },
+}
+
+fn ErrorsPage.on(mut s: ErrorsPage, move msg: ErrorsPage.Msg, mut cmds: stinger.page.Commands<ErrorsPage.Msg>) {
+    let before = s.filters.clone()
+    match move msg {
+        .Search { text } => { s.search = text; return },
+        .Find => { s.filters.q = s.search.trim(); s.filters.after = "" },
+        .State { to } => { s.filters.state = to; s.filters.after = "" },
+        .After { mark } => s.filters.after = mark,
+        .Clear => { s.search = ""; s.filters = .{} },
+        .Reload => {},
+        .Listed { asked, reply } => { if asked == s.asked { s.answered = asked; take_list(mut s.errors, mut s.changed, reply.result()) }; return },
+    }
+    s.asked += 1
+    s.errors.ask()
+    let asked = s.asked
+    let f = s.filters.clone()
+    if before != f { s.changed = true }
+    cmds.address(stinger.page.address("$BASE/errors", f))
+    cmds.call(ADMIN.errors(some(f.state), some(f.q), some(f.after)), { move reply => ErrorsPage.Msg.Listed { asked, reply } })
+}
+
+impl stinger.page.Page for ErrorsPage {
+    fn name() -> str { "stinger.admin.errors" }
+    fn title(s: Self) -> str { "Errors" }
+    fn draw(s: Self) -> html.Html {
+        let reload = stinger.page.click(ErrorsPage.Msg.Reload)
+        let f = s.filters
+        let list = stinger.ui.loaded(s.errors, "the errors", loading: stinger.ui.skeleton_table(4, 5), retry: reload.clone()) { l => if l.errors.is_empty() { no_errors(f) } else { errors_table(l.errors) } }
+        let next = match s.errors { .Ready { value, .. } => value.next.clone(), _ => "" }
+        let content = html"""
+            <div class="stack" ${stinger.page.on_return(ErrorsPage.Msg.Reload)}>
+            <form class="filters" role="search" aria-label="Filter the errors" method="get" action="/admin/errors" ${stinger.page.submit(ErrorsPage.Msg.Find)}>
+            ${stinger.ui.field("Search", search_field("q", s.search, "Message or route"), "", before: stinger.ui.icon(.Search), on: on_type({ text => ErrorsPage.Msg.Search { text: text.clone() } }))}
+            ${html.when(f.state != "") { html"<input type=\"hidden\" name=\"state\" value=\"${f.state}\">" }}
+            <div class="actions">${stinger.ui.submit("Search", look: .Outline)}</div></form>
+            ${stinger.ui.toggle_group("State", [("", "Open"), ("resolved", "Resolved"), ("all", "All")], f.state, { v => stinger.page.click(ErrorsPage.Msg.State { to: v.clone() }) })}
+            ${stinger.ui.card(list, flush: true)}
+            ${older_newer(f.after, next, stinger.page.click(ErrorsPage.Msg.After { mark: "" }), stinger.page.click(ErrorsPage.Msg.After { mark: next.clone() }))}</div>
+            """
+        frame("/admin/errors", "Errors", content, text: "Errors that differ only in numbers, IDs and quoted names stand together. Times are in UTC.", actions: refresh(reload, s.asked != s.answered))
+    }
+}
+
+priv fn no_errors(f: ErrorFilters) -> html.Html {
+    if f.q != "" { return stinger.ui.empty("No error fits", "Change the search or clear it.", icon: .Filter, actions: stinger.ui.button("Clear", stinger.page.click(ErrorsPage.Msg.Clear), look: .Outline)) }
+    if f.state == "resolved" { stinger.ui.empty("Nothing is resolved yet", "", icon: .Done) } else { stinger.ui.empty("No errors", "When something fails, it shows up here.", icon: .Done) }
+}
+
+priv fn errors_table(errors: [stinger.admin.ErrorGroup]) -> html.Html {
+    stinger.ui.table("Errors", [stinger.ui.column("Error"), stinger.ui.column("State"), stinger.ui.column("Times", true), stinger.ui.column("Last"), stinger.ui.column("First")],
+        [stinger.ui.row(e.id, [
+            html"<div class=\"message\"><a class=\"strong\" href=\"/admin/errors/${e.id}\">${e.message}</a><div class=\"meta\">${where_of(e)}</div></div>",
+            error_status(e.state), html"${count_of(e.times)}", time_ms(e.last_seen), time_ms(e.first_seen),
+        ]) for e in errors])
+}
+
+fn where_of(e: stinger.admin.ErrorGroup) -> str { if e.route == "" { e.kind.clone() } else { "${e.route} · ${e.kind}" } }
+fn error_status(state: str) -> html.Html { if state == "open" { stinger.ui.status_as("Open", .Danger) } else { stinger.ui.status_as("Resolved", .Success) } }
+
+/// The way through a list that gets new entries at its top all the time and so has no page numbers. `after` is where this
+/// part begins and `next` where the following one does.
+fn older_newer(after: str, next: str, newest: html.Attr, older: html.Attr) -> html.Html {
+    html.when(after != "" || next != "") { html"""
+        <nav class="actions" aria-label="Pages">${html.when(after != "") { stinger.ui.button("Newest", newest, look: .Outline, icon: .ArrowLeft) }}
+        ${html.when(next != "") { stinger.ui.button("Older", older, look: .Outline, icon: .ArrowRight) }}</nav>
+        """ }
+}
