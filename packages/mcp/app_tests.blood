@@ -1,0 +1,166 @@
+/// An app with two tool services, two accounts and a clock that tests move.
+namespace stinger.mcp
+
+@derive(http.Api, stinger.http.Declared)
+service App {
+    @http.mount(path: "/")
+    fn mcp(mut r: http.At<Protocol.Http.Routes>) -> http.Response
+    @http.mount(path: "/api/mcp")
+    fn account(mut r: http.At<Connections.Http.Routes>) -> http.Response
+    /// A route of the app itself.
+    @http.get(path: "/me") @stinger.http.session
+    fn me() -> str
+}
+
+layer App.Live: App needs { Protocol, Connections, stinger.http.Current } {
+    fn mcp(mut r: http.At<Protocol.Http.Routes>) -> http.Response { Protocol.Http.handle(mut r) }
+    fn account(mut r: http.At<Connections.Http.Routes>) -> http.Response { Connections.Http.handle(mut r) }
+    fn me() -> str { match stinger.http.Current.caller() { .Some(c) => c.id, .None => "" } }
+}
+
+fn app_rules() -> Vec<stinger.http.Rule> {
+    let out = stinger.http.rules("", App.Http.contract(), App.access())
+    for r in rules() { out.push(r.clone()) }
+    for r in account_rules("/api/mcp") { out.push(r.clone()) }
+    out
+}
+
+const ORIGIN: str = "https://app.example.com"
+const ENDPOINT: str = "https://app.example.com/mcp"
+
+fn settings() -> Settings { Settings { origin: ORIGIN, name: "Example", allowed_origins: ["https://inspector.example"] } }
+
+/// What happens to accounts while a test runs.
+service People { fn remove(id: str); fn demote(id: str); fn fail_from_now() }
+
+struct PeopleState { gone: Vec<str>, demoted: Vec<str>, down: bool }
+
+/// Ada is a member and root an administrator. A cookie `session=NAME` signs in.
+layer People.Two: People, Accounts, stinger.http.Auth {
+    let state: std.sync.Mutex<PeopleState> = std.sync.Mutex.new(PeopleState { gone: [], demoted: [], down: false })
+    defer close_people(move state)
+
+    fn remove(id: str) { state.with { mut s => s.gone.push(id.clone()) } }
+    fn demote(id: str) { state.with { mut s => s.demoted.push(id.clone()) } }
+    fn fail_from_now() { state.with { mut s => s.down = true } }
+
+    fn find(id: str) -> Option<stinger.http.Caller> fails { stinger.http.AuthUnavailable } {
+        let (down, gone, demoted) = state.with { mut s => (s.down, s.gone.contains(id), s.demoted.contains(id)) }
+        if down { fail stinger.http.AuthUnavailable {} }
+        if gone || (id != "ada" && id != "root") { return .None }
+        .Some(stinger.http.Caller { id: id.clone(), admin: id == "root" && !demoted })
+    }
+    fn identify(req: http.Request) -> Option<stinger.http.Caller> fails { stinger.http.AuthUnavailable } {
+        match req.header("Cookie") {
+            .Some("session=ada") => .Some(stinger.http.Caller { id: "ada" }),
+            .Some("session=root") => .Some(stinger.http.Caller { id: "root", admin: true }),
+            _ => .None,
+        }
+    }
+}
+
+fn close_people(move state: std.sync.Mutex<PeopleState>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+/// Other bytes each time, and the same ones on every run.
+layer Draws: std.sys.Random {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let rng = std.rand.seeded(count.fetch_add(1, .AcqRel))
+        [(rng.next() >> 32).to_u8() for _ in 0..n]
+    }
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+struct Note { id: u64, title: str, owner: str, tag: Option<str> }
+
+@derive(Tools)
+service NoteTools {
+    /// Lists notes.
+    @tool(read_only, idempotent)
+    fn list_notes(limit: Option<u64>) -> Vec<Note> fails { http.Answered }
+
+    @tool(description: "Renames a note.", idempotent)
+    fn rename_note(id: u64, title: str) -> Note fails { http.Answered }
+
+    /// Says hello.
+    @tool(read_only)
+    fn hello() -> str
+}
+
+@derive(Tools)
+service AdminTools {
+    /// Deletes a note.
+    @tool(idempotent, admin)
+    fn delete_note(id: u64) fails { http.Answered }
+}
+
+layer NoteTools.Live: NoteTools needs { stinger.http.Current } {
+    fn list_notes(limit: Option<u64>) -> Vec<Note> fails { http.Answered } {
+        let owner = match stinger.http.Current.caller() { .Some(c) => c.id, .None => "nobody" }
+        [Note { id: i, title: "n$i", owner: owner.clone(), tag: .None } for i in 0..(limit ?? 2)]
+    }
+    fn rename_note(id: u64, title: str) -> Note fails { http.Answered } {
+        if id == 7 { fail stinger.http.problem(404, "not_found", "There is no note 7.") }
+        if id == 8 { stinger.http.db(Result<(), sql.Error>.Err(.Syntax { at: 1 }))? }
+        if title == "" { fail stinger.http.invalid([.{ field: "title", message: "must not be empty" }]) }
+        Note { id, title: title.clone(), owner: "ada", tag: .Some("x") }
+    }
+    fn hello() -> str { "hi \"you\"" }
+}
+layer AdminTools.Live: AdminTools { fn delete_note(_id: u64) fails { http.Answered } {} }
+
+const DOCUMENT: str = "https://client.example/mcp.json"
+
+fn named(id: str, more: str) -> str {
+    "{\"client_id\":\"$id\",\"client_name\":\"Good Client\",\"redirect_uris\":[\"http://localhost/callback\",\"https://client.example/back\"]$more}"
+}
+
+/// The web, with one good metadata document and some bad ones.
+layer Documents.Few: Documents {
+    fn fetch(url: str) -> str fails { NoDocument } {
+        match url {
+            "https://client.example/mcp.json" => named(url, ",\"client_uri\":\"https://client.example/\",\"logo_uri\":\"http://client.example/logo.png\",\"token_endpoint_auth_method\":\"none\""),
+            "https://client.example/other.json" => named(DOCUMENT, ""),
+            "https://client.example/secret.json" => named(url, ",\"token_endpoint_auth_method\":\"client_secret_post\""),
+            "https://client.example/broken.json" => "<html>",
+            "https://client.example/plain.json" => "{\"client_id\":\"$url\",\"client_name\":\"x\",\"redirect_uris\":[\"http://client.example/\"]}",
+            _ => fail NoDocument {},
+        }
+    }
+}
+
+/// Goes inside of `stinger.http.TestHost`, whose clock and randomness it replaces.
+layer Surroundings = { std.sys.Clock.Test, Draws, People.Two, Documents.Few, Limits.None }
+layer AllTools = { Toolbox.Empty, NoteTools.Live, NoteTools.Mcp, AdminTools.Live, AdminTools.Mcp }
+
+fn schema() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "create_mcp", up: schema_1() }] }
+
+// Requests, as the clients and browsers of these tests send them.
+
+fn body_of(res: http.Response) -> str {
+    match res.body { .Text(t) => t.clone(), .Bytes(b) => std.bytes.to_str(b) ?? "", _ => "" }
+}
+
+/// What a browser sends for a page of the app that `who` has open.
+fn page(method: http.Method, path: str, who: str, body: str = "") -> http.Response needs { http.App } {
+    http.call(method, path, "Cookie: session=$who\r\nSec-Fetch-Site: same-origin", body)
+}
+
+fn form(path: str, body: str, headers: str = "") -> http.Response needs { http.App } {
+    http.call(.Post, path, "Content-Type: application/x-www-form-urlencoded\r\n$headers", body)
+}
+
+/// The `error` of an answer in the form of OAuth, after its status.
+fn refusal(res: http.Response) -> str {
+    match try std.json.decode<OAuthError>(body_of(res)) { .Ok(e) => "${res.status} ${e.error}", .Err(_) => "${res.status} ${body_of(res)}" }
+}
+
+/// A `tools/list` of the current protocol. Its status says what a token is worth.
+fn ask(token: str, headers: str = "") -> http.Response needs { http.App } {
+    http.call(.Post, PATH, "Authorization: Bearer $token\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n$headers",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")
+}
+
+fn new_key(who: str) -> NewKey needs { http.App } fails { std.json.Bad } {
+    std.json.decode<NewKey>(body_of(page(.Post, "/api/mcp/keys", who, "{\"name\":\"k\"}")))?
+}

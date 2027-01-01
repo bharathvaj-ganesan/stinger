@@ -1,0 +1,144 @@
+/// Every behavior on SQLite and on PostgreSQL, each in an empty database of its own.
+namespace stinger.mcp
+
+const BEHAVIORS: u64 = 15
+
+fn behave(which: u64) needs { http.App, sql.Db, People, std.sys.Clock.TestControl }
+    fails { sql.Error, std.json.Bad, mcp.client.Error, mcp.Error, mcp.oauth.Error } {
+    match which {
+        0 => clients_use_tools()?,
+        1 => callers_are_checked()?,
+        2 => origins_are_checked()?,
+        3 => the_protocol_answers_errors()?,
+        4 => a_registered_client_connects()?,
+        5 => a_document_client_connects()?,
+        6 => authorization_refuses()?,
+        7 => codes_work_once()?,
+        8 => refresh_tokens_work_once()?,
+        9 => tokens_expire()?,
+        10 => revocation_ends_a_grant()?,
+        11 => secrets_are_checked()?,
+        12 => the_consent_page_is_answered()?,
+        13 => keys_are_managed()?,
+        _ => accounts_are_forgotten()?,
+    }
+}
+
+test "every behavior on sqlite" {
+    provide { stinger.http.TestHost, sql.sqlite.Memory } {
+        for i in 0..BEHAVIORS {
+            provide { stinger.db.TestDb(schema()), Surroundings, AllTools } { provide {
+                Auth(settings()), Protocol.Live(settings()), Connections.Live(settings()), App.Live, App.Http.App,
+                stinger.http.Stack(app_rules(), .{}), Front(settings()),
+            } { behave(i)? } }
+        }
+    }
+}
+
+/// The URL of a PostgreSQL server these tests may create databases on.
+fn server_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
+}
+
+@tag("postgres")
+@timeout(ms: 60000)
+test "every behavior on postgres" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(server_url())?
+        defer pool.close()
+        provide { stinger.http.TestHost, sql.pg.Pooled(pool) } {
+            for i in 0..BEHAVIORS {
+                provide { stinger.db.TestDb(schema()), Surroundings, AllTools } { provide {
+                    Auth(settings()), Protocol.Live(settings()), Connections.Live(settings()), App.Live, App.Http.App,
+                    stinger.http.Stack(app_rules(), .{}), Front(settings()),
+                } { behave(i)? } }
+            }
+        }
+    }
+}
+
+// Races need several connections and a database they can commit to.
+
+/// Makes a code, and gives the form that exchanges it.
+fn ready_form(client: str) -> str needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { http.Answered, sql.Error } {
+    let parked = Parked {
+        client_id: client.clone(), client_name: "c", client_uri: .None, logo_uri: .None, verified: false,
+        redirect_uri: "http://localhost/callback", state: .None, challenge: s256("verifier"), resource: ENDPOINT,
+    }
+    let request = random_text(16)?
+    let _ = sql"INSERT INTO mcp_requests (id, details, expires_at) VALUES ($request, ${std.json.encode(parked)}, ${now() + 60})".exec()?
+    let url = std.url.parse(decide(settings(), request, "ada", true)?) catch { _ => fail sql.Error.Internal }
+    let code = http.Form.get_cloned(http.Form.parse(url.query ?? ""), "code") ?? ""
+    "grant_type=authorization_code&client_id=$client&code=$code&code_verifier=verifier"
+}
+
+/// "new tokens", or the error.
+fn try_token(form: str) -> str needs { Accounts, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } {
+    let fields = http.Form.parse(form)
+    try {
+        let t = if field(fields, "grant_type") == "refresh_token" { refresh(settings(), fields, "c")? } else { redeem(settings(), fields, "c")? }
+        t.refresh_token
+    } catch { Refusal { code, .. } => code, http.Answered { answer } => "status ${answer.status}" }
+}
+
+fn race(form: str) -> Vec<str> needs { Accounts, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    scope {
+        let racers = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for _ in 0..6 { racers.push_linear(fork { try_token(form) }) }
+        for r in move racers { out.push(r.join_ok()) }
+    }
+    out.sort()
+    out
+}
+
+/// Of several exchanges at the same time at most one gets tokens, and as the others show that the
+/// secret has leaked, those tokens are worth nothing afterwards.
+fn races_end_the_grant() needs { Accounts, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error, http.Answered } {
+    for _ in 0..10 {
+        let codes = race(ready_form("c")?)
+        assert codes.slice(0, 5) == ["invalid_grant", "invalid_grant", "invalid_grant", "invalid_grant", "invalid_grant"]
+        assert codes[5].starts_with(REFRESH_PREFIX)
+        assert sql"SELECT count(*) FROM mcp_grants".scalar<i64>()? == 0
+
+        let token = try_token(ready_form("c")?)
+        assert token.starts_with(REFRESH_PREFIX)
+        let turns = race("grant_type=refresh_token&client_id=c&refresh_token=$token")
+        assert turns.slice(0, 5) == ["invalid_grant", "invalid_grant", "invalid_grant", "invalid_grant", "invalid_grant"]
+        assert turns[5].starts_with(REFRESH_PREFIX)
+        assert sql"SELECT count(*) FROM mcp_grants".scalar<i64>()? == 0
+    }
+}
+
+@timeout(ms: 60000)
+test "races for a code and for a refresh token on sqlite" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("stinger-mcp")?
+        defer dir.close() ?? ()
+        provide { sql.sqlite.Open(dir.join("app.db")?, .{ readers: 4 }), stinger.http.Current.Live, People.Two } {
+            let _ = sql.migrate(schema())?
+            races_end_the_grant()?
+        }
+    }
+}
+
+@tag("postgres")
+@timeout(ms: 60000)
+test "races for a code and for a refresh token on postgres" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Disabled } {
+        let name = "stinger_mcp_${std.sys.Process.pid()}"
+        let server = sql.pg.Pool.open_url(server_url())?
+        defer server.close()
+        provide { sql.pg.Pooled(server) } {
+            let _ = sql.exec("CREATE DATABASE $name", [])?
+            defer { let _ = (try sql.exec("DROP DATABASE $name WITH (FORCE)", [])).ok() }
+            let parts = server_url().split("/")
+            let pool = sql.pg.Pool.open_url("${std.text.join(parts.slice(0, parts.len() - 1), "/")}/$name")?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), stinger.http.Current.Live, People.Two } {
+                let _ = sql.migrate(schema())?
+                races_end_the_grant()?
+            }
+        }
+    }
+}

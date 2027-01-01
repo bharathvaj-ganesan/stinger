@@ -1,0 +1,314 @@
+/// The OAuth server as clients see it, with Blood's own OAuth client helpers.
+namespace stinger.mcp
+
+struct Flow { client: mcp.oauth.ClientCredentials, redirect_uri: str, pkce: mcp.oauth.Pkce, tokens: mcp.oauth.TokenSet }
+
+/// Registers a client and returns what it is told.
+fn join(move redirect_uris: Vec<str>, method: mcp.oauth.TokenAuthMethod = .Public) -> mcp.oauth.DcrResponse needs { http.App } fails { mcp.oauth.Error } {
+    let asked = mcp.oauth.encode_dcr_request(.{ client_name: "Test Client", redirect_uris, token_endpoint_auth_method: method })?
+    let res = http.call(.Post, "/oauth/register", "Content-Type: application/json", asked)
+    assert res.status == 201
+    mcp.oauth.parse_dcr_response(body_of(res))?
+}
+
+/// Registers a client that may also return to a native app, which Blood's helper has no form for.
+fn join_native(redirect_uris: Vec<str>) -> str needs { http.App } fails { std.json.Bad } {
+    let asked = "{\"client_name\":\"Test Client\",\"token_endpoint_auth_method\":\"none\",\"redirect_uris\":${std.json.encode(redirect_uris)}}"
+    std.json.decode<Registered>(body_of(http.call(.Post, "/oauth/register", "", asked)))?.client_id
+}
+
+fn native_url(client: str, redirect_uri: str) -> str {
+    "/oauth/authorize?response_type=code&client_id=$client&code_challenge=${s256("v")}&code_challenge_method=S256&redirect_uri=${std.enc.percent_encode(redirect_uri, .Component)}"
+}
+
+fn public(id: str) -> mcp.oauth.ClientCredentials { mcp.oauth.ClientCredentials { client_id: id.clone() } }
+
+/// The path and query that the browser opens.
+fn ask_url(client: str, redirect_uri: str, challenge: str, state: str = "s t&a=te") -> str fails { mcp.oauth.Error } {
+    mcp.oauth.build_authorization_url(mcp.oauth.AuthorizationRequest {
+        authorization_endpoint: "$ORIGIN/oauth/authorize", client_id: client.clone(), redirect_uri: redirect_uri.clone(),
+        code_challenge: challenge.clone(), state: state.clone(), resource: ENDPOINT, scope: .Some("mcp"),
+    })?.replace(ORIGIN, "")
+}
+
+/// Where the authorization page sends the browser.
+fn open_page(target: str) -> str needs { http.App } {
+    let res = http.call(.Get, target)
+    assert res.status == 302
+    res.header("Location") ?? ""
+}
+
+/// One parameter of a URL.
+fn param_of(url: str, name: str) -> str {
+    let query = match try url.find("?") { .Ok(at) => url[at + 1..url.len()].clone(), .Err(_) => "" }
+    http.Form.get_cloned(http.Form.parse(query), name) ?? ""
+}
+
+/// Allows or denies as Ada, and returns where the browser goes then.
+fn answer_page(request: str, approve: bool) -> str needs { http.App } fails { std.json.Bad } {
+    let res = page(.Post, "/api/mcp/requests/$request", "ada", "{\"approve\":$approve}")
+    assert res.status == 200
+    std.json.decode<Redirect>(body_of(res))?.redirect_to
+}
+
+/// The code that Ada's approval gives the client.
+fn get_code(client: str, redirect_uri: str, pkce: mcp.oauth.Pkce) -> str needs { http.App } fails { std.json.Bad, mcp.oauth.Error } {
+    let consent = open_page(ask_url(client, redirect_uri, pkce.challenge)?)
+    assert consent.starts_with("/connect?request=")
+    let back = answer_page(param_of(consent, "request"), true)?
+    assert back.starts_with(redirect_uri)
+    match mcp.oauth.validate_callback(back, "s t&a=te", ORIGIN, true)? { .Authorized { code, .. } => code, .Denied { .. } => "denied" }
+}
+
+fn token_form(client: mcp.oauth.ClientCredentials, redirect_uri: str, pkce: mcp.oauth.Pkce, code: str) -> str fails { mcp.oauth.Error } {
+    mcp.oauth.encode_code_exchange_form(mcp.oauth.CodeExchangeRequest {
+        code: code.clone(), redirect_uri: redirect_uri.clone(), code_verifier: pkce.verifier.clone(), resource: ENDPOINT, client: client.clone(),
+    })?
+}
+
+fn refresh_form(client: mcp.oauth.ClientCredentials, token: str) -> str fails { mcp.oauth.Error } {
+    mcp.oauth.encode_refresh_form(mcp.oauth.RefreshRequest { refresh_token: token.clone(), resource: ENDPOINT, client: client.clone() })?
+}
+
+fn tokens_of(res: http.Response) -> mcp.oauth.TokenSet fails { mcp.oauth.Error } {
+    assert res.status == 200
+    assert res.header("Cache-Control") == .Some("no-store")
+    mcp.oauth.parse_token_response(body_of(res), 0)?
+}
+
+/// The whole way from nothing to tokens, for a public client that registers itself.
+fn flow() -> Flow needs { http.App } fails { std.json.Bad, mcp.oauth.Error } {
+    let client = public(join(["http://localhost/callback"])?.client_id)
+    connect_as(client, "http://localhost:4567/callback")?
+}
+
+fn connect_as(client: mcp.oauth.ClientCredentials, redirect_uri: str) -> Flow needs { http.App } fails { std.json.Bad, mcp.oauth.Error } {
+    let pkce = mcp.oauth.Pkce.from_entropy([7; 32])
+    let code = get_code(client.client_id, redirect_uri, pkce)?
+    let tokens = tokens_of(form("/oauth/token", token_form(client, redirect_uri, pkce, code)?))?
+    Flow { client: client.clone(), redirect_uri: redirect_uri.clone(), pkce, tokens }
+}
+
+fn refresh_of(f: Flow) -> str { f.tokens.refresh_token.clone() ?? "" }
+
+fn a_registered_client_connects() needs { http.App, sql.Db } fails { std.json.Bad, mcp.oauth.Error, sql.Error } {
+    // From the 401 to the metadata of the resource, and from there to the server.
+    let start = mcp.oauth.parse_www_authenticate(ask("").header("WWW-Authenticate") ?? "")?
+    let where = (start[0].resource_metadata ?? "").replace(ORIGIN, "")
+    let resource = mcp.oauth.parse_protected_resource_metadata(body_of(http.call(.Get, where)), ENDPOINT)?
+    assert resource.authorization_servers == [ORIGIN]
+    let server = mcp.oauth.parse_auth_server_metadata(body_of(http.call(.Get, "/.well-known/oauth-authorization-server")), ORIGIN)?
+    assert server.code_challenge_methods_supported == ["S256"]
+    assert server.authorization_response_iss_parameter_supported
+    assert server.registration_endpoint == .Some("$ORIGIN/oauth/register")
+
+    let f = flow()?
+    assert f.tokens.expires_at_secs == .Some(3600)
+    assert f.tokens.scope == .Some("mcp")
+    assert body_of(ask(f.tokens.access_token)).contains("list_notes")
+    // The token opens the endpoint and nothing else, and a refresh token opens nothing.
+    assert http.call(.Get, "/me", "Authorization: Bearer ${f.tokens.access_token}").status == 401
+    assert ask(refresh_of(f)).status == 401
+
+    let next = tokens_of(form("/oauth/token", refresh_form(f.client, refresh_of(f))?))?
+    assert ask(next.access_token).status == 200
+    assert ask(f.tokens.access_token).status == 401
+
+    // The database holds no secret that works.
+    let stored = sql"SELECT access_hash || refresh_hash || family_hash || code_hash FROM mcp_grants".scalar<str>()?
+    assert stored.len() == 256
+    assert !stored.contains(next.access_token)
+}
+
+fn a_document_client_connects() needs { http.App, sql.Db } fails { std.json.Bad, mcp.oauth.Error, sql.Error } {
+    // It may return to the computer, on any port, or to its own site.
+    for uri in ["http://localhost:53421/callback", "https://client.example/back"] {
+        let f = connect_as(public(DOCUMENT), uri)?
+        assert ask(f.tokens.access_token).status == 200
+    }
+    assert sql"SELECT count(*) FROM mcp_clients".scalar<i64>()? == 0
+    let consent = open_page(ask_url(DOCUMENT, "http://localhost:1/callback", s256("v"))?)
+    let shown = std.json.decode<Consent>(body_of(page(.Get, "/api/mcp/requests/${param_of(consent, "request")}", "ada")))?
+    assert shown.client_name == "Good Client"
+    assert shown.publisher == .Some("client.example")
+    assert shown.client_uri == .Some("https://client.example/")
+    // An insecure link is not shown.
+    assert shown.logo_uri is .None
+    for (path, why) in [
+        ("missing", "could not be fetched"), ("other", "names another"), ("secret", "cannot have a secret"), ("broken", "is not valid"), ("plain", "must use HTTPS"),
+    ] {
+        let back = open_page(ask_url("https://client.example/$path.json", "http://localhost/callback", s256("v"))?)
+        assert back.starts_with("/connect?error=invalid_client")
+        assert param_of(back, "error_description").contains(why)
+    }
+}
+
+fn authorization_refuses() needs { http.App } fails { std.json.Bad, mcp.oauth.Error } {
+    let registered: Vec<str> = ["http://localhost/callback", "http://127.0.0.1:8000/cb?x=1", "https://site.example/back", "cursor://app/callback"]
+    let client = join_native(registered)?
+    let challenge = s256("v")
+    for uri in ["http://localhost:1/callback", "http://127.0.0.1:65000/cb?x=1", "https://site.example/back", "cursor://app/callback"] {
+        assert open_page(native_url(client, uri)).starts_with("/connect?request=")
+    }
+    // The browser is never sent to an address that the client did not register.
+    for uri in [
+        "https://evil.example/", "https://site.example/back/", "https://site.example/back?x=1", "https://site.example:444/back", "https://SITE.example/back",
+        "http://site.example/back", "http://localhost/other", "http://localhost/callback?x=1", "http://127.0.0.1/callback", "https://localhost/callback",
+        "http://localhost:1/callback#x", "http://evil@localhost/callback", "http://localhost.evil.example/callback", "http://localhost:1\\@evil.example/callback",
+        "http://localhost:1/call\r\nback", "cursor://other/callback", "cursor://app:1/callback",
+    ] {
+        let back = open_page(native_url(client, uri))
+        assert "$uri: ${back[0..30]}" == "$uri: /connect?error=invalid_request"
+    }
+    for target in [
+        "/oauth/authorize", "/oauth/authorize?client_id=nobody&redirect_uri=https://evil.example/",
+        "/oauth/authorize?client_id=$client", "/oauth/authorize?client_id=$client&client_id=$client",
+    ] { assert open_page(target).starts_with("/connect?error=") }
+
+    // Other errors go back to the client, with its state and the issuer.
+    let good = ask_url(client, "https://site.example/back", challenge)?
+    for (from, to, error) in [
+        ("response_type=code", "response_type=token", "unsupported_response_type"),
+        ("code_challenge_method=S256", "code_challenge_method=plain", "invalid_request"),
+        ("code_challenge_method=S256", "x=y", "invalid_request"),
+        ("code_challenge=$challenge", "code_challenge=short", "invalid_request"),
+        ("code_challenge=$challenge", "x=y", "invalid_request"),
+        ("scope=mcp", "scope=mcp+admin", "invalid_scope"),
+        ("resource=", "resource=https%3A%2F%2Fevil.example&x=", "invalid_target"),
+    ] {
+        assert good.contains(from)
+        let back = open_page(good.replace(from, to))
+        assert back.starts_with("https://site.example/back?")
+        assert param_of(back, "error") == error
+        assert param_of(back, "state") == "s t&a=te"
+        assert param_of(back, "iss") == ORIGIN
+    }
+}
+
+fn codes_work_once() needs { http.App, std.sys.Clock.TestControl } fails { std.json.Bad, mcp.oauth.Error } {
+    let client = public(join(["http://localhost/callback"])?.client_id)
+    let other = public(join(["http://localhost/callback"])?.client_id)
+    let uri = "http://localhost:4567/callback"
+    let pkce = mcp.oauth.Pkce.from_entropy([7; 32])
+    let wrong = mcp.oauth.Pkce.from_entropy([8; 32])
+    let code = get_code(client.client_id, uri, pkce)?
+    let sent = token_form(client, uri, pkce, code)?
+    let first = tokens_of(form("/oauth/token", sent))?
+    assert ask(first.access_token).status == 200
+    // Somebody else has seen the code, so what it gave ends.
+    assert refusal(form("/oauth/token", sent)) == "400 invalid_grant"
+    assert ask(first.access_token).status == 401
+    assert refusal(form("/oauth/token", refresh_form(client, first.refresh_token ?? "")?)) == "400 invalid_grant"
+
+    // One wrong try uses a code up.
+    for (bad, error) in [
+        (0u64, "invalid_grant"), (1, "invalid_grant"), (2, "invalid_grant"), (3, "invalid_target"),
+    ] {
+        let code = get_code(client.client_id, uri, pkce)?
+        let right = token_form(client, uri, pkce, code)?
+        let attempt = match bad {
+            0 => token_form(client, uri, wrong, code)?,
+            1 => token_form(other, uri, pkce, code)?,
+            2 => token_form(client, "http://localhost:4568/callback", pkce, code)?,
+            _ => right.replace("app.example.com", "other.example.com"),
+        }
+        assert refusal(form("/oauth/token", attempt)) == "400 $error"
+        assert refusal(form("/oauth/token", right)) == "400 invalid_grant"
+    }
+
+    let late = token_form(client, uri, pkce, get_code(client.client_id, uri, pkce)?)?
+    std.sys.Clock.Test.advance(std.time.seconds(CODE_SECONDS))
+    assert refusal(form("/oauth/token", late)) == "400 invalid_grant"
+}
+
+fn refresh_tokens_work_once() needs { http.App } fails { std.json.Bad, mcp.oauth.Error } {
+    let f = flow()?
+    let old = refresh_form(f.client, refresh_of(f))?
+    // What is refused for another reason leaves the token as it is.
+    let other = public(join(["http://localhost/callback"])?.client_id)
+    assert refusal(form("/oauth/token", refresh_form(other, refresh_of(f))?)) == "400 invalid_grant"
+    assert refusal(form("/oauth/token", old.replace("app.example.com", "other.example.com"))) == "400 invalid_target"
+    assert refusal(form("/oauth/token", "$old&scope=admin")) == "400 invalid_scope"
+    assert refusal(form("/oauth/token", refresh_form(f.client, "${REFRESH_PREFIX}made.up")?)) == "400 invalid_grant"
+
+    let second = tokens_of(form("/oauth/token", old))?
+    let third = tokens_of(form("/oauth/token", refresh_form(f.client, second.refresh_token ?? "")?))?
+    assert ask(third.access_token).status == 200
+    // An old one comes back: the client and a thief cannot be told apart.
+    assert refusal(form("/oauth/token", old)) == "400 invalid_grant"
+    assert ask(third.access_token).status == 401
+    assert refusal(form("/oauth/token", refresh_form(f.client, third.refresh_token ?? "")?)) == "400 invalid_grant"
+}
+
+fn tokens_expire() needs { http.App, std.sys.Clock.TestControl } fails { std.json.Bad, mcp.oauth.Error } {
+    let f = flow()?
+    std.sys.Clock.Test.advance(std.time.seconds(3599))
+    assert ask(f.tokens.access_token).status == 200
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    assert ask(f.tokens.access_token).status == 401
+    // Every refresh starts the 30 days again.
+    let last = f
+    for _ in 0..3 {
+        std.sys.Clock.Test.advance(std.time.seconds(29 * 86_400))
+        last = Flow { tokens: tokens_of(form("/oauth/token", refresh_form(last.client, refresh_of(last))?))?, ..last }
+    }
+    std.sys.Clock.Test.advance(std.time.seconds(30 * 86_400))
+    assert body_of(page(.Get, "/api/mcp/connections", "ada")) == "[]"
+    assert refusal(form("/oauth/token", refresh_form(last.client, refresh_of(last))?)) == "400 invalid_grant"
+}
+
+fn revocation_ends_a_grant() needs { http.App } fails { std.json.Bad, mcp.oauth.Error } {
+    for by_refresh in [true, false] {
+        let f = flow()?
+        let token = if by_refresh { refresh_of(f) } else { f.tokens.access_token }
+        // Another client cannot end it, and an unknown token is no error.
+        let other = join(["http://localhost/callback"])?.client_id
+        assert form("/oauth/revoke", "client_id=$other&token=$token").status == 200
+        assert ask(f.tokens.access_token).status == 200
+        assert form("/oauth/revoke", "client_id=${f.client.client_id}&token=unknown").status == 200
+        assert form("/oauth/revoke", "client_id=${f.client.client_id}&token=$token").status == 200
+        assert ask(f.tokens.access_token).status == 401
+        assert refusal(form("/oauth/token", refresh_form(f.client, refresh_of(f))?)) == "400 invalid_grant"
+    }
+}
+
+fn secrets_are_checked() needs { http.App } fails { mcp.oauth.Error } {
+    let made = join(["https://site.example/back"], .ClientSecretBasic)?
+    let (id, secret) = (made.client_id, made.client_secret ?? "")
+    assert secret.starts_with(CLIENT_PREFIX)
+    let basic = "Authorization: ${mcp.oauth.encode_basic_auth_header(id, secret)?}"
+    // In a header or in the form, but it has to be right. What follows then is the next error.
+    assert refusal(form("/oauth/token", "grant_type=refresh_token&refresh_token=x", basic)) == "400 invalid_grant"
+    assert refusal(form("/oauth/token", "grant_type=refresh_token&refresh_token=x&client_id=$id&client_secret=$secret")) == "400 invalid_grant"
+    for (body, headers, error) in [
+        ("client_id=$id", "", "401 invalid_client"),
+        ("client_id=$id&client_secret=wrong", "", "401 invalid_client"),
+        ("", "Authorization: ${mcp.oauth.encode_basic_auth_header(id, "wrong")?}", "401 invalid_client"),
+        ("", "Authorization: Basic !!", "401 invalid_client"),
+        ("", "", "401 invalid_client"),
+        ("client_id=nobody", "", "401 invalid_client"),
+        ("client_id=other", basic.clone(), "400 invalid_request"),
+        ("client_id=$id&client_id=$id", "", "400 invalid_request"),
+    ] {
+        let res = form("/oauth/token", "grant_type=refresh_token&refresh_token=x&$body", headers)
+        assert refusal(res) == error
+        assert (res.status == 401) == (res.header("WWW-Authenticate") == .Some("Basic realm=\"oauth\""))
+    }
+    assert refusal(form("/oauth/token", "client_id=$id&client_secret=$secret")) == "400 invalid_request"
+    assert refusal(form("/oauth/token", "grant_type=password", basic)) == "400 unsupported_grant_type"
+    assert refusal(http.call(.Post, "/oauth/token", "Content-Type: application/json", "{}")) == "400 invalid_request"
+    assert refusal(http.call(.Get, "/oauth/token")) == "405 invalid_request"
+
+    for (body, error) in [
+        ("{}", "invalid_redirect_uri"), ("nonsense", "invalid_client_metadata"),
+        ("{\"redirect_uris\":[\"http://site.example/\"]}", "invalid_redirect_uri"),
+        ("{\"redirect_uris\":[\"javascript:alert(1)\"]}", "invalid_redirect_uri"),
+        ("{\"redirect_uris\":[\"https://a.example/#x\"]}", "invalid_redirect_uri"),
+        ("{\"redirect_uris\":[\"https://user@a.example/\"]}", "invalid_redirect_uri"),
+        ("{\"redirect_uris\":[\"/back\"]}", "invalid_redirect_uri"),
+        ("{\"redirect_uris\":[\"https://a.example/\"],\"grant_types\":[\"password\"]}", "invalid_client_metadata"),
+        ("{\"redirect_uris\":[\"https://a.example/\"],\"response_types\":[\"token\"]}", "invalid_client_metadata"),
+        ("{\"redirect_uris\":[\"https://a.example/\"],\"token_endpoint_auth_method\":\"private_key_jwt\"}", "invalid_client_metadata"),
+        ("{\"redirect_uris\":[\"https://a.example/\"],\"client_name\":\"a\\u202eb\"}", "invalid_client_metadata"),
+    ] { assert "$body ${refusal(http.call(.Post, "/oauth/register", "", body))}" == "$body 400 $error" }
+}
