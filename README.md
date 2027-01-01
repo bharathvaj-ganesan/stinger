@@ -23,7 +23,6 @@ on SQLite or PostgreSQL, a server that reloads while you work, and a release tha
 | `mcp` | An MCP server with OAuth, for AI agents |
 | `admin` | The server side of an internal area: errors, logs, overview |
 | `kv`, `limits`, `health`, `log`, `report`, `peer` | A key-value store and settings, rate limits, health checks, log redaction, exports to monitoring, client addresses |
-| `workers` | Running an app on Cloudflare Workers. Only tried in a local `workerd` |
 
 **Not here yet:** a full UI kit, an app shell with settings, pages for the internal area, and generators.
 

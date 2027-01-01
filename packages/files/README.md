@@ -80,5 +80,5 @@ for tests without a server.
 
 ## Adding a layer
 
-A new layer, such as one over Cloudflare R2, implements `Files` and runs `storage_behaves` and `busy_key_behaves` from
+A new layer, such as one over S3, implements `Files` and runs `storage_behaves` and `busy_key_behaves` from
 `contract_tests.blood`. `read` is a ranged get on the condition that the version is the same, and `begin` to `finish` a multipart upload.
