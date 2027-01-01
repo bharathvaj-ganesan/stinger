@@ -1,0 +1,298 @@
+/// Written by update-catalog.sh. Do not edit: run the script and review the diff.
+/// Source: https://models.dev/api.json (models.dev, MIT), read on 2027-01-01.
+namespace stinger.ai
+
+/// The day the catalog was read from https://models.dev/api.json.
+pub const CATALOG_DATE: str = "2027-01-01"
+
+/// A model a line: id, provider, name, context window, most output tokens, flags and efforts, with
+/// tabs between. A provider nearer the top wins for an id that several have. The flags: i images,
+/// p PDFs, r reasoning, o reasoning can be turned off, b reasoning takes a token budget,
+/// t temperature.
+priv const CATALOG: str = r#"
+claude-fable-5	anthropic	Claude Fable 5	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-fable-5-1	anthropic	Claude Fable 5.1	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-fable-5-2	anthropic	Claude Fable 5.2	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-haiku-4-5	anthropic	Claude Haiku 4.5 (latest)	200000	64000	iprobt	
+claude-haiku-4-5-20251001	anthropic	Claude Haiku 4.5	200000	64000	iprobt	
+claude-haiku-5-5	anthropic	Claude Haiku 5.5	1000000	128000	ipro	low,medium,high,xhigh,max
+claude-opus-4-5	anthropic	Claude Opus 4.5 (latest)	200000	64000	iprobt	low,medium,high
+claude-opus-4-5-20251101	anthropic	Claude Opus 4.5	200000	64000	iprobt	low,medium,high
+claude-opus-4-6	anthropic	Claude Opus 4.6	1000000	128000	iprobt	low,medium,high,max
+claude-opus-4-7	anthropic	Claude Opus 4.7	1000000	128000	ipro	low,medium,high,xhigh,max
+claude-opus-4-8	anthropic	Claude Opus 4.8	1000000	128000	ipro	low,medium,high,xhigh,max
+claude-opus-5	anthropic	Claude Opus 5	1000000	128000	ipro	low,medium,high,xhigh,max
+claude-opus-5-5	anthropic	Claude Opus 5.5	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-opus-5-6	anthropic	Claude Opus 5.6	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-sonnet-4-6	anthropic	Claude Sonnet 4.6	1000000	128000	iprobt	low,medium,high,max
+claude-sonnet-5	anthropic	Claude Sonnet 5	1000000	128000	ipro	low,medium,high,xhigh,max
+claude-sonnet-5-5	anthropic	Claude Sonnet 5.5	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-sonnet-5-6	anthropic	Claude Sonnet 5.6	1000000	128000	ipr	low,medium,high,xhigh,max
+gpt-4.1	openai	GPT-4.1	1047576	32768	ipt	
+gpt-4.1-mini	openai	GPT-4.1 mini	1047576	32768	ipt	
+gpt-4o	openai	GPT-4o	128000	16384	ipt	
+gpt-4o-2024-08-06	openai	GPT-4o (2024-08-06)	128000	16384	it	
+gpt-4o-2024-11-20	openai	GPT-4o (2024-11-20)	128000	16384	it	
+gpt-4o-mini	openai	GPT-4o mini	128000	16384	ipt	
+gpt-5.1	openai	GPT-5.1	400000	128000	irot	low,medium,high
+gpt-5.2	openai	GPT-5.2	400000	128000	irot	low,medium,high,xhigh
+gpt-5.2-pro	openai	GPT-5.2 Pro	400000	128000	ir	medium,high,xhigh
+gpt-5.3-codex	openai	GPT-5.3 Codex	400000	128000	iprot	low,medium,high,xhigh
+gpt-5.4	openai	GPT-5.4	1050000	128000	iprot	low,medium,high,xhigh
+gpt-5.4-mini	openai	GPT-5.4 mini	400000	128000	irot	low,medium,high,xhigh
+gpt-5.4-nano	openai	GPT-5.4 nano	400000	128000	irot	low,medium,high,xhigh
+gpt-5.4-pro	openai	GPT-5.4 Pro	1050000	128000	ir	medium,high,xhigh
+gpt-5.5	openai	GPT-5.5	1050000	128000	iprot	low,medium,high,xhigh
+gpt-5.5-pro	openai	GPT-5.5 Pro	1050000	128000	ipr	medium,high,xhigh
+gpt-5.6	openai	GPT-5.6	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-5.6-luna	openai	GPT-5.6 Luna	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-5.6-sol	openai	GPT-5.6 Sol	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-5.6-terra	openai	GPT-5.6 Terra	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-6-astra	openai	GPT-6 Astra	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6-astra-healthcare	openai	GPT-6 Astra Healthcare	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6-luna	openai	GPT-6 Luna	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-6-luna-healthcare	openai	GPT-6 Luna Healthcare	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-6-sol	openai	GPT-6 Sol	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-6.1-sol	openai	GPT-6.1 Sol	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6.1-sol-healthcare	openai	GPT-6.1 Sol Healthcare	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6.1-terra	openai	GPT-6.1 Terra	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-6.1-terra-healthcare	openai	GPT-6.1 Terra Healthcare	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-6.2-astra	openai	GPT-6.2 Astra	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6.2-astra-healthcare	openai	GPT-6.2 Astra Healthcare	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6.2-sol	openai	GPT-6.2 Sol	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6.2-sol-healthcare	openai	GPT-6.2 Sol Healthcare	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6.3-astra	openai	GPT-6.3 Astra	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6.3-astra-healthcare	openai	GPT-6.3 Astra Healthcare	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-daybreak-blue-latest	openai	Daybreak Blue	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-daybreak-red-latest	openai	Daybreak Red	400000	128000	iro	low,medium,high,xhigh,max
+text-embedding-3-large	openai	text-embedding-3-large	8191	3072		
+text-embedding-3-small	openai	text-embedding-3-small	8191	1536		
+text-embedding-ada-002	openai	text-embedding-ada-002	8192	1536		
+deep-research-max-preview-04-2026	google	Deep Research Max Preview (Apr-21-2026)	1048576	65536	iprt	
+deep-research-preview-04-2026	google	Deep Research Preview (Apr-21-2026)	1048576	65536	iprt	
+gemini-2.5-flash	google	Gemini 2.5 Flash	1048576	65536	iprobt	
+gemini-2.5-flash-image	google	Nano Banana	65536	32768	it	
+gemini-2.5-flash-lite	google	Gemini 2.5 Flash-Lite	1048576	65536	iprobt	
+gemini-2.5-pro	google	Gemini 2.5 Pro	1048576	65536	iprbt	
+gemini-3-flash-preview	google	Gemini 3 Flash Preview	1048576	65536	iprt	minimal,low,medium,high
+gemini-3-pro-image	google	Nano Banana Pro	65536	32768	irt	low,high
+gemini-3.1-flash-image	google	Nano Banana 2	131072	32768	iprt	minimal,high
+gemini-3.1-flash-lite	google	Gemini 3.1 Flash Lite	1048576	65536	iprt	minimal,low,medium,high
+gemini-3.1-flash-lite-image	google	Nano Banana 2 Lite	65536	4096	iprt	minimal,high
+gemini-3.1-flash-live-preview	google	Gemini 3.1 Flash Live Preview	131072	65536	irt	minimal,low,medium,high
+gemini-3.1-pro-preview	google	Gemini 3.1 Pro Preview	1048576	65536	iprt	low,medium,high
+gemini-3.1-pro-preview-customtools	google	Gemini 3.1 Pro Preview Custom Tools	1048576	65536	iprt	low,medium,high
+gemini-3.5-flash	google	Gemini 3.5 Flash	1048576	65536	iprt	minimal,low,medium,high
+gemini-3.5-flash-lite	google	Gemini 3.5 Flash Lite	1048576	65536	iprt	minimal,low,medium,high
+gemini-3.5-live-translate-preview	google	Gemini 3.5 Live Translate Preview	16384	16384	t	
+gemini-3.6-flash	google	Gemini 3.6 Flash	1048576	65536	iprt	minimal,low,medium,high
+gemini-3.7-flash	google	Gemini 3.7 Flash	1048576	65536	iprt	low,medium,high
+gemini-3.8-flash	google	Gemini 3.8 Flash	1048576	65536	iprt	low,medium,high
+gemini-4-argon	google	Gemini 4 Argon	1048576	65536	iprt	low,medium,high
+gemini-4-carbon	google	Gemini 4 Carbon	1048576	65536	iprt	low,medium,high
+gemini-4-hydrogen	google	Gemini 4 Hydrogen	1048576	65536	iprt	low,medium,high,xhigh
+gemini-4-neon	google	Gemini 4 Neon	1048576	65536	iprt	low,medium,high,xhigh
+gemini-embedding-001	google	Gemini Embedding 001	2048	1		
+gemini-embedding-2	google	Gemini Embedding 2	8192	1	ip	
+gemini-flash-latest	google	Gemini Flash Latest	1048576	65536	iprt	low,medium,high
+gemini-flash-lite-latest	google	Gemini Flash-Lite Latest	1048576	65536	iprt	minimal,low,medium,high
+gemini-helium	google	Gemini Helium	1048576	65536	iprt	minimal,low,medium,high,xhigh
+gemini-pro-latest	google	Gemini Pro Latest	1048576	65536	iprt	low,medium,high
+gemma-4-26b-a4b-it	google	Gemma 4 26B A4B IT	262144	32768	irot	
+gemma-4-31b-it	google	Gemma 4 31B IT	262144	32768	irot	
+lyria-3-clip-preview	google	Lyria 3 Clip Preview	131072	65536	it	
+lyria-3-pro-preview	google	Lyria 3 Pro Preview	131072	65536	it	
+deepseek-flash	deepseek	DeepSeek V4.1 Flash 1214	1048576	393216	irot	low,high,max
+deepseek-v4-flash	deepseek	DeepSeek V4 Flash	1048576	393216	irot	low,high,max
+deepseek-v4-flash-vision-exp	deepseek	DeepSeek V4 Flash Vision Exp	1048576	393216	irot	low,high,max
+deepseek-v4-pro	deepseek	DeepSeek V4 Pro	1048576	393216	rot	low,high,max
+grok-4.20-0309-non-reasoning	xai	Grok 4.20 (Non-Reasoning)	1000000	30000	ipt	
+grok-4.20-0309-reasoning	xai	Grok 4.20 (Reasoning)	1000000	30000	iprt	
+grok-4.20-multi-agent-0309	xai	Grok 4.20 Multi-Agent	1000000	30000	iprt	low,medium,high,xhigh
+grok-4.3	xai	Grok 4.3	1000000	30000	iprot	low,medium,high,xhigh
+grok-4.5	xai	Grok 4.5	500000	500000	iprt	low,medium,high,xhigh
+grok-4.6	xai	Grok 4.6	500000	500000	iprt	low,medium,high,xhigh
+grok-4.7	xai	Grok 4.7	500000	500000	iprt	low,medium,high,xhigh
+codestral-2508	mistral	Codestral 25.08	256000	8192	pt	
+codestral-latest	mistral	Codestral (latest)	256000	4096	pt	
+deepseek-v4-1-flash-1017	mistral	DeepSeek V4.1 Flash 1017	1048576	128000	irot	low,high,max
+magistral-medium-latest	mistral	Magistral Medium (latest)	262144	262144	iprot	high
+ministral-14b-2512	mistral	Ministral 3 14B	262144	262144	ipt	
+ministral-14b-latest	mistral	Ministral 3 14B (latest)	262144	262144	ipt	
+ministral-3b-2512	mistral	Ministral 3 3B	131072	131072	ipt	
+ministral-3b-latest	mistral	Ministral 3 3B (latest)	131072	131072	ipt	
+ministral-8b-2512	mistral	Ministral 3 8B	262144	262144	ipt	
+ministral-8b-latest	mistral	Ministral 3 8B (latest)	262144	262144	ipt	
+mistral-5-flash	mistral	Mistral 5 Flash	1048576	256000	iprt	low,high,max
+mistral-5-nano	mistral	Mistral 5 Nano	1048576	256000	iprt	low,high,max
+mistral-embed	mistral	Mistral Embed	8000	3072		
+mistral-large-2512	mistral	Mistral Large 3	262144	262144	ipt	
+mistral-large-4	mistral	Mistral Large 4	1048576	262144	iprt	low,medium,high
+mistral-large-latest	mistral	Mistral Large (latest)	1048576	262144	iprt	low,medium,high
+mistral-medium-2604	mistral	Mistral Medium 3.5	262144	262144	iprot	high
+mistral-medium-latest	mistral	Mistral Medium (latest)	262144	262144	iprot	high
+mistral-small-2603	mistral	Mistral Small 4	262144	256000	iprot	high
+mistral-small-latest	mistral	Mistral Small (latest)	262144	256000	iprot	high
+voxtral-small-2507	mistral	Voxtral Small	32768	32000	pt	
+voxtral-small-latest	mistral	Voxtral Small (latest)	32768	32000	pt	
+zai-glm-5-3	mistral	GLM-5.3	1048576	131072	rt	low,high,max
+zai-glm-5-3-flash	mistral	GLM-5.3-Flash	1048576	131072	iprt	low,high,max
+zai-glm-5-4	mistral	GLM-5.4	1048576	128000	irt	low,high,max
+glm-4-32b-0414-128k	zai	GLM-4-32B-0414-128K	128000	16384	t	
+glm-4.5	zai	GLM-4.5	131072	98304	rot	
+glm-4.5-air	zai	GLM-4.5-Air	131072	98304	rot	
+glm-4.5-flash	zai	GLM-4.5-Flash	131072	98304	rot	
+glm-4.5v	zai	GLM-4.5V	65536	16384	irot	
+glm-4.6	zai	GLM-4.6	202752	131072	rot	
+glm-4.6v	zai	GLM-4.6V	131072	32768	irot	
+glm-4.6v-flash	zai	GLM-4.6V-Flash	131072	32768	irot	
+glm-4.7	zai	GLM-4.7	202752	131072	rot	
+glm-4.7-flash	zai	GLM-4.7-Flash	202752	131072	rot	
+glm-4.7-flashx	zai	GLM-4.7-FlashX	202752	131072	rot	
+glm-5	zai	GLM-5	202752	131072	rot	
+glm-5-turbo	zai	GLM-5-Turbo	202752	131072	rot	
+glm-5.1	zai	GLM-5.1	202752	131072	rot	
+glm-5.2	zai	GLM-5.2	1000000	131072	rot	high,max
+glm-5.3	zai	GLM-5.3	1000000	131072	rt	low,high,max
+glm-5.3-flash	zai	GLM-5.3-Flash	1000000	131072	iprt	low,high,max
+glm-5.3-flashx	zai	GLM-5.3-FlashX	1000000	131072	iprt	low,high,max
+glm-5.3-flashx-legal	zai	GLM-5.3-FlashX-Legal	1000000	131072	iprt	low,high,max
+glm-5.4	zai	GLM-5.4	1000000	131072	iprt	low,high,max
+glm-5v-turbo	zai	GLM-5V-Turbo	202752	131072	iprot	
+kimi-k3	moonshotai	Kimi K3	1048576	1048576	ir	low,high,max
+kimi-k3.1-pro	moonshotai	Kimi K3.1 Pro	1048576	1048576	ir	low,high,max
+kimi-k3.1-pro-highspeed	moonshotai	Kimi K3.1 Pro Highspeed	1048576	1048576	ir	low,high,max
+kimi-k3.2-flash	moonshotai	Kimi K3.2 Flash	1048576	1048576	ir	low,medium,high,xhigh,max
+DeepSeek-Flash	minimax	DeepSeek V4.1 Flash 1214	1000000	393216	irot	low,high,max
+MiniMax-M2	minimax	MiniMax-M2	204800	131072	rt	
+MiniMax-M2.1	minimax	MiniMax-M2.1	204800	131072	rt	
+MiniMax-M2.5	minimax	MiniMax-M2.5	204800	131072	rt	
+MiniMax-M2.5-highspeed	minimax	MiniMax-M2.5-highspeed	204800	131072	rt	
+MiniMax-M2.7	minimax	MiniMax-M2.7	204800	131072	rt	
+MiniMax-M2.7-highspeed	minimax	MiniMax-M2.7-highspeed	204800	131072	rt	
+MiniMax-M3	minimax	MiniMax-M3	1000000	524288	iro	
+MiniMax-M3.1-Flash	minimax	MiniMax-M3.1-Flash	1000000	524288	ir	low,medium,high,xhigh,max
+MiniMax-M4	minimax	MiniMax-M4	1000000	262144	ir	low,medium,high,xhigh,max
+MiniMax-M4-Highspeed	minimax	MiniMax-M4-Highspeed	1000000	262144	ir	low,medium,high,xhigh,max
+ZHIPU/GLM-5.2	alibaba	GLM-5.2	1000000	131072	rot	high,max
+ZHIPU/GLM-5.3	alibaba	GLM-5.3	1000000	131072	rt	low,high,max
+deepseek-v4-flash-0731	alibaba	DeepSeek V4 Flash 0731	1000000	393216	rot	low,high,max
+deepseek-v4.1-flash-1214	alibaba	DeepSeek V4.1 Flash 1214	1000000	393216	irot	low,high,max
+glm-5.2	alibaba	GLM-5.2	1000000	131072	rot	high,max
+glm-5.2-fast-preview	alibaba	GLM-5.2 Fast Preview	1000000	131072	rot	high,max
+glm-5.3-prime	alibaba	GLM-5.3 Prime	1000000	131072	rt	low,high,max
+glm-5.4	alibaba	GLM-5.4	1048576	131072	irt	low,high,max
+kimi-k3	alibaba	Kimi K3	1048576	1048576	iro	low,high,max
+kimi-k3.1-pro	alibaba	Kimi K3.1 Pro	1048576	1048576	iro	low,medium,high,max
+kimi-k3.1-pro-prime	alibaba	Kimi K3.1 Pro Prime	1048576	1048576	iro	low,medium,high,max
+kimi/kimi-k3	alibaba	Kimi K3	1048576	1048576	ir	
+mindlab/macaron-v1-tall	alibaba	Macaron V1 Tall	262144	65536	rt	low,medium,high,xhigh,max
+mindlab/macaron-v1.1-coding-venti	alibaba	Macaron V1.1 Coding Venti	1048576	131072	irt	low,medium,high,xhigh,max
+mindlab/macaron-v1.1-venti	alibaba	Macaron V1.1 Venti	1048576	131072	rt	low,medium,high,xhigh,max
+mindlab/macaron-v1.1-venti-max	alibaba	Macaron V1.1 Venti Max	1048576	131072	irt	low,medium,high,xhigh,max
+mindlab/macaron-v1.1-venti-pro	alibaba	Macaron V1.1 Venti Pro	1048576	131072	irt	low,medium,high,xhigh,max
+mindlab/macaron-v1.1-venti-ultra	alibaba	Macaron V1.1 Venti Ultra	1048576	131072	irt	low,medium,high,xhigh,max
+qwen-flash	alibaba	Qwen Flash	1000000	32768	robt	
+qwen-flash-character	alibaba	Qwen Flash Character	32768	32768	t	
+qwen-max	alibaba	Qwen Max	32768	8192	t	
+qwen-mt-flash	alibaba	Qwen-MT Flash	16384	8192	t	
+qwen-mt-lite	alibaba	Qwen-MT Lite	16384	8192	t	
+qwen-mt-plus	alibaba	Qwen-MT Plus	16384	8192	t	
+qwen-plus	alibaba	Qwen Plus	1000000	32768	robt	
+qwen-plus-character	alibaba	Qwen Plus Character	131072	32768	t	
+qwen-plus-character-ja	alibaba	Qwen Plus Character (Japanese)	8192	512	t	
+qwen-vl-ocr	alibaba	Qwen-VL OCR	38192	8192	it	
+qwen3-asr-flash	alibaba	Qwen3-ASR Flash	53248	4096		
+qwen3-coder-flash	alibaba	Qwen3 Coder Flash	1000000	65536	t	
+qwen3-omni-flash	alibaba	Qwen3-Omni Flash	65536	16384	irot	
+qwen3-vl-30b-a3b	alibaba	Qwen3-VL 30B-A3B	131072	32768	irobt	
+qwen3-vl-plus	alibaba	Qwen3-VL Plus	262144	32768	irobt	
+qwen3.5-122b-a10b	alibaba	Qwen3.5 122B-A10B	262144	65536	irobt	
+qwen3.5-27b	alibaba	Qwen3.5 27B	262144	65536	irobt	
+qwen3.5-35b-a3b	alibaba	Qwen3.5 35B-A3B	262144	65536	irobt	
+qwen3.5-397b-a17b	alibaba	Qwen3.5 397B-A17B	262144	65536	irobt	
+qwen3.5-flash	alibaba	Qwen3.5 Flash	1000000	65536	irobt	
+qwen3.5-omni-flash	alibaba	Qwen3.5 Omni Flash	262144	65536	it	
+qwen3.5-omni-plus	alibaba	Qwen3.5 Omni Plus	262144	65536	it	
+qwen3.5-plus	alibaba	Qwen3.5 Plus	1000000	65536	irobt	
+qwen3.6-27b	alibaba	Qwen3.6 27B	262144	65536	irobt	
+qwen3.6-35b-a3b	alibaba	Qwen3.6 35B-A3B	262144	65536	irobt	
+qwen3.6-flash	alibaba	Qwen3.6 Flash	1000000	65536	irobt	
+qwen3.6-plus	alibaba	Qwen3.6 Plus	1000000	65536	irobt	
+qwen3.7-flash	alibaba	Qwen3.7 Flash	1000000	131072	irobt	
+qwen3.7-max	alibaba	Qwen3.7 Max	1000000	131072	robt	
+qwen3.7-plus	alibaba	Qwen3.7 Plus	1000000	131072	irobt	
+qwen3.8-flash	alibaba	Qwen3.8 Flash	1000000	131072	irobt	low,medium,xhigh
+qwen3.8-max	alibaba	Qwen3.8 Max	1000000	131072	iprobt	low,medium,xhigh
+qwen3.8-omni-flash	alibaba	Qwen3.8 Omni Flash	1000000	131072	irot	low,medium,xhigh
+qwen4-35b-a3b	alibaba	Qwen4 35B-A3B	1000000	262144	irobt	low,high,xhigh
+qwen4-max	alibaba	Qwen4 Max	1000000	262144	iprobt	low,high,xhigh
+mimo-v2.6-flash	xiaomi	MiMo-V2.6-Flash	1048576	131072	irot	
+mimo-v2.6-pro	xiaomi	MiMo-V2.6-Pro	1048576	131072	irot	
+mimo-v2.6-pro-ultraspeed	xiaomi	MiMo-V2.6-Pro-UltraSpeed	1048576	131072	irot	
+allam-2-7b	groq	ALLaM-2-7b	4096	4096	t	
+meta-llama/llama-prompt-guard-2-22m	groq	Llama Prompt Guard 2 22M	512	512		
+meta-llama/llama-prompt-guard-2-86m	groq	Prompt Guard 2 86M	512	512		
+openai/gpt-oss-120b	groq	GPT OSS 120B	131072	65536	rt	low,medium,high
+openai/gpt-oss-20b	groq	GPT OSS 20B	131072	65536	rt	low,medium,high
+openai/gpt-oss-safeguard-20b	groq	Safety GPT OSS 20B	131072	65536	rt	low,medium,high
+qwen/qwen3.8-27b	groq	Qwen3.8 27B	131072	16384	irot	low,medium,high
+whisper-large-v3	groq	Whisper	448	448	t	
+whisper-large-v3-turbo	groq	Whisper Large V3 Turbo	448	448	t	
+claude-fable-5	cloudflare-ai-gateway	Claude Fable 5	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-fable-5-1	cloudflare-ai-gateway	Claude Fable 5.1	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-fable-5-2	cloudflare-ai-gateway	Claude Fable 5.2	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-haiku-4-5	cloudflare-ai-gateway	Claude Haiku 4.5 (latest)	200000	64000	iprobt	
+claude-haiku-5-5	cloudflare-ai-gateway	Claude Haiku 5.5	1000000	128000	ipro	low,medium,high,xhigh,max
+claude-opus-4-5	cloudflare-ai-gateway	Claude Opus 4.5 (latest)	200000	64000	iprobt	low,medium,high
+claude-opus-4-6	cloudflare-ai-gateway	Claude Opus 4.6	1000000	128000	iprobt	low,medium,high,max
+claude-opus-4-7	cloudflare-ai-gateway	Claude Opus 4.7	1000000	128000	ipro	low,medium,high,xhigh,max
+claude-opus-4-8	cloudflare-ai-gateway	Claude Opus 4.8	1000000	128000	ipro	low,medium,high,xhigh,max
+claude-opus-5	cloudflare-ai-gateway	Claude Opus 5	1000000	128000	ipro	low,medium,high,xhigh,max
+claude-opus-5-5	cloudflare-ai-gateway	Claude Opus 5.5	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-opus-5-6	cloudflare-ai-gateway	Claude Opus 5.6	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-sonnet-4-6	cloudflare-ai-gateway	Claude Sonnet 4.6	1000000	128000	iprobt	low,medium,high,max
+claude-sonnet-5	cloudflare-ai-gateway	Claude Sonnet 5	1000000	128000	ipro	low,medium,high,xhigh,max
+claude-sonnet-5-5	cloudflare-ai-gateway	Claude Sonnet 5.5	1000000	128000	ipr	low,medium,high,xhigh,max
+claude-sonnet-5-6	cloudflare-ai-gateway	Claude Sonnet 5.6	1000000	128000	ipr	low,medium,high,xhigh,max
+gpt-4.1	cloudflare-ai-gateway	GPT-4.1	1047576	32768	ipt	
+gpt-4.1-mini	cloudflare-ai-gateway	GPT-4.1 mini	1047576	32768	ipt	
+gpt-4o	cloudflare-ai-gateway	GPT-4o	128000	16384	ipt	
+gpt-4o-mini	cloudflare-ai-gateway	GPT-4o mini	128000	16384	ipt	
+gpt-5.1	cloudflare-ai-gateway	GPT-5.1	128000	128000	irot	low,medium,high
+gpt-5.4	cloudflare-ai-gateway	GPT-5.4	1000000	128000	iprot	low,medium,high,xhigh
+gpt-5.4-mini	cloudflare-ai-gateway	GPT-5.4 mini	128000	128000	irot	low,medium,high,xhigh
+gpt-5.4-nano	cloudflare-ai-gateway	GPT-5.4 nano	128000	128000	irot	low,medium,high,xhigh
+gpt-5.4-pro	cloudflare-ai-gateway	GPT-5.4 Pro	1000000	128000	ir	medium,high,xhigh
+gpt-5.5	cloudflare-ai-gateway	GPT-5.5	1000000	128000	iprot	low,medium,high,xhigh
+gpt-5.5-pro	cloudflare-ai-gateway	GPT-5.5 Pro	1000000	128000	ipr	medium,high,xhigh
+gpt-5.6-luna	cloudflare-ai-gateway	GPT-5.6 Luna	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-5.6-sol	cloudflare-ai-gateway	GPT-5.6 Sol	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-5.6-terra	cloudflare-ai-gateway	GPT-5.6 Terra	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-6-astra	cloudflare-ai-gateway	GPT-6 Astra	1050000	128000	ipr	low,medium,high
+gpt-6-luna	cloudflare-ai-gateway	GPT-6 Luna	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-6-sol	cloudflare-ai-gateway	GPT-6 Sol	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-6.1-sol	cloudflare-ai-gateway	GPT-6.1 Sol	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6.1-terra	cloudflare-ai-gateway	GPT-6.1 Terra	1050000	128000	iprot	low,medium,high,xhigh,max
+gpt-6.2-astra	cloudflare-ai-gateway	GPT-6.2 Astra	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6.2-sol	cloudflare-ai-gateway	GPT-6.2 Sol	1050000	128000	ipr	low,medium,high,xhigh,max
+gpt-6.3-astra	cloudflare-ai-gateway	GPT-6.3 Astra	1050000	128000	ipr	low,medium,high,xhigh,max
+workers-ai/@cf/aisingapore/gemma-sea-lion-v4-27b-it	cloudflare-ai-gateway	Gemma Sea Lion V4 27B It	128000	128000	t	
+workers-ai/@cf/daily-co/phonellm-mini-alpha-2	cloudflare-ai-gateway	PhoneLLM Mini Alpha 2	262140	262140	t	
+workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1017	cloudflare-ai-gateway	DeepSeek V4.1 Flash 1017	1048576	384000	irot	low,high,max
+workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214	cloudflare-ai-gateway	DeepSeek V4.1 Flash 1214	1048576	384000	irot	low,high,max
+workers-ai/@cf/google/gemma-4-26b-a4b-it	cloudflare-ai-gateway	Gemma 4 26B A4B IT	256000	16384	irot	
+workers-ai/@cf/ibm-granite/granite-4.0-h-micro	cloudflare-ai-gateway	Granite 4.0 H Micro	131000	131000	t	
+workers-ai/@cf/meta/llama-3.2-11b-vision-instruct	cloudflare-ai-gateway	Llama 3.2 11B Vision Instruct	128000	128000	it	
+workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast	cloudflare-ai-gateway	Llama 3.3 70B Instruct fp8 Fast	24000	24000	t	
+workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct	cloudflare-ai-gateway	Llama 4 Scout 17B 16E Instruct	131000	16384	it	
+workers-ai/@cf/meta/llama-guard-3-8b	cloudflare-ai-gateway	Llama Guard 3 8B	131072	131072	t	
+workers-ai/@cf/mistralai/mistral-small-3.1-24b-instruct	cloudflare-ai-gateway	Mistral Small 3.1 24B Instruct	128000	128000	it	
+workers-ai/@cf/openai/gpt-oss-120b	cloudflare-ai-gateway	GPT OSS 120B	128000	16384	rt	low,medium,high
+workers-ai/@cf/openai/gpt-oss-20b	cloudflare-ai-gateway	GPT OSS 20B	128000	16384	rt	low,medium,high
+workers-ai/@cf/qwen/qwen2.5-coder-32b-instruct	cloudflare-ai-gateway	Qwen2.5 Coder 32B Instruct	32768	32768	t	
+workers-ai/@cf/qwen/qwen3.8-27b	cloudflare-ai-gateway	Qwen3.8 27B	262144	262144	irot	low,medium,xhigh
+workers-ai/@cf/thinkingmachines/inkling-2-small	cloudflare-ai-gateway	Inkling 2 Small	1048576	1048576	irot	minimal,low,medium,high,max
+workers-ai/@cf/zai-org/glm-4.7-flash	cloudflare-ai-gateway	GLM-4.7-Flash	131072	131072	rot	
+workers-ai/@cf/zai-org/glm-5.3	cloudflare-ai-gateway	Glm 5.3	1048576	1048576	rt	low,high,max
+"#
