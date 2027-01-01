@@ -41,6 +41,8 @@ left of the errors is stored.
 | --- | --- | --- |
 | `/login`, `/logout`, `/setup` | everyone | `stinger.auth.Pages` |
 | `/settings`, its sections, `/connect` | signed in | `stinger.settings.Settings` |
+| `/files` | signed in, if the app lists it | `stinger.files_page.Screens` |
+| `/admin`, its pages | super admins, if the app lists it | `stinger.admin.pages.Screens` |
 | `/api/me`, `/api/me/sessions`, `/api/me/password`, `/api/me/delete` | signed in | `stinger.auth.Me` |
 | `/api/users` | the admin key | `stinger.auth.Users` |
 | `/api/passkeys`, `/api/passkeys/ceremony/*` | signed in; signing in is for everyone | `stinger.passkeys.Passkeys`, `Ceremonies` |

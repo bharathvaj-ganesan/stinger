@@ -20,6 +20,7 @@ layer Screens.Live: Screens needs { stinger.shell.Shell, stinger.page.Assets, sq
 /// What the app says about itself to the frame around its pages.
 pub fn shell() -> stinger.shell.Config {
     let pages = Screens.pages("")
+    pages.append_cloned(stinger.files_page.Screens.pages(""))
     pages.append_cloned(stinger.settings.Settings.pages(""))
     // Jobs, errors, logs and settings of the app, for administrators. Without this line there is no /admin.
     pages.push(stinger.admin.pages.entry())

@@ -28,6 +28,9 @@ priv service Parts {
     /// `/api/files` and `/api/folders`.
     @http.mount(path: "/api")
     fn files(mut r: http.At<stinger.files.Api.Http.Routes>) -> http.Response
+    /// `/files`.
+    @http.mount(path: "/")
+    fn files_page(mut r: http.At<stinger.files_page.Screens.Http.Routes>) -> http.Response
     @http.mount(path: "/api/mcp")
     fn connections(mut r: http.At<stinger.mcp.Connections.Http.Routes>) -> http.Response
     /// The pages of the internal area.
@@ -54,6 +57,7 @@ priv fn part_rules() -> Vec<stinger.http.Rule> {
         stinger.http.rules("/api/passkeys", stinger.passkeys.Passkeys.Http.contract(), stinger.passkeys.Passkeys.access()),
         stinger.http.rules("/api/passkeys/ceremony", stinger.passkeys.Ceremonies.Http.contract(), stinger.passkeys.Ceremonies.access()),
         stinger.http.rules("/api", stinger.files.Api.Http.contract(), stinger.files.Api.access()),
+        stinger.http.rules("", stinger.files_page.Screens.Http.contract(), stinger.files_page.Screens.access()),
         stinger.mcp.account_rules("/api/mcp"),
         stinger.http.rules("/admin", stinger.admin.pages.Screens.Http.contract(), stinger.admin.pages.Screens.access()),
         stinger.http.rules("/admin/api/settings", stinger.kv.Settings.Http.contract(), stinger.kv.Settings.access()),
@@ -63,13 +67,13 @@ priv fn part_rules() -> Vec<stinger.http.Rule> {
     all
 }
 
-/// Whether the app lists the internal area among its pages.
-priv fn has_admin_pages(shell: stinger.shell.Config) -> bool { shell.pages.any({ p => p.path == stinger.admin.pages.BASE }) }
+/// Whether the app lists the page at `path`. Without it the framework does not serve it.
+priv fn lists(path: str) -> bool needs { stinger.shell.Shell } { stinger.shell.Shell.config().pages.any({ p => p.path == path }) }
 
-priv layer PartsLive(on: Features, admin_pages: bool): Parts
+priv layer PartsLive(on: Features, admin_pages: bool, files_page: bool): Parts
     needs {
         stinger.auth.Pages, stinger.settings.Settings, stinger.auth.Me, stinger.auth.Users, stinger.health.Health, stinger.mcp.Protocol, stinger.mcp.Connections, stinger.page.Files,
-        stinger.passkeys.Passkeys, stinger.passkeys.Ceremonies, stinger.files.Api, stinger.admin.pages.Screens, stinger.kv.Settings, stinger.jobs.Admin, stinger.admin.Admin,
+        stinger.passkeys.Passkeys, stinger.passkeys.Ceremonies, stinger.files.Api, stinger.files_page.Screens, stinger.admin.pages.Screens, stinger.kv.Settings, stinger.jobs.Admin, stinger.admin.Admin,
     } {
     fn sign_in(mut r: http.At<stinger.auth.Pages.Http.Routes>) -> http.Response { stinger.auth.Pages.Http.handle(mut r) }
     fn settings_pages(mut r: http.At<stinger.settings.Settings.Http.Routes>) -> http.Response { stinger.settings.Settings.Http.handle(mut r) }
@@ -81,6 +85,7 @@ priv layer PartsLive(on: Features, admin_pages: bool): Parts
     fn passkeys(mut r: http.At<stinger.passkeys.Passkeys.Http.Routes>) -> http.Response { if on.passkeys { stinger.passkeys.Passkeys.Http.handle(mut r) } else { absent() } }
     fn ceremonies(mut r: http.At<stinger.passkeys.Ceremonies.Http.Routes>) -> http.Response { if on.passkeys { stinger.passkeys.Ceremonies.Http.handle(mut r) } else { absent() } }
     fn files(mut r: http.At<stinger.files.Api.Http.Routes>) -> http.Response { if on.files { stinger.files.Api.Http.handle(mut r) } else { absent() } }
+    fn files_page(mut r: http.At<stinger.files_page.Screens.Http.Routes>) -> http.Response { if on.files && files_page { stinger.files_page.Screens.Http.handle(mut r) } else { absent() } }
     fn connections(mut r: http.At<stinger.mcp.Connections.Http.Routes>) -> http.Response { if on.mcp { stinger.mcp.Connections.Http.handle(mut r) } else { absent() } }
     fn admin_pages(mut r: http.At<stinger.admin.pages.Screens.Http.Routes>) -> http.Response { if admin_pages { stinger.admin.pages.Screens.Http.handle(mut r) } else { absent() } }
     fn settings(mut r: http.At<stinger.kv.Settings.Http.Routes>) -> http.Response { stinger.kv.Settings.Http.handle(mut r) }

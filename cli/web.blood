@@ -53,7 +53,7 @@ fn has_admin(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
 /// What the browser runs, as the function it calls and the file it is in. A project without the pages
 /// of /admin has no program for them.
 fn programs(root: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let all: Vec<(str, str)> = [("app.turn", "app.wasm"), ("stinger.shell.turn", "shell.wasm"), ("stinger.settings.turn", "settings.wasm")]
+    let all: Vec<(str, str)> = [("app.turn", "app.wasm"), ("stinger.shell.turn", "shell.wasm"), ("stinger.settings.turn", "settings.wasm"), ("stinger.files_page.turn", "files.wasm")]
     if has_admin(root)? { all.push(("stinger.admin.pages.turn", "admin.wasm")) }
     all
 }
@@ -64,7 +64,7 @@ fn build_web(root: str, folder: str, tools: WasmTools, release: bool) needs { st
     for (entry, file) in programs(root)? { build_wasm(root, entry, "$folder/$file", tools, release)? }
     let parts = "$root/vendor/stinger"
     std.sys.write_text("$root/$folder/app.js", "${read("$parts/page/app.js")?}\n${read("$parts/ui/ui.js")?}")?
-    let styles: Vec<str> = ["$parts/ui/stinger.css", "$parts/shell/shell.css", "$parts/settings/settings.css"]
+    let styles: Vec<str> = ["$parts/ui/stinger.css", "$parts/shell/shell.css", "$parts/settings/settings.css", "$parts/files_page/files.css"]
     if has_admin(root)? { styles.push("$parts/admin_pages/admin.css") }
     styles.push("$root/app/app.css")
     let css = ""

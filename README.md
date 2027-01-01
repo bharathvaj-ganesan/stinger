@@ -11,22 +11,23 @@ tools and the pages. There is no Node or npm in the framework or in the apps it 
 
 **In a new project you get** a typed JSON API, pages written in Blood, sign-in with a first-run setup, sessions that people can end,
 reviewed migrations on SQLite or PostgreSQL, a server that reloads while you work, and a release that is one program. These are
-connected too, mostly as an API whose pages are still to come:
+connected too:
 
 | Package | What |
 | --- | --- |
 | `jobs` | Background jobs and schedules, kept in the app's database |
-| `files` | File uploads and downloads, kept on disk |
+| `ui`, `shell`, `settings` | Components, and the frame around an app's pages: sidebar, command menu, settings of an account |
+| `files`, `files_page` | File uploads and downloads, kept on disk, and a page to browse them |
 | `passkeys` | Signing in with passkeys |
 | `mcp` | An MCP server with OAuth and API keys, for AI agents |
-| `admin` | The server side of an internal area for super admins: errors, logs, overview |
+| `admin`, `admin_pages` | An internal area at `/admin` for super admins: jobs, errors, logs, settings of the app |
 | `kv`, `limits`, `health`, `log`, `peer` | A key-value store and settings, rate limits, health checks, log redaction, client addresses |
 
 `stinger.start` joins them, and [its README](packages/start/README.md) lists the addresses and the settings.
 
 **To add yourself:** `ai`, calls to AI models, and `report`, exports to monitoring.
 
-**Not here yet:** a full UI kit, an app shell with settings, pages for the internal area, and generators.
+**Not here yet:** generators.
 
 ## Try it
 

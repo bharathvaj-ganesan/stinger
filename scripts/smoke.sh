@@ -208,6 +208,12 @@ if [ "$db" = sqlite ]; then
     ORIGIN="http://localhost:$port" ./server 2>server.log & server=$!
     answers 20
     node "$home/scripts/settings.mjs" "http://localhost:$port" "$(setup_path server.log)" "${SHOTS:-}"
+    kill -TERM "$server"; ends 0 wait "$server"; server=
+    say "its files in a browser"
+    rm -rf app.db* && ./server db migrate
+    ./server 2>server.log & server=$!
+    answers 20
+    node "$home/scripts/files.mjs" "http://localhost:$port" "$(setup_path server.log)" "${SHOTS:-}"
   fi
   kill -TERM "$server"; ends 0 wait "$server"; server=
   unset DATABASE_URL

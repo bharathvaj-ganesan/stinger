@@ -9,6 +9,7 @@ Package {
         Dep { name: "stinger.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "stinger.db", caps: [.Clock, .Stdio] }
         Dep { name: "stinger.files", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "stinger.files_page", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "stinger.health", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "stinger.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "stinger.jobs", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
