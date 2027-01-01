@@ -1,0 +1,214 @@
+/// The browser's two ceremonies over HTTP: making a passkey and signing in with one.
+namespace stinger.passkeys
+
+/// What this package needs to know of the app's accounts.
+pub service SignIn {
+    /// What the browser calls the account when it offers the passkey, such as its email address.
+    /// `None` when there is no such account.
+    fn account_name(account_id: str) -> Option<str> fails { http.Answered }
+    /// Starts a session for the person who just proved to have a passkey of `account_id`, and
+    /// answers with its cookie. `None` when the account is gone or may not sign in.
+    fn start(account_id: str, req: http.Request) -> Option<http.Response> fails { http.Answered }
+}
+
+/// `PublicKeyCredentialCreationOptionsJSON` of the standard.
+@derive(std.Json)
+pub struct CreationOptions {
+    pub rp: CreationOptions.Site,
+    pub user: CreationOptions.User,
+    pub challenge: str,
+    @std.Json(rename: "pubKeyCredParams") pub algorithms: Vec<CreationOptions.Algorithm>,
+    pub timeout: u64,
+    /// The passkeys the account has, so that no device makes a second one.
+    @std.Json(rename: "excludeCredentials") pub exclude: Vec<CredentialRef>,
+    @std.Json(rename: "authenticatorSelection") pub selection: CreationOptions.Selection,
+    pub attestation: str,
+}
+@derive(std.Json)
+pub struct CreationOptions.Site { pub id: str, pub name: str }
+@derive(std.Json)
+pub struct CreationOptions.User { pub id: str, pub name: str, @std.Json(rename: "displayName") pub display_name: str }
+@derive(std.Json)
+pub struct CreationOptions.Algorithm { @std.Json(rename: "type") pub kind: str, pub alg: i64 }
+@derive(std.Json)
+pub struct CreationOptions.Selection {
+    @std.Json(rename: "authenticatorAttachment", omit_empty) pub attachment: Option<str>,
+    @std.Json(rename: "residentKey") pub resident_key: str,
+    @std.Json(rename: "requireResidentKey") pub require_resident_key: bool,
+    @std.Json(rename: "userVerification") pub user_verification: str,
+}
+
+/// `PublicKeyCredentialDescriptorJSON` of the standard.
+@derive(std.Json)
+pub struct CredentialRef { @std.Json(rename: "type") pub kind: str, pub id: str, pub transports: Vec<str> }
+
+/// `PublicKeyCredentialRequestOptionsJSON` of the standard. It is the same for everyone: the browser
+/// finds the passkeys it has for the site, so the list of allowed ones is always empty.
+@derive(std.Json)
+pub struct RequestOptions {
+    pub challenge: str,
+    @std.Json(rename: "rpId") pub relying_party: str,
+    pub timeout: u64,
+    @std.Json(rename: "allowCredentials") pub allow: Vec<CredentialRef>,
+    @std.Json(rename: "userVerification") pub user_verification: str,
+}
+
+/// The browser's answer, and what the person calls the passkey.
+@derive(std.Json)
+pub struct NewPasskey { pub response: RegistrationResponse, pub name: Option<str> = .None }
+
+/// Mount it anywhere, such as `/api/passkeys/ceremony`. `script.js` finds the rest beside itself.
+@derive(http.Api, stinger.http.Declared)
+pub service Ceremonies {
+    @http.post(path: "/register/begin") @stinger.http.session
+    fn begin_registration() -> CreationOptions fails { http.Answered }
+
+    @http.post(path: "/register/finish", status: 201, max_body: 65536) @stinger.http.session
+    @http.body(input)
+    fn finish_registration(input: NewPasskey) -> Passkey fails { http.Answered }
+
+    @http.post(path: "/login/begin") @stinger.http.public
+    fn begin_login() -> RequestOptions fails { http.Answered }
+
+    /// Answers what [[SignIn.start]] answers.
+    @http.post(path: "/login/finish", max_body: 65536) @stinger.http.public
+    @http.body(answer) @http.request(req)
+    fn finish_login(answer: LoginResponse, req: http.Request) -> http.Response fails { http.Answered }
+
+    /// The browser side. Use [[script_url]] as its address.
+    @http.get(path: "/script.js") @stinger.http.public
+    fn script() -> http.Response
+}
+
+priv const CHALLENGE_MS: i64 = 300_000
+
+/// The list goes to the browser whole at each registration, so it has to end somewhere.
+priv const MOST_PASSKEYS: u64 = 100
+
+pub layer Ceremonies.Sql(site: RelyingParty): Ceremonies
+    needs { sql.Db, SignIn, stinger.http.Current, crypto.Crypto, std.sys.Clock, std.sys.Random } {
+    fn begin_registration() -> CreationOptions fails { http.Answered } {
+        let account = caller_id()?
+        let .Some(name) = SignIn.account_name(account)? else { fail stinger.http.problem(404, "not_found", "") }
+        let passkeys = passkeys_of(account)?
+        check_room(passkeys.len())?
+        CreationOptions {
+            rp: .{ id: site.id.clone(), name: site.name.clone() },
+            user: .{ id: user_handle(account), name: name.clone(), display_name: name },
+            challenge: new_challenge(.Some(account))?,
+            algorithms: [CreationOptions.Algorithm { kind: "public-key", alg } for alg in ALGORITHMS],
+            timeout: CHALLENGE_MS.to_u64(),
+            exclude: [CredentialRef { kind: "public-key", id: p.credential_id.clone(), transports: [t.clone() for t in p.transports.split(",") if t != ""] } for p in passkeys],
+            selection: .{
+                attachment: if site.security_keys { .None } else { .Some("platform") },
+                // Signing in names no account, so the device itself has to remember the passkey.
+                resident_key: "required", require_resident_key: true,
+                user_verification: "required",
+            },
+            attestation: "none",
+        }
+    }
+
+    fn finish_registration(input: NewPasskey) -> Passkey fails { http.Answered } {
+        let account = caller_id()?
+        let name = match input.name { .Some(given) => valid_name(given)?, .None => usual_name(input.response) }
+        let challenge = take_challenge(input.response.response.client_data, .Some(account.clone()), 400)?
+        let made = verify_registration(input.response, expected_by(site, challenge)) catch { fault => fail refused(fault, 400) }
+        let total = count_of(account)?
+        check_room(total)?
+        let id = match try std.Uuid.v7() { .Ok(new) => "$new", .Err(_) => fail no_randomness() }
+        let transports = std.text.join([t.clone() for t in KNOWN_TRANSPORTS if input.response.response.transports.contains(t)], ",")
+        let inserted = try sql"""
+            INSERT INTO passkeys_credentials (id, account_id, credential_id, public_key, counter, backup_eligible, backed_up, transports, name, created_at)
+            VALUES ($id, $account, ${made.credential_id}, ${made.public_key}, ${made.counter.to_i64()}, ${made.backup_eligible}, ${made.backed_up}, $transports, $name, ${now_ms()})
+            RETURNING *
+            """.returning_one<Row>()
+        if inserted is .Err(.UniqueViolation) { fail stinger.http.problem(409, "already_registered", "This passkey is already registered.") }
+        shown(stinger.http.db(move inserted)?, total + 1)
+    }
+
+    fn begin_login() -> RequestOptions fails { http.Answered } {
+        RequestOptions { challenge: new_challenge(.None)?, relying_party: site.id.clone(), timeout: CHALLENGE_MS.to_u64(), allow: [], user_verification: "required" }
+    }
+
+    fn finish_login(answer: LoginResponse, req: http.Request) -> http.Response fails { http.Answered } {
+        let challenge = take_challenge(answer.response.client_data, .None, 401)?
+        // Every refusal below is the same answer, whether the passkey, the account or the signature is wrong.
+        let found = stinger.http.db(try sql"SELECT * FROM passkeys_credentials WHERE credential_id = ${answer.id}".query_opt<Row>())?
+        let .Some(row) = found else { fail refused(.WrongCredential, 401) }
+        let credential = Credential {
+            credential_id: row.credential_id.clone(), public_key: row.public_key.clone(), counter: row.counter.to_u32(),
+            backup_eligible: row.backup_eligible, user_handle: user_handle(row.account_id),
+        }
+        let used = verify_login(answer, expected_by(site, challenge), credential) catch { fault => fail refused(fault, 401) }
+        // The counter is compared again where it is stored: of two copies of a device that answer
+        // at once with the same count, one gets in.
+        let below = if used.counter == 0 { 0i64 } else { used.counter.to_i64() - 1 }
+        let changed = stinger.http.db(try sql"""
+            UPDATE passkeys_credentials SET counter = ${used.counter.to_i64()}, backed_up = ${used.backed_up}, last_used_at = ${now_ms()}
+            WHERE id = ${row.id} AND counter <= $below
+            """.exec())?
+        if changed == 0 { fail refused(.Counter, 401) }
+        match SignIn.start(row.account_id, req)? { .Some(session) => session, .None => fail refused(.WrongUser, 401) }
+    }
+
+    fn script() -> http.Response {
+        http.Response.text(200, SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8").with_header("Cache-Control", "public, max-age=31536000, immutable")
+    }
+}
+
+priv const KNOWN_TRANSPORTS: [str; 6] = ["ble", "hybrid", "internal", "nfc", "smart-card", "usb"]
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn expected_by(site: RelyingParty, challenge: str) -> Expected {
+    Expected { challenge: challenge.clone(), origin: site.origin.clone(), relying_party: site.id.clone() }
+}
+
+/// Names an account to authenticators. They keep it and show it to whoever holds them, so it is a
+/// hash, and it is always the same, so a device replaces the passkey of an account it knows.
+priv fn user_handle(account: str) -> str { encoded(std.crypto.sha256("stinger.passkeys user $account")) }
+
+priv fn check_room(passkeys: u64) fails { http.Answered } {
+    if passkeys >= MOST_PASSKEYS { fail stinger.http.problem(409, "too_many_passkeys", "An account can have $MOST_PASSKEYS passkeys. Delete one first.") }
+}
+
+priv fn no_randomness() -> http.Answered { stinger.http.problem(503, "no_randomness", "No secret could be made. Try again.") }
+
+/// The client learns only that it was refused. The log of the request says why.
+priv fn refused(fault: Fault, status: u16) -> http.Answered needs { stinger.http.Current } {
+    stinger.http.Current.explain("passkey refused: $fault")
+    stinger.http.problem(status, "passkey_refused", if status == 401 { "This passkey could not be verified. Try another one or use your password." } else { "This passkey could not be verified." })
+}
+
+/// Remembers a new challenge for `account`, or for a login.
+priv fn new_challenge(account: Option<str>) -> str
+    needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { http.Answered } {
+    let challenge = match try std.sys.Random.bytes(32) { .Ok(bytes) => encoded(bytes), .Err(_) => fail no_randomness() }
+    let now = now_ms()
+    let _ = stinger.http.db(try sql"DELETE FROM passkeys_challenges WHERE expires_at <= $now".exec())?
+    let _ = stinger.http.db(try sql"INSERT INTO passkeys_challenges (challenge, account_id, expires_at) VALUES ($challenge, $account, ${now + CHALLENGE_MS})".exec())?
+    challenge
+}
+
+@derive(sql.Row)
+priv struct Challenge { account_id: Option<str>, expires_at: i64 }
+
+/// Takes the challenge that `client_data` answers. Deleting and reading it is one statement, so of
+/// two answers to one challenge only one goes on. One that was made for something else is used up too.
+priv fn take_challenge(client_data: str, account: Option<str>, status: u16) -> str
+    needs { sql.Db, stinger.http.Current, std.sys.Clock } fails { http.Answered } {
+    let challenge = challenge_of(client_data) catch { fault => fail refused(fault, status) }
+    let taken = stinger.http.db(try sql"DELETE FROM passkeys_challenges WHERE challenge = $challenge RETURNING account_id, expires_at".returning_opt<Challenge>())?
+    if taken is .Some(c) && c.account_id == account && c.expires_at > now_ms() { return challenge }
+    fail stinger.http.problem(400, "challenge_expired", "This took too long or was already used. Try again.")
+}
+
+/// What to call a passkey that the person did not name.
+priv fn usual_name(answer: RegistrationResponse) -> str {
+    if answer.attachment == .Some("platform") { return "This device" }
+    for (transport, name) in [("usb", "USB"), ("nfc", "NFC"), ("ble", "Bluetooth")] {
+        if answer.response.transports.contains(transport) { return "Security key ($name)" }
+    }
+    "Security key"
+}
