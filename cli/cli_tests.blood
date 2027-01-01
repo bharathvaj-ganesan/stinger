@@ -48,7 +48,7 @@ test "a project is complete and named" {
             ("examples/todos/app/todos.blood", "namespace app\n"), ("examples/todos/server/main.blood", "// sqlite\n"),
             ("templates/common/dot-gitignore", "/bin/\n"), ("templates/common/README.md", "# {{name}}\n"),
             ("templates/sqlite/dot-env", "DATABASE_URL=app.db\n"), ("templates/postgres/server/main.blood", "// postgres\n"), ("templates/postgres/dot-env", "DATABASE_URL={{name}}\n"),
-            ("packages/auth/a.blood", ""), ("packages/shell/shell.css", ""), ("packages/page/app.js", "// {{name}}\n"), ("packages/ui/stinger.css", ""),
+            ("packages/auth/a.blood", ""), ("packages/shell/shell.css", ""), ("packages/start/a.blood", ""), ("packages/admin_pages/admin.css", ""), ("packages/page/app.js", "// {{name}}\n"), ("packages/ui/stinger.css", ""),
             ("packages/http/http_tests.blood", ""), ("packages/db/db.blood", ""), ("packages/db/.DS_Store", ""), ("LICENSE", "MIT\n"), ("NOTICE", "Groot\n"),
         ] {
             let file = std.path.join(home, path)

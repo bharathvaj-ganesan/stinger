@@ -219,7 +219,7 @@ impl stinger.page.Page for JobsPage {
             <div class="stack" ${stinger.page.on_return(JobsPage.Msg.Reload)}>${stinger.ui.card(counts(s, reload), flush: true)}${filters_of(s)}
             ${stinger.ui.card(list, title: "${state_words(s.filters.state)} jobs", text: total_of(s), actions: list_actions(s), flush: true)}${pages_of(s)}</div>
             ${sure_dialog(s.sure, stinger.page.click(JobsPage.Msg.Yes), stinger.page.click(JobsPage.Msg.No))}
-            ${stinger.ui.confirm("purge", "Delete all ${std.text.lower(state_words(s.filters.state))} jobs?", "Delete jobs", stinger.page.click(JobsPage.Msg.Purge), text: "This is for every job in this state, also those that the other filters hide. Their logs go too.", danger: true)}
+            ${stinger.ui.confirm("purge", "Delete all ${std.text.ascii_lower_str(state_words(s.filters.state))} jobs?", "Delete jobs", stinger.page.click(JobsPage.Msg.Purge), text: "This is for every job in this state, also those that the other filters hide. Their logs go too.", danger: true)}
             ${order_dialog(s)}
             """
         let actions = html"${refresh(reload, s.asked != s.answered)}${stinger.ui.button("Add a job", stinger.page.click(JobsPage.Msg.Order { open: true }), icon: .Plus)}"
@@ -261,7 +261,7 @@ priv fn list_actions(s: JobsPage) -> html.Html {
     let able = can_rerun(s).len()
     html"""
         ${html.when(!s.chosen.is_empty()) { html"<span class=\"meta\" role=\"status\">${s.chosen.len()} chosen${if able < s.chosen.len() { ", $able can run again" } else { "" }}</span>${stinger.ui.button("Run again", stinger.page.click(JobsPage.Msg.RerunChosen), look: .Outline, size: .Small, icon: .Copy, busy: s.doing.is("rerun"), disabled: able == 0)}" }}
-        ${html.when(s.filters.state != "") { stinger.ui.button("Delete all ${std.text.lower(state_words(s.filters.state))}", stinger.ui.opens("purge"), look: .Danger, size: .Small, icon: .Trash, busy: s.doing.is("purge")) }}
+        ${html.when(s.filters.state != "") { stinger.ui.button("Delete all ${std.text.ascii_lower_str(state_words(s.filters.state))}", stinger.ui.opens("purge"), look: .Danger, size: .Small, icon: .Trash, busy: s.doing.is("purge")) }}
         """
 }
 

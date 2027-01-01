@@ -47,4 +47,4 @@ fn checks_list(checks: [stinger.admin.Check]) -> html.Html {
 }
 
 /// "database" becomes "Database".
-fn capital(text: str) -> str { if text.is_empty() || text.byte(0) >= 128 { text.clone() } else { "${std.text.upper(text[0..1])}${text[1..text.len()]}" } }
+fn capital(text: str) -> str { if text.is_empty() || text.byte(0) >= 128 { text.clone() } else { "${std.text.ascii_upper_str(text[0..1].clone())}${text[1..text.len()]}" } }
