@@ -1,0 +1,112 @@
+/// Who sent a request, and how the server stops: what Blood's server decides in the services it
+/// gets its sockets and signals from, and so what [[serve]] can add by wrapping them.
+namespace stinger.http
+
+/// The IP address of the connection that sent `req`, without a port. It is the address of a proxy
+/// when there is one. `None` when the connection was already
+/// gone, or when the app is not served by [[serve_with_peers]].
+pub fn peer(req: http.Request) -> Option<str> {
+    // Blood's request has no room for it. `serve` stores the address where the trailers of a
+    // chunked request stand, which nothing else reads. Real trailers have a colon after a name and
+    // end in a line break, so they never are an address and no client can claim one.
+    let from = req.trailers.off.to_u64()
+    let end = from + req.trailers.len.to_u64()
+    if req.trailers.len == 0 || end > req.rx.len() { return .None }
+    match try std.sys.IpAddr.parse_bytes(req.rx.view_range(from, end)) { .Ok(ip) => .Some(ip.text()), .Err(_) => .None }
+}
+
+/// Replaces whatever is there, also when the address is not known.
+priv fn set_peer(mut req: http.Request, address: Option<std.sys.IpAddr>) {
+    let text = match address { .Some(ip) => ip.text(), .None => "" }
+    let from = req.rx.len()
+    req.rx.push_str(text)
+    req.trailers = std.bytes.Span { off: from.to_u32(), len: text.len().to_u32() }
+}
+
+/// Who sockets are connected to. `stinger.peer.Live` knows, in a package of its own because it calls C.
+pub shareable service Sockets { fn peer(fd: i32) -> Option<std.sys.IpAddr> }
+
+/// Nobody is known, as under [[serve]].
+pub layer Sockets.Unknown: Sockets { fn peer(_fd: i32) -> Option<std.sys.IpAddr> { .None } }
+
+/// The addresses of open connections.
+priv shareable service Peers {
+    fn of(conn: http.ConnId) -> Option<std.sys.IpAddr>
+    fn learn(conn: http.ConnId, address: Option<std.sys.IpAddr>)
+}
+
+/// How far the server is with stopping.
+priv shareable service Stopping {
+    /// Nanoseconds of the clock at which to drain, or 0 before the first signal.
+    fn at() -> u64
+    fn start(at: u64)
+    fn is_draining() -> bool
+    fn drain()
+}
+
+priv layer Connections: Peers, Stopping {
+    /// By slot, with the generation of the connection in it. A slot is used again, so this does not
+    /// grow beyond the number of connections that were ever open at once.
+    let known: std.sync.Mutex<Map<u32, (u32, std.sys.IpAddr)>> = std.sync.Mutex.new(Map.new<u32, (u32, std.sys.IpAddr)>())
+    defer close_known(move known)
+    let stop_at: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let draining: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn of(conn: http.ConnId) -> Option<std.sys.IpAddr> {
+        match known.with({ mut all => all.get_cloned(conn.slot) }) { .Some((gen, ip)) => if gen == conn.gen { .Some(ip) } else { .None }, .None => .None }
+    }
+    fn learn(conn: http.ConnId, address: Option<std.sys.IpAddr>) {
+        known.with { mut all =>
+            let _ = all.remove(conn.slot)
+            if address is .Some(ip) { all.insert(conn.slot, (conn.gen, ip)) }
+        }
+    }
+    fn at() -> u64 { stop_at.load(.Acquire) }
+    fn start(at: u64) { stop_at.store(at, .Release) }
+    fn is_draining() -> bool { draining.load(.Acquire) }
+    fn drain() { draining.store(true, .Release) }
+}
+
+/// The server registers each connection with its poller under the number of the connection, before
+/// it reads from it. That is where this learns which socket belongs to which connection.
+priv layer Watched: std.sys.Poll needs { std.sys.Poll, std.sys.Clock, Peers, Sockets, Stopping } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        // The listener and the signals have numbers that no connection gets.
+        Peers.learn(http.ConnId { slot: token.raw.to_u32(), gen: (token.raw >> 32).to_u32() }, Sockets.peer(fd))
+    }
+    /// Wakes up when it is time to drain, and while draining often enough to see another signal.
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let at = Stopping.at()
+        let most = if Stopping.is_draining() { 100_000_000 } else if at != 0 { std.u64.saturating_sub(at, std.sys.Clock.now()) } else { std.u64.MAX }
+        let wanted = timeout_ns ?? std.u64.MAX
+        let capped: Option<u64> = if most == std.u64.MAX { timeout_ns } else { .Some(std.num.min(most, wanted)) }
+        std.sys.Poll.wait(mut p, mut out, capped)?
+    }
+    ..
+}
+
+priv fn close_known(move known: std.sync.Mutex<Map<u32, (u32, std.sys.IpAddr)>>) { let _ = std.sync.Mutex.into_inner(move known) }
+
+/// Holds the first signal to stop back for a while, and ends the process at the second.
+priv layer Ending(linger_ms: u64): std.sys.Signals needs { std.sys.Signals, Stopping, std.sys.Clock, std.sys.Process, std.Log } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let got = std.sys.Signals.try_recv(w)?
+        let now = std.sys.Clock.now()
+        if got is .Some(signal) {
+            if signal is .Hup { return got }
+            if Stopping.at() != 0 {
+                std.Log.log(.Warn, "stinger.http", "stopped at once by a second signal")
+                std.sys.Process.exit(130)
+                return got
+            }
+            Stopping.start(std.num.max(1, now + linger_ms * 1_000_000))
+            std.Log.log(.Info, "stinger.http", "stopping", [.Uint("linger_ms", linger_ms)])
+        }
+        let at = Stopping.at()
+        if at == 0 || now < at || Stopping.is_draining() { return .None }
+        Stopping.drain()
+        .Some(.Term)
+    }
+    ..
+}

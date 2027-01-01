@@ -1,0 +1,24 @@
+/// The app's tools for AI clients: an MCP server at `/mcp`, the OAuth server that lets clients in,
+/// and API keys.
+Package {
+    name: "stinger.mcp"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "stinger.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    test_caps: [.Env, .Stdio]
+    test_deps: [
+        Dep { name: "stinger.db", caps: [.Clock, .Stdio] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "mcp.client", source: .Blood }
+        Dep { name: "mcp.oauth", source: .Blood }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

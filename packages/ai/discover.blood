@@ -1,0 +1,226 @@
+/// Which models an account has, and what answers at an address.
+/// Adapted from Groot's `packages/ai` by Ashik Nesin (MIT).
+namespace stinger.ai
+
+@derive(Eq, Show, std.Json)
+pub struct Listed {
+    pub id: str,
+    /// From the catalog, with what the provider itself says in its place.
+    pub facts: Facts,
+    /// Set for an alias on a tiny-ai-gateway that reaches Claude. Keep it for `Model.api`.
+    pub api: Option<Api> = .None,
+}
+
+priv const MAX_PAGES: u64 = 50
+priv const MAX_MODELS: u64 = 5_000
+priv const LISTING: Limits = Limits { timeout_ms: 30_000, attempts: 2 }
+
+/// The models of an account, as its provider lists them. Cloudflare has no list, so its models come
+/// from the catalog.
+pub fn list_models(account: Account) -> Vec<Listed> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    list_within(account, LISTING)?
+}
+
+priv fn list_within(account: Account, limits: Limits) -> Vec<Listed> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    match account.kind {
+        .CloudflareAiGateway => {
+            if account.settings.upstream != "" { fail Failure.new(.Rejected, "Cloudflare does not list the models of an upstream.") }
+            [Listed { id: entry.0.clone(), facts: entry.1.clone() } for entry in catalog_of("cloudflare-ai-gateway")]
+        },
+        .Anthropic => list_anthropic(account, limits)?,
+        .Gemini => list_gemini(account, limits)?,
+        .OpenaiChat | .OpenaiResponses | .TinyAiGateway => {
+            let list = openai_list(account, limits)?
+            let out: Vec<Listed> = []
+            if list.get_view("data") is .Some(items) {
+                for i in 0..std.num.min(items.len(), MAX_MODELS) {
+                    if items.at_view(i) is .Some(item) && str_at(item, "id") != "" { out.push(listed(account, item)) }
+                }
+            }
+            out
+        },
+    }
+}
+
+priv fn openai_list(account: Account, limits: Limits) -> std.json.Value needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let url = "${openai_base(account, base_of(account)?)}/models"
+    fetch(account, .OpenaiChat, http.ClientRequest.get(url), limits, "")?
+}
+
+priv fn list_anthropic(account: Account, limits: Limits) -> Vec<Listed> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let out: Vec<Listed> = []
+    let after = ""
+    for _ in 0..MAX_PAGES {
+        let url = "${base_of(account)?}/v1/models?limit=1000"
+        if after != "" { url.push("&after_id="); std.url.encode_component(mut url, after) }
+        let page = fetch(account, .AnthropicMessages, http.ClientRequest.get(url), limits, "")?
+        if page.get_view("data") is .Some(items) {
+            for i in 0..items.len() {
+                let .Some(item) = items.at_view(i) else { continue }
+                let id = str_at(item, "id")
+                if id == "" || out.len() >= MAX_MODELS { continue }
+                let facts = known_of(account, id)
+                if str_at(item, "display_name") != "" { facts.name = str_at(item, "display_name") }
+                out.push(Listed { id, facts })
+            }
+        }
+        let more = if page.get_view("has_more") is .Some(m) { m.as_bool() ?? false } else { false }
+        after = str_at(page, "last_id")
+        if !more || after == "" || out.len() >= MAX_MODELS { break }
+    }
+    out
+}
+
+priv fn list_gemini(account: Account, limits: Limits) -> Vec<Listed> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let out: Vec<Listed> = []
+    let token = ""
+    for _ in 0..MAX_PAGES {
+        let url = "${base_of(account)?}/models?pageSize=1000"
+        if token != "" { url.push("&pageToken="); std.url.encode_component(mut url, token) }
+        let page = fetch(account, .Gemini, http.ClientRequest.get(url), limits, "")?
+        if page.get_view("models") is .Some(items) {
+            for i in 0..items.len() {
+                let .Some(item) = items.at_view(i) else { continue }
+                let id = bare_gemini(str_at(item, "name"))
+                if id == "" || out.len() >= MAX_MODELS || !strings_at(item, "supportedGenerationMethods").contains("generateContent") { continue }
+                let facts = known_of(account, id)
+                if str_at(item, "displayName") != "" { facts.name = str_at(item, "displayName") }
+                facts.context = first_count(item, ["inputTokenLimit"], facts.context)
+                facts.max_output = first_count(item, ["outputTokenLimit"], facts.max_output)
+                out.push(Listed { id, facts })
+            }
+        }
+        token = str_at(page, "nextPageToken")
+        if token == "" || out.len() >= MAX_MODELS { break }
+    }
+    out
+}
+
+priv const PROVIDERS: [(str, str); 11] = [
+    ("anthropic.com", "anthropic"), ("openai.com", "openai"), ("googleapis.com", "google"), ("deepseek.com", "deepseek"), ("x.ai", "xai"),
+    ("mistral.ai", "mistral"), ("z.ai", "zai"), ("moonshot.ai", "moonshotai"), ("minimax.io", "minimax"), ("aliyuncs.com", "alibaba"), ("groq.com", "groq"),
+]
+
+/// The catalog's name for whoever is at an account's address, or "".
+priv fn provider_of(account: Account) -> str {
+    if account.kind is .CloudflareAiGateway { return "cloudflare-ai-gateway" }
+    let host = host_of(if account.base_url == "" { account.kind.default_base_url() } else { account.base_url })
+    for provider in PROVIDERS { if host_in(host, [provider.0.clone()]) { return provider.1.clone() } }
+    ""
+}
+
+priv fn known_of(account: Account, id: str) -> Facts { Model.new(account, id).facts() }
+
+/// An entry of an OpenAI-style list. OpenAI says no more than the name, and others describe the
+/// model, each in its own words.
+priv fn listed(account: Account, item: std.json.Value) -> Listed {
+    let id = str_at(item, "id")
+    let tiny = account.kind is .TinyAiGateway
+    // A tiny-ai-gateway names the model behind an alias.
+    let behind = if tiny && str_at(item, "upstream") != "" { str_at(item, "upstream") } else { id.clone() }
+    let facts = known_of(account, behind)
+    if behind != id || !facts.known { facts.name = if str_at(item, "name") != "" { str_at(item, "name") } else { id.clone() } }
+    let top = inside(item, "top_provider")
+    facts.context = first_count(item, ["context_length", "context_window", "max_context_length", "max_input_tokens"], first_count(top, ["context_length"], facts.context))
+    facts.max_output = first_count(top, ["max_completion_tokens"], first_count(item, ["max_completion_tokens", "max_output_tokens", "max_tokens"], facts.max_output))
+    facts.max_output = std.num.min(facts.max_output, facts.context)
+    let inputs = strings_at(inside(item, "architecture"), "input_modalities")
+    for more in [strings_at(item, "input_modalities"), strings_at(item, "modalities")] { for word in more { inputs.push(word.clone()) } }
+    if inputs.len() > 0 { facts.images = inputs.contains("image") } else if item.get_view("supports_vision") is .Some(v) { facts.images = v.as_bool() ?? facts.images }
+    let parameters = strings_at(item, "supported_parameters")
+    if parameters.len() > 0 { facts.reasoning = parameters.contains("reasoning") || parameters.contains("include_reasoning") }
+    for key in ["supports_reasoning", "reasoning"] { if item.get_view(key) is .Some(v) { facts.reasoning = v.as_bool() ?? facts.reasoning } }
+    let alias = tiny && str_at(item, "format") == "anthropic" && !is_claude(id)
+    Listed { id, facts, api: if alias { .Some(.AnthropicMessages) } else { .None } }
+}
+
+priv fn inside(value: std.json.Value, key: str) -> std.json.Value { value.get(key) ?? object_of([]) }
+
+priv fn strings_at(value: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if value.get_view(key) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(v) && v.as_str_view() is .Some(s) { out.push(s.to_owned()) } } }
+    out
+}
+
+/// The first of these fields that holds a count.
+priv fn first_count(value: std.json.Value, keys: [str], otherwise: u64) -> u64 {
+    for key in keys { let n = count_at(value, key); if n > 0 { return n } }
+    otherwise
+}
+
+/// What answers at an address.
+pub struct Detected { pub account: Account, pub models: Vec<Listed> }
+
+/// Finds out whether an address is a tiny-ai-gateway, an OpenAI-style endpoint or an Anthropic-style
+/// one, by asking for its models. A gateway that lists none yet passes for an OpenAI-style endpoint.
+pub fn detect(base_url: str, key: Option<std.Redacted<str>> = .None) -> Detected needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let base = without_slashes(base_url.trim())
+    let limits = Limits { timeout_ms: 10_000, attempts: 1 }
+    let refused: Option<Failure> = .None
+    let addresses: Vec<str> = [base.clone()]
+    if !base.ends_with("/v1") { addresses.push("$base/v1") }
+    for address in addresses {
+        let account = Account { kind: .OpenaiChat, base_url: address.clone(), key: key.clone() }
+        match move (try openai_list(account, limits)) {
+            .Ok(list) => if list.get_view("data") is .Some(items) && items.is_array() {
+                if is_tiny_gateway(items) { account = Account { kind: .TinyAiGateway, base_url: address.clone(), key: key.clone() } }
+                let models: Vec<Listed> = []
+                for i in 0..std.num.min(items.len(), MAX_MODELS) { if items.at_view(i) is .Some(item) && str_at(item, "id") != "" { models.push(listed(account, item)) } }
+                return Detected { account, models }
+            },
+            // That the key is wrong says more than that nothing is there.
+            .Err(failure) => if refused is .None || failure.kind is .Authentication { refused = .Some(failure) },
+        }
+    }
+    let account = Account { kind: .Anthropic, base_url: base, key: key.clone() }
+    match move (try list_within(account, limits)) {
+        .Ok(models) => if models.len() > 0 { return Detected { account, models } },
+        .Err(failure) => if refused is .None || failure.kind is .Authentication { refused = .Some(failure) },
+    }
+    fail refused ?? Failure.new(.Network, "Nothing there lists models the way OpenAI or Anthropic does.")
+}
+
+/// A tiny-ai-gateway marks its own routes, and describes every provider's model by `format` and by
+/// `upstream`, its name again, under the provider that owns it.
+priv fn is_tiny_gateway(items: std.json.Value) -> bool {
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        let owner = str_at(item, "owned_by")
+        let id = str_at(item, "id")
+        if owner == "tiny-ai-gateway" { return true }
+        if owner != "" && id == str_at(item, "upstream") && id.starts_with("$owner/") && str_at(item, "format") is "openai" | "anthropic" | "gemini" { return true }
+    }
+    false
+}
+
+/// A provider for a form that adds an account, with where it starts from.
+@derive(Eq, Show, std.Json)
+pub struct Template {
+    pub id: str,
+    pub label: str,
+    pub kind: Kind,
+    pub base_url: str,
+    /// It needs no key.
+    pub keyless: bool = false,
+    /// It usually runs on the owner's own network, which `http.Client` refuses unless it is told
+    /// otherwise.
+    pub private: bool = false,
+}
+
+pub fn templates() -> Vec<Template> {
+    [
+        Template { id: "anthropic", label: "Anthropic", kind: .Anthropic, base_url: "https://api.anthropic.com" },
+        Template { id: "openai", label: "OpenAI", kind: .OpenaiResponses, base_url: "https://api.openai.com/v1" },
+        Template { id: "gemini", label: "Gemini", kind: .Gemini, base_url: "https://generativelanguage.googleapis.com/v1beta" },
+        Template { id: "openrouter", label: "OpenRouter", kind: .OpenaiChat, base_url: "https://openrouter.ai/api/v1" },
+        Template { id: "cloudflare-ai-gateway", label: "Cloudflare AI Gateway", kind: .CloudflareAiGateway, base_url: "" },
+        Template { id: "groq", label: "Groq", kind: .OpenaiChat, base_url: "https://api.groq.com/openai/v1" },
+        Template { id: "deepseek", label: "DeepSeek", kind: .OpenaiChat, base_url: "https://api.deepseek.com" },
+        Template { id: "mistral", label: "Mistral", kind: .OpenaiChat, base_url: "https://api.mistral.ai/v1" },
+        Template { id: "together", label: "Together", kind: .OpenaiChat, base_url: "https://api.together.xyz/v1" },
+        Template { id: "zai", label: "z.ai", kind: .OpenaiChat, base_url: "https://api.z.ai/api/paas/v4" },
+        Template { id: "zai-coding", label: "z.ai Coding Plan", kind: .OpenaiChat, base_url: "https://api.z.ai/api/coding/paas/v4" },
+        Template { id: "tiny-ai-gateway", label: "tiny-ai-gateway", kind: .TinyAiGateway, base_url: "http://localhost:8080", keyless: true, private: true },
+        Template { id: "ollama", label: "Ollama", kind: .OpenaiChat, base_url: "http://localhost:11434/v1", keyless: true, private: true },
+    ]
+}

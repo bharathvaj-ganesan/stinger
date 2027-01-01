@@ -1,0 +1,39 @@
+/// Responses that are sent piece by piece, so that none has to fit into memory.
+namespace stinger.http
+
+/// Bodies that a handler started and the server sends piece by piece. The handler answers a
+/// response whose body is `SizedEmpty`, and the server asks for the bytes as the client takes them.
+pub shareable service Streams {
+    /// Gives the body started by the handler that just ran on this thread the name `request`, by
+    /// which the two below find it. Returns whether there is one.
+    fn claim(request: u64) -> bool
+    /// Appends the next bytes. `Done` may come with the last of them.
+    fn pull(request: u64, mut out: std.bytes.Bytes) -> http.PullStep
+    /// The client has it all, or is gone.
+    fn close(request: u64)
+}
+
+/// For an app that sends nothing this way.
+pub layer Streams.None: Streams {
+    fn claim(_request: u64) -> bool { false }
+    fn pull(_request: u64, mut _out: std.bytes.Bytes) -> http.PullStep { .Abort }
+    fn close(_request: u64) {}
+}
+
+/// What a worker hands to the server for the response `res` to the request `request`: a stream if
+/// the handler started one, else the response itself.
+pub fn outcome(move res: http.Response, request: u64) -> http.Outcome needs { Streams } {
+    if !Streams.claim(request) { return .Reply(move res) }
+    if !(res.body is .SizedEmpty(_)) {
+        // Something on the way out replaced the response of the handler.
+        Streams.close(request)
+        return .Reply(move res)
+    }
+    let headers = http.ClientHeaders.new()
+    for line in std.text.split_views(res.headers, "\r\n") {
+        let colon = try std.text.find(line, ":")
+        if colon is .Ok(at) { headers.append(line[..at].clone(), std.text.trim_view(line[at + 1..]).to_owned()) ?? () }
+    }
+    if res.content_type != "" { headers.set("Content-Type", res.content_type) ?? () }
+    .Pull { head: http.ResponseHead { status: res.status, headers }, flight: http.FlightId.new(request) }
+}

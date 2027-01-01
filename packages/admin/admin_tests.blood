@@ -1,0 +1,368 @@
+/// Every behavior of the database runs on SQLite and on PostgreSQL.
+namespace stinger.admin
+
+fn migrations() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "admin", up: schema_1() }] }
+
+@derive(http.Api, stinger.http.Declared)
+service Shop {
+    @http.get(path: "/orders/{id}") @stinger.http.public
+    fn order(id: str) -> str fails { http.Answered }
+}
+/// Fails as the ID says, with a cause that holds the ID.
+layer Shop.Live: Shop needs { stinger.http.Current, stinger.log.Trail, std.Log } {
+    fn order(id: str) -> str fails { http.Answered } {
+        stinger.log.Trail.add("db", "looked for $id", [.Str("token", "hunter2")])
+        if id.starts_with("warn") { std.Log.log(.Warn, "shop", "stock of $id is low, password=hunter2", [.Str("api_key", "hunter2"), .Str("where", "100% of_shelf")]); return "ok" }
+        stinger.http.Current.explain(if id.starts_with("pay") { "payment $id was declined" } else { "order $id is \"$id\" twice, token=hunter2" })
+        fail stinger.http.problem(if id.starts_with("pay") { 502 } else { 500 }, "failed", "")
+    }
+}
+
+@derive(http.Api)
+service Api {
+    @http.mount(path: "/shop")
+    fn shop(mut r: http.At<Shop.Http.Routes>) -> http.Response
+    @http.mount(path: "/admin")
+    fn admin(mut r: http.At<Admin.Http.Routes>) -> http.Response
+}
+layer Api.Live: Api needs { Shop, Admin } {
+    fn shop(mut r: http.At<Shop.Http.Routes>) -> http.Response { Shop.Http.handle(mut r) }
+    fn admin(mut r: http.At<Admin.Http.Routes>) -> http.Response { Admin.Http.handle(mut r) }
+}
+
+fn rules() -> Vec<stinger.http.Rule> {
+    let out = stinger.http.rules("/shop", Shop.Http.contract(), Shop.access())
+    for r in stinger.http.rules("/admin", Admin.Http.contract(), Admin.access()) { out.push(r.clone()) }
+    out
+}
+
+fn callers() -> Vec<(std.Redacted<str>, stinger.http.Caller)> {
+    [(std.Redacted.new("member"), .{ id: "ada" }), (std.Redacted.new("root"), .{ id: "root-id", admin: true })]
+}
+
+/// The database, unless it is switched off. Then it fails as one that is away, and logs as one with
+/// `sql.SlowLog` around it might.
+shareable service Switch { fn turn(off: bool); fn is_off() -> bool }
+layer Switch.Live: Switch {
+    let off: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn turn(to: bool) { off.store(to, .Release) }
+    fn is_off() -> bool { off.load(.Acquire) }
+}
+layer Db.Switched: sql.Db needs { sql.Db, Switch, std.Log } {
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if Switch.is_off() { std.Log.log(.Error, "sql", "no connection"); fail .Connection }
+        sql.Db.run(scope, kind, s, params, stmt_id)?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if Switch.is_off() { std.Log.log(.Error, "sql", "no connection"); fail .Connection }
+        sql.Db.begin(mode)?
+    }
+    ..
+}
+
+layer Extras.Jobs: Extras needs { Extras } {
+    fn entries() -> Vec<Entry> { let all = Extras.entries(); all.push(Entry { key: "jobs.failed", label: "Failed jobs", value: 2, alarm: true }); all }
+    fn checks() -> Vec<Check> { let all = Extras.checks(); all.push(Check { name: "disk", ok: false, detail: "nearly full" }); all }
+}
+
+fn get(path: str, token: str = "root") -> http.Response needs { http.App } { http.call(.Get, path, "Authorization: Bearer $token") }
+fn post(path: str) -> http.Response needs { http.App } { http.call(.Post, path, "Authorization: Bearer root") }
+fn text_of(res: http.Response) -> str { match res.body { .Text(t) => t.clone(), _ => "" } }
+fn read<T: std.Json>(res: http.Response) -> T fails { std.json.Bad } { std.json.decode<T>(text_of(res))? }
+fn code_of(res: http.Response) -> str fails { std.json.Bad } { read<stinger.http.Problem>(res)?.code }
+fn buy(id: str, request: str = "r") -> u16 needs { http.App } { http.call(.Get, "/shop/orders/$id", "X-Request-Id: $request").status }
+fn advance(ms: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms)) }
+fn fail_as(request: str, message: str) needs { std.Log } { std.Log.log(.Error, "shop", message, [.Str("request_id", request)]) }
+fn errors(query: str = "") -> Vec<ErrorGroup> needs { http.App } fails { std.json.Bad } { read<ErrorGroup.List>(get("/admin/errors$query"))?.errors }
+fn logs(query: str = "") -> Vec<LogLine> needs { http.App } fails { std.json.Bad } { read<LogLine.List>(get("/admin/logs$query"))?.lines }
+fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>("SELECT count(*) FROM $table", [])? }
+
+fn empty() needs { sql.Db } fails { sql.Error } {
+    for t in ["admin_errors", "admin_occurrences", "admin_logs", "admin_hours"] { let _ = sql.exec("DELETE FROM $t", [])? }
+}
+
+fn only_administrators() needs { http.App } fails { std.json.Bad } {
+    // Every route the service declares, so that a new one cannot be forgotten here.
+    let routes = [r.clone() for r in rules() if r.path.starts_with("/admin")]
+    assert routes.len() == 8
+    for r in routes {
+        let path = r.path.replace("{id}", "x")
+        assert code_of(http.call(r.method, path))? == "unauthenticated"
+        assert code_of(http.call(r.method, path, "Authorization: Bearer member"))? == "forbidden"
+    }
+}
+
+fn errors_are_grouped_and_kept() needs { http.App, sql.Db, Inbox, std.Log, std.sys.Clock, std.sys.Clock.TestControl } fails { std.json.Bad, sql.Error } {
+    advance(1_000_000_000)
+    for (id, request) in [("17", "r1"), ("4", "r2"), ("018f3c9e-7b1a-7000-8000-abcdefabcdef", "r3")] { assert buy(id, request) == 500; advance(10) }
+    assert buy("pay-1", "r4") == 502
+    assert buy("warn-1", "r5") == 200
+    assert rows("admin_logs")? == 0
+    assert flush()
+
+    let found = errors()?
+    assert found.len() == 2
+    assert found[0].route == "GET /shop/orders/{id}"
+    assert found[0].kind == "stinger.http 502"
+    assert found[1].times == 3
+    assert found[1].first_seen == 1_000_000_000
+    assert found[1].last_seen == 1_000_000_020
+    assert found[1].last_request_id == "r3"
+    assert found[1].state == "open"
+
+    let detail = read<ErrorGroup.Detail>(get("/admin/errors/${found[1].id}"))?
+    assert [o.request_id.clone() for o in detail.occurrences] == ["r3", "r2", "r1"]
+    assert detail.occurrences[1].steps[0].message == "looked for 4"
+    assert detail.occurrences[1].fields.contains(stinger.log.Pair { name: "path", value: "/shop/orders/4" })
+
+    // A second batch goes on where the first ended.
+    advance(10)
+    assert buy("99", "r6") == 500
+    assert flush()
+    assert errors()?[0].times == 4
+    assert code_of(get("/admin/errors/nope"))? == "not_found"
+    assert code_of(get("/admin/errors/%00"))? == "not_found"
+
+    // Nothing that is stored or shown has the secrets in it.
+    for table in ["admin_logs", "admin_occurrences"] { assert sql.scalar<i64>("SELECT count(*) FROM $table WHERE fields LIKE '%hunter2%' OR message LIKE '%hunter2%'", [])? == 0 }
+    assert sql.scalar<i64>("SELECT count(*) FROM admin_occurrences WHERE steps LIKE '%hunter2%'", [])? == 0
+    assert !text_of(get("/admin/errors")).contains("hunter2")
+}
+
+fn errors_are_resolved() needs { http.App, sql.Db, Inbox, std.Log, std.sys.Clock, std.sys.Clock.TestControl } fails { std.json.Bad, sql.Error } {
+    let _ = buy("1")
+    assert flush()
+    let id = errors()?[0].id
+    // One that happened before somebody resolved it, but is written after, is no news.
+    let _ = buy("2")
+    advance(5)
+    let done = read<ErrorGroup>(post("/admin/errors/$id/resolve"))?
+    assert done.state == "resolved"
+    assert done.resolved_by == "root-id"
+    assert flush()
+    assert errors()?.is_empty()
+    let resolved = errors("?state=resolved")?
+    assert resolved.len() == 1
+    assert resolved[0].times == 2
+    // It happens again.
+    advance(5)
+    let _ = buy("3")
+    assert flush()
+    assert errors()?[0].id == id
+    assert errors("?state=resolved")?.is_empty()
+
+    let _ = post("/admin/errors/$id/resolve")
+    assert read<ErrorGroup>(post("/admin/errors/$id/reopen"))?.state == "open"
+    assert http.call(.Delete, "/admin/errors/$id", "Authorization: Bearer root").status == 204
+    assert errors("?state=all")?.is_empty()
+    assert rows("admin_occurrences")? == 0
+    assert code_of(http.call(.Delete, "/admin/errors/$id", "Authorization: Bearer root"))? == "not_found"
+    assert code_of(post("/admin/errors/$id/resolve"))? == "not_found"
+    assert code_of(post("/admin/errors/$id/reopen"))? == "not_found"
+}
+
+fn lists_are_searched_and_paged() needs { http.App, sql.Db, Inbox, std.Log, std.sys.Clock, std.sys.Clock.TestControl } fails { std.json.Bad } {
+    // Letters only, so that each is another error.
+    for i in 0..60u64 {
+        advance(1)
+        fail_as("q$i", "Broken ${"ab".repeat(i + 1)}")
+    }
+    let _ = buy("warn-1", "r-warn")
+    assert flush()
+    let first = read<ErrorGroup.List>(get("/admin/errors"))?
+    let second = read<ErrorGroup.List>(get("/admin/errors?after=${first.next}"))?
+    assert first.errors.len() == 50
+    assert second.errors.len() == 10
+    assert second.next == ""
+    assert first.errors[0].last_request_id == "q59"
+    assert second.errors[9].last_request_id == "q0"
+    assert errors("?q=BROKEN%20abababababab")?.len() == 50
+    assert errors("?q=100%25")?.is_empty()
+
+    let page = read<LogLine.List>(get("/admin/logs"))?
+    assert page.lines.len() == 50
+    assert page.lines[0].level == "warn"
+    assert read<LogLine.List>(get("/admin/logs?after=${page.next}"))?.lines.len() == 11
+    assert logs("?level=warn")?.len() == 1
+    assert logs("?request_id=q7")?[0].message == "Broken ${"ab".repeat(8)}"
+    // `%` and `_` are only characters, and fields are searched too.
+    assert logs("?q=100%25%20OF_shelf")?.len() == 1
+    assert logs("?q=100_")?.is_empty()
+    assert logs("?q=!")?.is_empty()
+    for bad in ["/admin/errors?state=new", "/admin/errors?after=x", "/admin/errors?after=-1-x", "/admin/errors?q=%00", "/admin/logs?level=info", "/admin/logs?q=${"q".repeat(201)}"] {
+        assert code_of(get(bad))? == "validation_failed"
+    }
+}
+
+/// Nothing is lost while there is room, requests go on, and the writer does not feed itself.
+fn a_database_that_is_away() needs { http.App, sql.Db, Inbox, Switch, std.Log, std.sys.Clock } fails { std.json.Bad } {
+    let before = Inbox.dropped()
+    assert buy("1", "r1") == 500
+    Switch.turn(true)
+    assert !flush()
+    assert !flush()
+    assert buy("2", "r2") == 500
+    assert !flush()
+    let shown = read<Overview>(get("/admin/overview"))?
+    assert !shown.healthy
+    assert shown.checks[0] == Check { name: "database", ok: false, detail: "does not answer" }
+    let info = read<SystemInfo>(get("/admin/system"))?
+    assert info.database.size is .None
+    assert info.database.migrations is .None
+    assert code_of(get("/admin/errors"))? == "database_unavailable"
+    Switch.turn(false)
+    assert flush()
+    let found = errors("?q=order")?
+    assert found[0].times == 2
+    assert Inbox.dropped() == before
+}
+
+fn a_burst() needs { http.App, sql.Db, Inbox, std.Log, std.sys.Clock } fails { std.json.Bad, sql.Error } {
+    let before = Inbox.dropped()
+    for i in 0..5000u64 { fail_as("b$i", "order $i failed") }
+    let dropped = Inbox.dropped() - before
+    assert Inbox.len() == ROOM
+    assert dropped == 5000 - ROOM
+    assert flush()
+    let found = errors()?
+    assert found.len() == 1
+    assert found[0].times == ROOM.to_i64()
+    assert found[0].last_request_id == "b${ROOM - 1}"
+    assert read<ErrorGroup.Detail>(get("/admin/errors/${found[0].id}"))?.occurrences.len() == 20
+    assert rows("admin_occurrences")? == 20
+    assert rows("admin_logs")? == ROOM.to_i64()
+    let seen = read<Overview>(get("/admin/overview"))?
+    assert seen.entries.find_index({ e => e.key == "records.dropped" && e.alarm && e.value == Inbox.dropped().to_i64() }) is .Some(_)
+    assert seen.entries.find_index({ e => e.key == "errors.day" && e.value == ROOM.to_i64() }) is .Some(_)
+}
+
+fn large_and_odd_records() needs { http.App, sql.Db, Inbox, std.Log, std.sys.Clock } fails { std.json.Bad } {
+    let many: Vec<std.log.Field> = []
+    for _ in 0..100 { many.push(.Bool("x", true)) }
+    std.Log.log(.Error, "shop", "${"é".repeat(5000)}", many)
+    std.Log.log(.Error, "shop", "nul \0 here", [.Str("na\0me", "va\0lue"), .Float("f", 1.5)])
+    assert flush()
+    assert Inbox.len() == 0
+    let lines = logs()?
+    assert lines.len() == 2
+    assert lines[0].message == "nul  here"
+    assert lines[0].fields == [stinger.log.Pair { name: "name", value: "value" }, stinger.log.Pair { name: "f", value: "1.5" }]
+    assert lines[1].message.len() < 1010
+    assert lines[1].fields.len() == 30
+    // Big records fill the queue before their number does.
+    let before = Inbox.dropped()
+    for _ in 0..ROOM { std.Log.log(.Error, "shop", "${"x".repeat(5000)}", [.Str("a", "y".repeat(5000)), .Str("b", "y".repeat(5000))]) }
+    assert Inbox.len() < ROOM / 2
+    assert Inbox.len() + Inbox.dropped() - before == ROOM
+    assert flush()
+}
+
+fn cleaning_up() needs { http.App, sql.Db, Inbox, std.Log, std.sys.Clock, std.sys.Clock.TestControl } fails { std.json.Bad, sql.Error } {
+    for word in ["old", "kept", "newer", "newest"] {
+        std.Log.log(.Error, "shop", "$word thing")
+        std.Log.log(.Warn, "shop", "$word warning")
+        advance(DAY_MS)
+    }
+    assert flush()
+    let keep = Keep { logs: 5, log_days: 3, errors: 2, error_days: 3 }
+    // The oldest is four days old, and one more of each is over the number.
+    assert cleanup(keep)? == Cleaned { logs: 3, errors: 2 }
+    assert [e.message.clone() for e in errors()?] == ["newest thing", "newer thing"]
+    assert rows("admin_occurrences")? == 2
+    assert [l.message.clone() for l in logs()?] == ["newest warning", "newest thing", "newer warning", "newer thing", "kept warning"]
+    assert rows("admin_hours")? == 2
+    assert cleanup(keep)? == Cleaned { logs: 0, errors: 0 }
+}
+
+fn the_writer_cleans_up_by_itself() needs { sql.Db, Inbox, std.Log, std.sys.Clock } fails { sql.Error } {
+    let keep = Keep { logs: 100, errors: 10 }
+    for i in 0..3000u64 {
+        // Words, so that no two are the same error.
+        let word = "$i".replace("0", "a").replace("1", "b").replace("2", "c").replace("3", "d").replace("4", "e").replace("5", "f").replace("6", "g").replace("7", "h").replace("8", "i").replace("9", "j")
+        std.Log.log(.Error, "shop", "word $word")
+        if i % 500 == 499 { assert flush(keep) }
+    }
+    assert rows("admin_logs")? <= 1100 + BATCH.to_i64()
+    assert rows("admin_errors")? <= 1010 + BATCH.to_i64()
+    assert rows("admin_occurrences")? <= 1010 + BATCH.to_i64()
+}
+
+fn the_system() needs { http.App } fails { std.json.Bad } {
+    let info = read<SystemInfo>(get("/admin/system"))?
+    assert info.name == "shop"
+    assert info.version == "1.2.3"
+    assert info.build == "abc"
+    assert info.memory.is_some() == (std.os.linux())
+    assert info.database.kind == "sqlite" || info.database.kind == "postgres"
+    assert info.database.version != ""
+    if info.database.kind == "postgres" { assert (info.database.size ?? 0i64) > 0 }
+    let status = info.database.migrations
+    assert match status { .Some(s) => s.applied.len() == 1 && s.pending == ["2 later"], .None => false }
+    assert !info.healthy
+    let seen = read<Overview>(get("/admin/overview"))?
+    assert seen.checks == [Check { name: "database", ok: true }, Check { name: "disk", ok: false, detail: "nearly full" }]
+    assert seen.entries[seen.entries.len() - 1].key == "jobs.failed"
+}
+
+const ROOM: u64 = 2000
+
+fn about() -> About {
+    let all = migrations()
+    all.push(sql.Migration { version: 2, name: "later", up: "CREATE TABLE later (id TEXT);" })
+    About { name: "shop", version: "1.2.3", build: "abc", migrations: all }
+}
+
+fn every_behavior() needs { http.App, sql.Db, Inbox, Switch, std.Log, std.sys.Clock, std.sys.Clock.TestControl } fails { std.json.Bad, sql.Error } {
+    only_administrators()?
+    the_system()?
+    errors_are_grouped_and_kept()?
+    empty()?
+    errors_are_resolved()?
+    empty()?
+    lists_are_searched_and_paged()?
+    empty()?
+    a_database_that_is_away()?
+    empty()?
+    a_burst()?
+    empty()?
+    large_and_odd_records()?
+    empty()?
+    cleaning_up()?
+    empty()?
+    the_writer_cleans_up_by_itself()?
+}
+
+@timeout(ms: 120000)
+test "the internal area on sqlite" {
+    provide { std.sys.Host } { provide {
+        std.sys.Clock.Test, std.Log.Null, Inbox.Live(ROOM), Capture, stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact,
+        Switch.Live, sql.sqlite.Memory, stinger.db.TestDb(migrations()), Db.Switched,
+        stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Extras.None, Extras.Jobs,
+        Shop.Live, Admin.Live(about()), Api.Live, Api.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(rules(), .{}), stinger.log.Traced,
+    } { every_behavior()? } }
+}
+
+test "the size of a sqlite database" {
+    // Blood's SQLite does not tell it inside a transaction, which the other tests are in.
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        let d = database_now(migrations())
+        assert (d.size ?? 0i64) > 4096
+        assert match d.migrations { .Some(s) => s.is_current(), .None => false }
+    } }
+}
+
+@tag("postgres")
+@timeout(ms: 120000)
+test "the internal area on postgres" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres")?
+        defer pool.close()
+        provide {
+            std.sys.Clock.Test, std.Log.Null, Inbox.Live(ROOM), Capture, stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact,
+            Switch.Live, sql.pg.Pooled(pool), stinger.db.TestDb(migrations()), Db.Switched,
+            stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Extras.None, Extras.Jobs,
+            Shop.Live, Admin.Live(about()), Api.Live, Api.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(rules(), .{}), stinger.log.Traced,
+        } { every_behavior()? }
+    }
+}

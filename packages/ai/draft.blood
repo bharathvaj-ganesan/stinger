@@ -1,0 +1,153 @@
+/// An answer while it arrives: what the four wire formats have in common.
+namespace stinger.ai
+
+@derive(Copy, Eq)
+priv enum PieceKind { Text, Thinking, Call }
+
+/// A block that may still grow. `text` is a call's arguments.
+priv struct Piece {
+    kind: PieceKind,
+    /// The provider's number for it.
+    slot: u64,
+    text: str = "",
+    signature: str = "",
+    redacted: bool = false,
+    id: str = "",
+    name: str = "",
+    /// Its end came.
+    whole: bool = false,
+}
+
+priv struct Draft {
+    route: Route,
+    pieces: Vec<Piece> = [],
+    stop: Option<Stop> = .None,
+    usage: Usage = Usage {},
+    id: str = "",
+    answered_by: str = "",
+    refused: Option<str> = .None,
+    /// The provider said that nothing follows.
+    ended: bool = false,
+    /// Pieces of the answer that nobody was told of yet.
+    news: Vec<Event> = [],
+}
+
+/// More blocks than any answer has. It keeps a broken provider from filling the memory.
+priv const MAX_PIECES: u64 = 10_000
+
+fn Draft.open(mut d: Draft, move piece: Piece) -> u64 fails { Miss } {
+    if d.pieces.len() >= MAX_PIECES { fail miss(.Network, "The answer has too many parts.") }
+    d.pieces.push(piece)
+    d.pieces.len() - 1
+}
+
+/// The newest piece with the provider's number.
+fn Draft.at(d: Draft, kind: PieceKind, slot: u64) -> Option<u64> {
+    let i = d.pieces.len()
+    while i > 0 {
+        i -= 1
+        if d.pieces[i].slot == slot && d.pieces[i].kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+/// The last piece when it is of this kind, or a new one: for the formats that do not number text.
+fn Draft.going_on(mut d: Draft, kind: PieceKind) -> u64 fails { Miss } {
+    let n = d.pieces.len()
+    if n > 0 && d.pieces[n - 1].kind == kind { return n - 1 }
+    d.open(Piece { kind, slot: n })?
+}
+
+fn Draft.grow(mut d: Draft, i: u64, delta: str) {
+    if delta == "" { return }
+    d.pieces[i].text.push(delta)
+    match d.pieces[i].kind {
+        .Text => d.news.push(.Text { delta: delta.clone() }),
+        .Thinking => d.news.push(.Thinking { delta: delta.clone() }),
+        .Call => (),
+    }
+}
+
+/// Marks a piece as whole. A call is told of once it is.
+fn Draft.close(mut d: Draft, i: u64) {
+    if d.pieces[i].whole { return }
+    d.pieces[i].whole = true
+    if d.pieces[i].kind is .Call { d.news.push(.Call { call: call_of(d.pieces[i]) }) }
+}
+
+priv fn call_of(piece: Piece) -> ToolCall {
+    let arguments = if piece.text.trim() == "" { "{}" } else { piece.text.clone() }
+    ToolCall { id: piece.id.clone(), name: piece.name.clone(), arguments, signature: piece.signature.clone() }
+}
+
+/// What the stream amounts to once it is over, or why it is no answer.
+fn Draft.finish(d: Draft) -> Reply fails { Miss } {
+    if d.refused is .Some(why) { fail miss(.Refused, if why == "" { "The model would not answer." } else { why.clone() }) }
+    let .Some(stop) = d.stop else { fail miss(.Network, "The answer broke off.") }
+    let blocks: Vec<Block> = []
+    let calls = false
+    for piece in d.pieces {
+        match piece.kind {
+            .Text => if piece.text != "" || piece.signature != "" { blocks.push(.Text { text: piece.text.clone(), signature: piece.signature.clone() }) },
+            .Thinking => if piece.text != "" || piece.signature != "" { blocks.push(.Thinking { text: piece.text.clone(), signature: piece.signature.clone(), redacted: piece.redacted }) },
+            .Call => {
+                if !piece.whole && stop is .Cancelled { continue }
+                if !piece.whole && !(stop is .Length) { fail miss(.Network, "The answer broke off in a call.") }
+                calls = true
+                blocks.push(.Call { call: call_of(piece) })
+            },
+        }
+    }
+    // Not every provider tells an answer with calls from one without.
+    if calls && stop is .End { stop = .Tools }
+    Reply { blocks, stop, usage: d.usage, api: d.route.api, model: d.route.id.clone(), answered_by: d.answered_by.clone(), id: d.id.clone() }
+}
+
+/// One event of the stream, in the format of the draft's API.
+fn Draft.take(mut d: Draft, event: http.SseEvent) fails { Miss } {
+    if event.data.trim() == "[DONE]" { d.ended = true; return }
+    let value = std.json.Value.parse(event.data) catch { _ => fail miss(.Network, "The provider sent an event that is not JSON.") }
+    match d.route.api {
+        .AnthropicMessages => take_anthropic(mut d, value)?,
+        .OpenaiChat => take_chat(mut d, value)?,
+        .OpenaiResponses => take_responses(mut d, value)?,
+        .Gemini => take_gemini(mut d, value)?,
+    }
+}
+
+/// What a request is written from, besides the request.
+priv struct Ask {
+    route: Route,
+    facts: Facts,
+    host: str,
+    /// Whether a PDF has a place in the request.
+    documents: bool = true,
+    /// Leave out the thoughts of earlier turns: the endpoint does not take them.
+    no_thoughts: bool = false,
+}
+
+priv fn body_of(ask: Ask, req: Request) -> std.json.Value {
+    match ask.route.api {
+        .AnthropicMessages => anthropic_body(ask, req),
+        .OpenaiChat => chat_body(ask, req),
+        .OpenaiResponses => responses_body(ask, req),
+        .Gemini => gemini_body(ask, req),
+    }
+}
+
+/// Whether the same model wrote a turn, so that its signatures mean something to it.
+fn Ask.wrote(ask: Ask, api: Api, model: str) -> bool { api == ask.route.api && model == ask.route.id }
+
+priv fn text_of(parts: Vec<Part>) -> str { std.text.join([text.clone() for part in parts if part is .Text { text } && text != ""], "\n") }
+
+priv fn has_files(parts: Vec<Part>) -> bool {
+    for part in parts { if part is .File { .. } { return true } }
+    false
+}
+
+priv fn is_image(media_type: str) -> bool { media_type.starts_with("image/") }
+
+/// What a tool with nothing to say answers: no provider takes an empty result.
+priv const NO_OUTPUT: str = "(no output)"
+
+priv fn data_url(media_type: str, data: str) -> std.json.Value { text("data:$media_type;base64,$data") }

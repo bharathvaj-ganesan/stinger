@@ -1,0 +1,141 @@
+/// Structured output, fallbacks and the script, which needs no HTTP.
+namespace stinger.ai
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+struct Person {
+    name: str,
+    age: u32,
+    /// What they do for a living, if the text says so.
+    job: Option<str>,
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+enum Either { A { x: u64 }, B { y: u64 } }
+
+fn about() -> Request { Request.ask("John Doe is 30.") }
+fn john() -> Person { Person { name: "John", age: 30, job: .None } }
+fn says(words: str) -> Answered { .Text { text: words.clone() } }
+fn calls(arguments: str) -> Answered { .Call { name: "extract_data", arguments: arguments.clone() } }
+
+test "an object comes back through a tool, or as JSON in a text" {
+    let forms: Vec<Answered> = [
+        Answered.object(john()),
+        calls("{\"name\":\"John\",\"age\":30,\"extra\":[1]}"),
+        says("{\"name\":\"John\",\"age\":30}"),
+        says("Here you are:\n```json\n{\"name\":\"John\",\"age\":30,\"job\":null}\n```\nAnything else?"),
+        says("Sure: {\"name\":\"Jo\\u0068n\",\"age\":30} {not json}"),
+    ]
+    for form in forms {
+        provide { Models.Scripted([form.clone()]) } { assert object<Person>(claude(), about())? == john() }
+    }
+    provide { Models.Scripted([Answered.object(john())]) } {
+        let _ = object<Person>(claude(), Request { system: "Read carefully.", ..about() }, name: "person of/interest", description: "Who it is")?
+        let asked = Script.sent()[0].request
+        assert asked.tools.len() == 1 && asked.tools[0].name == "person_of_interest" && asked.tools[0].description == "Who it is"
+        assert asked.tools[0].schema.encode().contains("What they do for a living")
+        assert asked.system.starts_with("Read carefully.\n\nAlways use the \"person_of_interest\" tool")
+    }
+}
+
+test "a tool is forced only where the model allows it" {
+    assert can_force(claude(), about()) && can_force(chat(), about()) && can_force(gemini(), about())
+    assert !can_force(chat(), Request { effort: .Some(.Low), ..about() })
+    // These always think, or may.
+    assert !can_force(Model.new(Account { kind: .Anthropic }, "claude-opus-5-5"), about())
+    assert !can_force(Model.new(Account { kind: .Anthropic }, "claude-next-9"), about())
+    assert !can_force(on_chat("https://openrouter.ai/api/v1", "anthropic/claude-opus-5.5"), about())
+    for id in ["glm-5.3", "deepseek-v4", "Qwen/Qwen4", "kimi-k3", "minimax-m3", "mimo-v2"] { assert !can_force(on_chat("https://x.test", id), about()) }
+}
+
+test "an answer that does not fit goes back once with what is wrong" {
+    provide { Models.Scripted([calls("{\"name\":\"John\",\"age\":\"thirty\"}"), Answered.object(john())]) } {
+        assert object<Person>(claude(), about())? == john()
+        let second = Script.sent()[1].request.messages
+        assert second.len() == 3 && second[1] is .Assistant { .. }
+        let .Tools { results } = second[2] else { assert false; return }
+        let said = text_of(results[0].parts)
+        assert results[0].is_error && results[0].call_id == "call_1" && said.contains("age") && said.contains("Answer again")
+    }
+    provide { Models.Scripted([says("I would rather not."), Answered.object(john())]) } {
+        assert object<Person>(claude(), about())? == john()
+        assert Script.sent()[1].request.messages[2] is .User { .. }
+    }
+    provide { Models.Scripted([calls("{}"), calls("{}"), calls("{}")]) } {
+        let .Err(failure) = try object<Person>(claude(), about()) else { assert false; return }
+        assert failure.kind == .InvalidOutput && failure.model == "claude-haiku-4-5" && failure.reason.contains("name")
+        assert Script.sent().len() == 2
+        assert (try object<Person>(claude(), about(), repairs: 0)) is .Err(_) && Script.sent().len() == 3
+    }
+    // One that was cut off is not asked for again.
+    let cut: Answered = .Reply { reply: Reply { blocks: [.Text { text: "{\"name\":\"Jo" }], stop: .Length, usage: Usage {}, api: .AnthropicMessages, model: "claude-haiku-4-5" } }
+    provide { Models.Scripted([cut]) } {
+        assert (try object<Person>(claude(), about())) is .Err(f) && f.kind == .InvalidOutput && f.reason.contains("max_tokens")
+    }
+}
+
+test "only a struct can be asked for" {
+    provide { Models.Scripted([]) } {
+        assert (try object<Either>(claude(), about())) is .Err(f) && f.kind == .Rejected
+        assert (try object<Vec<str>>(claude(), about())) is .Err(_)
+        assert Script.sent().len() == 0
+    }
+}
+
+fn fails_with(kind: FailureKind) -> Answered { .Failure { failure: Failure.new(kind, "no") } }
+
+test "a fallback is asked when the provider failed, and not when the request did" {
+    let backup = Model.new(Account { kind: .OpenaiChat, id: "b" }, "gpt-5.5")
+    for kind in [FailureKind.Billing, .Authentication, .UnknownModel, .RateLimited, .Overloaded, .Network, .TimedOut, .Unreadable] {
+        provide { Models.Scripted([fails_with(kind), says("Hi")]) } {
+            // The same model twice is asked once.
+            let answer = with_fallback([claude(), claude(), backup.clone()], |model| try complete(model, "Hello"))?
+            assert answer.output == "Hi" && answer.index == 2
+            assert answer.failures.len() == 1 && answer.failures[0].kind == kind && answer.failures[0].model == "claude-haiku-4-5"
+        }
+    }
+    for kind in [FailureKind.Rejected, .TooLong, .Refused, .InvalidOutput, .Cancelled] {
+        provide { Models.Scripted([fails_with(kind), says("Hi")]) } {
+            let .Err(failed) = try with_fallback([claude(), backup.clone()], |model| try complete(model, "Hello")) else { assert false; return }
+            assert failed.failures.len() == 1 && Script.sent().len() == 1
+        }
+    }
+    // After a fallback, everything moves on, except a cancellation.
+    provide { Models.Scripted([fails_with(.RateLimited), fails_with(.Rejected), says("Hi")]) } {
+        assert with_fallback([claude(), chat(), backup.clone()], |model| try complete(model, "Hello"))?.index == 2
+    }
+    provide { Models.Scripted([fails_with(.RateLimited), fails_with(.Cancelled), says("Hi")]) } {
+        let .Err(failed) = try with_fallback([claude(), chat(), backup.clone()], |model| try complete(model, "Hello")) else { assert false; return }
+        assert "$failed" == "Every AI model failed. claude-haiku-4-5: rate limited (no); gpt-5.5: cancelled (no)"
+    }
+    provide { Models.Scripted([]) } {
+        assert (try with_fallback([], |model| try complete(model, "Hello"))) is .Err(f) && f.failures.len() == 0
+    }
+}
+
+test "the script streams, remembers and runs out" {
+    provide { Models.Scripted([says("one two  three"), says("one two")]) } {
+        let pieces: Vec<str> = []
+        let told = stream(claude(), about(), |event| { if event is .Text { delta } { pieces.push(delta.clone()) }; true })?
+        assert pieces == ["one ", "two ", " ", "three"] && told.stop == .End && told.text() == "one two  three"
+        assert stream(claude(), about(), |_| false)?.stop == .Cancelled
+        assert (try complete(claude(), "More?")) is .Err(f) && f.reason == "The script has no answer left."
+        Script.add(says("There."))
+        assert complete(claude(), "More?")? == "There."
+        assert Script.sent().len() == 4 && Script.sent()[3].request.messages == [user("More?")]
+        // A file the real model would not read is not read here either.
+        let csv = Request { messages: [.User { parts: [Part.file("text/csv", "a,b")] }] }
+        assert (try reply(claude(), csv)) is .Err(f) && f.kind == .Unreadable
+    }
+    provide { Models.Scripted([.Vectors { vectors: [[1.0, 2.0]] }, .Vectors { vectors: [] }, says("x")]) } {
+        assert embed(Account { kind: .OpenaiChat }, ["a"])? == [[1.0, 2.0]]
+        assert (try embed(Account { kind: .OpenaiChat }, ["a"])) is .Err(_)
+        assert (try embed(Account { kind: .OpenaiChat }, ["a"])) is .Err(_)
+    }
+}
+
+test "parts from data URLs" {
+    assert Part.from_data_url("data:image/png;base64,aW1n")? == Part.file("image/png", "img")
+    for bad in ["", "data:;base64,aW1n", "https://x.test/a.png", "data:image/png,abc", "data:image/png;base64,a b", "xdata:image/png;base64,aW1n"] {
+        assert (try Part.from_data_url(bad)) is .Err(_)
+    }
+}

@@ -1,0 +1,62 @@
+/// Asking models in order until one answers.
+/// What may fall back is adapted from Groot's `packages/ai` by Ashik Nesin (MIT).
+namespace stinger.ai
+
+pub struct Answer<T> {
+    pub output: T,
+    /// Which of the models answered, as its place in the list.
+    pub index: u64,
+    /// Why those before it did not. Log them: some last until the owner acts, see
+    /// `FailureKind.needs_owner`.
+    pub failures: Vec<Failure>,
+}
+
+/// No model answered.
+@derive(Eq)
+pub struct ModelsFailed { pub failures: Vec<Failure> }
+
+impl std.Show for ModelsFailed {
+    fn show(x: Self, mut s: str) {
+        s.push(if x.failures.len() == 1 { "The AI model failed. " } else { "Every AI model failed. " })
+        s.push(std.text.join(["$failure" for failure in x.failures], "; "))
+    }
+}
+
+/// Asks each model in turn, on whatever accounts, until one answers:
+///
+///     stinger.ai.with_fallback([claude, backup], |model| try stinger.ai.object<Person>(model, request))?
+///
+/// The next one is asked when the provider failed: no credits, a refused key, an unknown model, a
+/// rate limit, an outage, no connection, or a file the model cannot read. A request that is wrong in
+/// itself, a refusal or an unusable answer ends it at the first model, since another provider would
+/// not mend that. Once a fallback has been asked, every failure moves on. A cancellation always ends
+/// it.
+///
+/// Make a model's own input inside the callback, such as a PDF's text for one that reads text, and
+/// answer `Failure.new(.Unreadable, ..)` there when that cannot be done. Do not hand a stream on from
+/// it: what a model wrote before it failed cannot be taken back.
+pub fn with_fallback<T>(models: [Model], ask: |Model| -> Result<T, Failure>) -> Answer<T> fails { ModelsFailed } {
+    let failures: Vec<Failure> = []
+    for i in 0..models.len() {
+        if seen_before(models, i) { continue }
+        match move ask(models[i]) {
+            .Ok(output) => return Answer { output, index: i, failures },
+            .Err(failure) => {
+                let model = if failure.model == "" { models[i].id.clone() } else { failure.model.clone() }
+                let kind = failure.kind
+                failures.push(Failure { model, ..failure })
+                if kind is .Cancelled || (failures.len() == 1 && kind is .Rejected | .TooLong | .Refused | .InvalidOutput) { break }
+            },
+        }
+    }
+    fail ModelsFailed { failures }
+}
+
+priv fn seen_before(models: [Model], i: u64) -> bool {
+    for j in 0..i {
+        if models[j].id == models[i].id && same_account(models[j].account, models[i].account) { return true }
+    }
+    false
+}
+
+priv fn same_account(a: Account, b: Account) -> bool { a.id == b.id && a.kind == b.kind && a.base_url == b.base_url }

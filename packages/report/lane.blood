@@ -1,0 +1,240 @@
+/// The way of records out of the process: a bounded queue that never holds up whoever fills it, and
+/// a worker that empties it at the pace of the other side.
+namespace stinger.report
+
+priv enum Item { Record { record: std.log.Record }, Note { note: Note } }
+
+/// More text than this waits in no queue, however few the records are.
+priv const MAX_BYTES: u64 = 16_777_216
+
+/// One queue and its counts. Linear: `close_lane` releases it.
+priv struct Lane { name: str, queue: std.sync.Channel<Item>, counts: std.sync.Shared<std.sync.Mutex<Counts>> }
+
+@derive(Copy)
+priv struct Counts {
+    /// Text in the queue.
+    bytes: u64 = 0,
+    sent: u64 = 0,
+    dropped: u64 = 0,
+    /// Items the worker is sending now.
+    in_hand: u64 = 0,
+    /// When to give up, on the monotonic clock. 0 while the app runs.
+    until: u64 = 0,
+}
+
+priv fn open_lane(name: str, most: u64) -> Lane {
+    Lane { name: name.clone(), queue: std.sync.Channel.new<Item>(most), counts: std.sync.Shared.new_mutex<Counts>(Counts {}) }
+}
+
+priv fn close_lane(move lane: Lane) {
+    let Lane { queue, counts, .. } = move lane
+    if !queue.is_closed() { queue.close() }
+    let _ = std.sync.Channel.into_vec<Item>(move queue)
+    std.sync.Shared.release_mutex<Counts>(move counts)
+}
+
+priv fn counts_of(lane: Lane) -> Counts { std.sync.Shared.with_mutex<Counts, Counts>(lane.counts) { mut c => c } }
+
+priv fn count(lane: Lane, f: |mut Counts| -> ()) { std.sync.Shared.with_mutex<Counts, ()>(lane.counts) { mut c => f(mut c) } }
+
+/// Queues an item, or counts it as dropped. Never waits.
+priv fn offer(lane: Lane, move item: Item) {
+    let size = size_of(item)
+    let fits = false
+    count(lane, { mut c => fits = c.bytes + size <= MAX_BYTES; if fits { c.bytes += size } else { c.dropped += 1 } })
+    if fits && (lane.queue.try_send(move item)).is_err() { count(lane, { mut c => c.bytes -= size; c.dropped += 1 }) }
+}
+
+priv fn size_of(item: Item) -> u64 {
+    match item {
+        .Record { record } => {
+            let n = 64 + record.msg.len() + record.target.len()
+            for f in record.fields { n += 32 + f.key.len() + (if f.value is .Str(s) { s.len() } else { 0 }) }
+            n
+        },
+        .Note { note } => 64 + note.title.len() + note.message.len() + note.url.len() + note.url_title.len(),
+    }
+}
+
+/// How a worker goes about its lane.
+@derive(Copy)
+priv struct Pace {
+    /// Most items in one request.
+    batch: u64 = 1,
+    /// How long to wait for a batch to fill up.
+    gather_ms: u64 = 0,
+    /// How often one request is tried. 0 is for ever.
+    attempts: u64 = 0,
+    timeout_ms: u64 = 10_000,
+}
+
+/// What came of a request.
+@derive(Eq, Show)
+priv enum Outcome {
+    /// Accepted, except for so many items. `pause_ms` is how long to send nothing.
+    Sent { refused: u64, pause_ms: u64 },
+    /// It will never be accepted.
+    Gone { why: str },
+    /// It may be later: after this long, when the other side says so.
+    Later { after_ms: Option<u64>, why: str },
+}
+
+/// The longest wait between two attempts.
+priv const MAX_WAIT_MS: u64 = 60_000
+
+/// What a lane leads to.
+priv enum Place { Logs { to: Otlp }, Errors { to: Sentry }, Notes { to: Pushover } }
+
+priv fn pace_of(place: Place) -> Pace {
+    match place {
+        .Logs { to } => Pace { batch: 512, gather_ms: 2_000, timeout_ms: to.timeout_ms },
+        .Errors { .. } => Pace {},
+        // A phone needs no old news.
+        .Notes { .. } => Pace { attempts: 3 },
+    }
+}
+
+priv fn request_to(place: Place, batch: Vec<Item>) -> http.ClientRequest needs { std.sys.Random, std.sys.Clock } {
+    match place { .Logs { to } => logs_request(to, batch), .Errors { to } => sentry_request(to, batch, event_id()), .Notes { to } => note_request(to, batch) }
+}
+
+priv fn outcome_at(place: Place, response: http.ClientResponse) -> Outcome {
+    match place { .Logs { to } => logs_outcome(to.protocol, response), .Errors { .. } => sentry_outcome(response), .Notes { .. } => .Sent { refused: 0, pause_ms: 0 } }
+}
+
+/// Empties the lane until it is closed and empty, or its time is up. A request that fails is kept and
+/// tried again after a wait that doubles from one second to sixty. Meanwhile the queue fills up, and
+/// then new records are dropped and counted. Once the app stops, the first failure is the last.
+///
+/// It logs with the `std.Log` it was given, which must not lead back into the lane.
+priv fn work(lane: Lane, place: Place) needs { http.Client, std.sys.Clock, std.sys.Random, std.Log } {
+    let failures: u64 = 0
+    while send_batch(lane, place, pace_of(place), mut failures) { }
+}
+
+/// Sends the next batch, or gives it up. False when nothing will follow. `failures` counts those in a
+/// row.
+priv fn send_batch(lane: Lane, place: Place, pace: Pace, mut failures: u64) -> bool needs { http.Client, std.sys.Clock, std.sys.Random, std.Log } {
+    let batch = gather(lane, pace)
+    let n = batch.len()
+    if n == 0 { return false }
+    count(lane, { mut c => c.in_hand = n })
+    let request = request_to(place, batch)
+    let tried: u64 = 0
+    loop {
+        let closing = lane.queue.is_closed()
+        let outcome: Outcome = match time_left(lane, pace.timeout_ms) {
+            .Some(ms) => post(place, request.clone().with_timeout(http.ClientTimeout { connect_ms: std.num.min(ms, 5_000), headers_ms: ms, idle_ms: ms, total_ms: ms })),
+            .None => .Gone { why: "the app stopped" },
+        }
+        tried += 1
+        match outcome {
+            .Sent { refused, pause_ms } => {
+                let lost = std.num.min(refused, n)
+                count(lane, { mut c => c.sent += n - lost; c.dropped += lost; c.in_hand = 0 })
+                if failures > 0 { tell(lane, .Info, "sending again", "") }
+                failures = 0
+                rest(lane, pause_ms)
+                return true
+            },
+            .Gone { why } => {
+                settle(lane, false)
+                if failures == 0 { tell(lane, .Warn, "not accepted", why) }
+                failures += 1
+                return true
+            },
+            .Later { after_ms, why } => {
+                if failures == 0 { tell(lane, .Warn, "not reached", why) }
+                failures += 1
+                if closing { settle(lane); return false }
+                if tried == pace.attempts { settle(lane, false); return true }
+                rest(lane, std.num.min(after_ms ?? (1000u64 << std.num.min(failures - 1, 6)), MAX_WAIT_MS))
+            },
+        }
+    }
+}
+
+/// Milliseconds a request may take, or None when the app waits no longer.
+priv fn time_left(lane: Lane, most_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    let until = counts_of(lane).until
+    if until == 0 { return .Some(most_ms) }
+    let left = until.saturating_sub(std.sys.Clock.now()) / 1_000_000
+    if left == 0 { .None } else { .Some(std.num.min(left, most_ms)) }
+}
+
+/// Waits for the first item and then a little for others. Empty once the lane is closed and empty.
+priv fn gather(lane: Lane, pace: Pace) -> Vec<Item> needs { std.sys.Clock } {
+    let out: Vec<Item> = []
+    let first = lane.queue.recv() catch { std.sync.ChannelClosed {} => return out }
+    take(lane, mut out, move first)
+    let until = std.sys.Clock.now().saturating_add(pace.gather_ms * 1_000_000)
+    while out.len() < pace.batch {
+        // What is there already is taken at once.
+        match lane.queue.try_recv() { .Ok(item) => { take(lane, mut out, move item); continue }, .Err(_) => () }
+        let now = std.sys.Clock.now()
+        if now >= until || lane.queue.is_closed() { break }
+        match lane.queue.recv_timeout(until - now) { .Ok(item) => take(lane, mut out, move item), .Err(_) => break }
+    }
+    out
+}
+
+priv fn take(lane: Lane, mut out: Vec<Item>, move item: Item) {
+    let size = size_of(item)
+    count(lane, { mut c => c.bytes -= size })
+    out.push(item)
+}
+
+/// Counts what the worker holds as lost, and with `all` what is still in the queue.
+priv fn settle(lane: Lane, all: bool = true) {
+    let left: u64 = 0
+    while all && lane.queue.try_recv() is .Ok(_) { left += 1 }
+    count(lane, { mut c => c.dropped += c.in_hand + left; c.in_hand = 0; if all { c.bytes = 0 } })
+}
+
+/// Waits, but not once the app stops.
+priv fn rest(lane: Lane, ms: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now().saturating_add(ms * 1_000_000)
+    while !lane.queue.is_closed() && !std.tasks.scope_cancelled() && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - std.sys.Clock.now(), 50_000_000)))
+    }
+}
+
+/// One line when it stops working and one when it works again, not one for every failure.
+priv fn tell(lane: Lane, level: std.log.Level, what: str, why: str) needs { std.Log } {
+    std.Log.log(level, "stinger.report", "${lane.name}: $what", [.Str("why", why), .Uint("dropped", counts_of(lane).dropped)])
+}
+
+priv fn post(place: Place, request: http.ClientRequest) -> Outcome needs { http.Client, std.sys.Clock } {
+    let response = http.Client.execute(request.clone().with_max_response_bytes(65_536)) catch { error => return of_error(error) }
+    if response.is_ok() { return outcome_at(place, response) }
+    let why = "HTTP ${response.status}"
+    if response.status == 408 || response.status == 429 || response.status >= 500 {
+        .Later { after_ms: retry_after_ms(response.headers, std.sys.Clock.wall()), why }
+    } else { .Gone { why } }
+}
+
+/// Nothing here repeats an address or a header, which may hold a secret.
+priv fn of_error(error: http.ClientError) -> Outcome {
+    let .Request { kind, .. } = error else { return .Gone { why: "the answer is not what it should be" } }
+    match kind {
+        .InvalidUrl { .. } => .Gone { why: "the address is not a URL" },
+        .InvalidHeader { .. } => .Gone { why: "a header is not allowed" },
+        .Insecure => .Gone { why: "plain HTTP is not allowed" },
+        .PrivateAddress { .. } => .Gone { why: "private addresses are not allowed" },
+        .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => .Gone { why: "it redirects elsewhere" },
+        .Tls { .. } => .Later { after_ms: .None, why: "TLS failed" },
+        .Connect { .. } => .Later { after_ms: .None, why: "no connection" },
+        .Dns { .. } => .Later { after_ms: .None, why: "the name was not found" },
+        .Timeout { .. } => .Later { after_ms: .None, why: "no answer in time" },
+        .Cancelled => .Later { after_ms: .None, why: "cancelled" },
+        .Transport { .. } | .BodyRead { .. } => .Later { after_ms: .None, why: "the connection broke" },
+    }
+}
+
+priv fn retry_after_ms(headers: http.ClientHeaders, wall: std.time.Timestamp) -> Option<u64> {
+    let text = headers.get("retry-after")?
+    let given: Option<u64> = try std.num.parse_u64(text)
+    if given is .Some(seconds) { return .Some(seconds.saturating_mul(1000)) }
+    let at = http.parse_date_at(text, wall)?
+    .Some(if at.ns > wall.ns { ((at.ns - wall.ns) / 1_000_000).to_u64() } else { 0 })
+}

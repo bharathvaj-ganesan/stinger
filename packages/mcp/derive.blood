@@ -1,0 +1,124 @@
+/// The deriver behind [[Tools]]. It writes calls of the functions in `stinger.mcp.internal`.
+namespace stinger.mcp
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// The arguments of `@stinger.mcp.tool(...)`.
+priv struct Mark { description: str, read_only: bool, idempotent: bool, admin: bool }
+
+priv fn read_mark(op: std.meta.OpSig, tool: std.meta.Def) -> Mark fails { std.meta.Refused } {
+    let found: Option<Mark> = .None
+    for a in op.attrs {
+        if a.by.id != tool.id { continue }
+        if found is .Some(_) { fail refused(op.sig.name, "an operation is marked once") }
+        for arg in a.args {
+            if !(arg.key == "description" || arg.key == "read_only" || arg.key == "idempotent" || arg.key == "admin") {
+                fail refused(op.sig.name, "`@stinger.mcp.tool` takes `description`, `read_only`, `idempotent` and `admin`, not `${arg.key}`")
+            }
+        }
+        found = .Some(Mark {
+            description: std.meta.attr_str(a.args, "description", op.doc.trim())?,
+            read_only: std.meta.attr_bool(a.args, "read_only")?,
+            idempotent: std.meta.attr_bool(a.args, "idempotent")?,
+            admin: std.meta.attr_bool(a.args, "admin")?,
+        })
+    }
+    let .Some(mark) = found else { fail refused(op.sig.name, "mark it with `@stinger.mcp.tool`") }
+    if mark.description == "" { fail refused(op.sig.name, "a tool needs a description or a doc comment, which the model reads") }
+    mark
+}
+
+priv fn call(mut b: std.meta.Builder, f: std.meta.Def, types: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call { callee: f, type_args: types.clone(), has_member: false, member: "", args: args.clone() })
+}
+
+priv fn call_op(mut b: std.meta.Builder, service: std.meta.Def, op: str, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call { callee: service, type_args: [], has_member: true, member: op.clone(), args: args.clone() })
+}
+
+priv fn moved(value: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Move, value } }
+
+@budget(max_steps: 4000000)
+pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else { fail refused("", "only a service can have tools") }
+    let mark = std.meta.declared_use(s, "stinger.mcp.tool")?
+    let toolbox = std.meta.declared_use(s, "stinger.mcp.Toolbox")?
+    let answered = std.meta.declared_use(s, "http.Answered")?
+    let none = std.meta.declared_use(s, "stinger.mcp.internal.Params.none")?
+    let hints = std.meta.declared_use(s, "stinger.mcp.internal.Hints")?
+    let param = std.meta.declared_use(s, "stinger.mcp.internal.param")?
+    let add = std.meta.declared_use(s, "stinger.mcp.internal.add")?
+    let add_silent = std.meta.declared_use(s, "stinger.mcp.internal.add_silent")?
+    let argument = std.meta.declared_use(s, "stinger.mcp.internal.argument")?
+    let answer = std.meta.declared_use(s, "stinger.mcp.internal.answer")?
+    let done = std.meta.declared_use(s, "stinger.mcp.internal.done")?
+    let b = std.meta.builder(s)
+
+    // fn list(): the tools before these, then each of these.
+    let list = call_op(mut b, toolbox, "list", [])
+    // fn call(name, arguments): the operation of that name, else whatever was there before.
+    let name = std.meta.param(mut b, 0)
+    let given = std.meta.param(mut b, 1)
+    let passed = call_op(mut b, toolbox, "call", [std.meta.read_arg(name), std.meta.read_arg(given)])
+    let other = std.meta.push_expr(mut b, .Propagate { value: passed })
+    let arms: Vec<std.meta.MatchArm> = []
+
+    for op in ops {
+        let m = read_mark(op, mark)?
+        for e in op.sig.fails {
+            if e.id != answered.id { fail refused(op.sig.name, "a tool fails only with `http.Answered`, as from `stinger.http.problem`") }
+        }
+        let silent = std.meta.ty_node(s, op.sig.return_type) is .Unit
+
+        let params = call(mut b, none, [], [])
+        let args: Vec<std.meta.CallArg> = []
+        for p in op.sig.params {
+            if std.meta.is_inout(p.convention) { fail refused(op.sig.name, "a tool cannot take `mut ${p.name}`") }
+            let key = std.meta.str_lit(mut b, p.name)
+            let optional = std.meta.instance_item(s, p.ty, "std.Option")
+            let required = std.meta.bool_lit(mut b, optional is .None)
+            params = call(mut b, param, [p.ty], [moved(params), std.meta.read_arg(key), std.meta.read_arg(required)])
+            let source = std.meta.param(mut b, 1)
+            let key_again = std.meta.str_lit(mut b, p.name)
+            let needed = std.meta.bool_lit(mut b, optional is .None)
+            let read = call(mut b, argument, [p.ty], [std.meta.read_arg(source), std.meta.read_arg(key_again), std.meta.read_arg(needed)])
+            args.push(std.meta.CallArg { convention: p.convention, value: std.meta.push_expr(mut b, .Propagate { value: read }) })
+        }
+        let flags: Vec<std.meta.FieldInit> = [
+            std.meta.FieldInit { name: "read_only", value: std.meta.bool_lit(mut b, m.read_only) },
+            std.meta.FieldInit { name: "idempotent", value: std.meta.bool_lit(mut b, m.idempotent) },
+            std.meta.FieldInit { name: "admin", value: std.meta.bool_lit(mut b, m.admin) },
+        ]
+        let flag_values = std.meta.push_expr(mut b, .StructInit { ty: hints, type_args: [], fields: flags })
+        let words: Vec<std.meta.CallArg> = [
+            moved(list),
+            std.meta.read_arg(std.meta.str_lit(mut b, op.sig.name)), std.meta.read_arg(std.meta.str_lit(mut b, m.description)),
+            std.meta.read_arg(flag_values), moved(params),
+        ]
+        list = if silent { call(mut b, add_silent, [], words) } else { call(mut b, add, [op.sig.return_type], words) }
+
+        let ran = call_op(mut b, s.target, op.sig.name, args)
+        if !op.sig.fails.is_empty() { ran = std.meta.push_expr(mut b, .Propagate { value: ran }) }
+        let body = if silent {
+            let said = call(mut b, done, [], [])
+            std.meta.block_tail(mut b, [ran], said)
+        } else { call(mut b, answer, [op.sig.return_type], [moved(ran)]) }
+        let pattern = std.meta.str_pat(mut b, op.sig.name)
+        arms.push(std.meta.arm(mut b, pattern, body))
+    }
+    let any = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, any, other))
+    let chosen = std.meta.param(mut b, 0)
+    let dispatch = std.meta.match_expr(mut b, chosen, arms)
+
+    let toolbox_ty = std.meta.named_ty(mut b, toolbox)
+    let target_ty = std.meta.named_ty(mut b, s.target)
+    std.meta.items(b, [.Layer {
+        name: "${info.name}.Mcp", params: [], needs: [toolbox_ty, target_ty], target: .Some(toolbox),
+        ops: [
+            std.meta.ImplFn { name: "list", overflow: .Default, body: list },
+            std.meta.ImplFn { name: "call", overflow: .Default, body: dispatch },
+        ],
+    }])
+}

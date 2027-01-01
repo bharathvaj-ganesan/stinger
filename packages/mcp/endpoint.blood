@@ -1,0 +1,133 @@
+/// The endpoint: MCP over Streamable HTTP. Every request is answered on its own, so any process can
+/// answer it. The protocol itself is Blood's `mcp.http`.
+namespace stinger.mcp
+
+priv const MODERN: str = "2026-07-28"
+/// What a client of the 2025 protocol speaks when it does not say.
+priv const LEGACY: str = "2025-06-18"
+
+/// Answers one request to [[PATH]].
+priv fn serve(settings: Settings, req: http.Request) -> http.Response
+    needs { Toolbox, Accounts, sql.Db, stinger.http.Current, std.sys.Clock } fails { http.Answered } {
+    if req.header("Origin") is .Some(origin) && !is_allowed_origin(settings, origin) {
+        fail stinger.http.problem(403, "forbidden", "This origin may not call the endpoint.")
+    }
+    let caller = stinger.http.Current.caller() ?? fail challenge(settings, req)?
+    if !(req.method() is .Post) {
+        // Nothing is pushed outside of a request, and there is no session to end.
+        fail http.Answered { answer: stinger.http.problem(405, "method_not_allowed", "Use POST.").answer.with_header("Allow", "POST") }
+    }
+    let tools = [t.definition.clone() for t in Toolbox.list() if caller.admin || !t.admin]
+    let server = open_server(settings, tools)?
+    let asked = mcp.http.from_http_request(req) catch { _ => fail stinger.http.problem(400, "invalid_request", "The headers cannot be read.") }
+    let outcome = receive(settings, mut server, move asked)?
+    if outcome.event is .Some(.CallTool { call }) && outcome.stream_id is .Some(stream) {
+        let _ = server.reply_tool(stream, run_tool(tools, call.name, call.arguments_raw))
+    }
+    wrap(server.finish_http_response(outcome.response))
+}
+
+/// Why the caller is unknown: the 401 that tells a client where to start (RFC 9728), or the 503
+/// that tells it to come back with the same token.
+priv fn challenge(settings: Settings, req: http.Request) -> http.Answered
+    needs { Accounts, sql.Db, stinger.http.Current, std.sys.Clock } fails { http.Answered } {
+    let start = "Bearer resource_metadata=\"${settings.issuer()}/.well-known/oauth-protected-resource$PATH\", scope=\"$SCOPE\""
+    let .Some(token) = req.bearer() else {
+        return http.Answered { answer: stinger.http.problem(401, "invalid_request", "Authorization is required.").answer.with_header("WWW-Authenticate", start) }
+    }
+    if stinger.http.db(try holder(settings, token))? is .Some(_) {
+        stinger.http.Current.explain("The token is good, but the layer stinger.mcp.Auth is missing.")
+        return stinger.http.problem(500, "internal_server_error", "")
+    }
+    let detail = "The token is invalid, expired or revoked."
+    let header = "$start, error=\"invalid_token\", error_description=\"$detail\""
+    http.Answered { answer: stinger.http.problem(401, "invalid_token", detail).answer.with_header("WWW-Authenticate", header) }
+}
+
+priv fn open_server(settings: Settings, tools: Vec<mcp.Tool>) -> mcp.http.Server fails { http.Answered } {
+    let session = mcp.Session.Config { instructions: settings.instructions.clone(), ..mcp.Session.Config.new(settings.name.clone(), settings.version.clone()) }
+    let origins: Vec<str> = [settings.issuer()]
+    for o in settings.allowed_origins { origins.push(o.clone()) }
+    let config = mcp.http.Server.Config {
+        session, origin: .AllowList { origins }, era: if settings.legacy_clients { .Dual } else { .ModernOnly },
+    }
+    let catalog = mcp.Catalog.new(tools: tools.clone()) catch { _ => fail stinger.http.problem(500, "internal_server_error", "") }
+    mcp.http.Server.new(move config, move catalog) catch { _ => fail stinger.http.problem(500, "internal_server_error", "") }
+}
+
+/// Gives the request to the protocol. `mcp.http` keeps a session for clients of the 2025 protocol.
+/// This server lives for one request, so it goes through the handshake again each time and the
+/// client never sees a session.
+priv fn receive(settings: Settings, mut server: mcp.http.Server, move asked: mcp.http.Request) -> mcp.http.Outcome fails { http.Answered } {
+    try {
+        let version = mcp.http.find_header(asked.headers, "MCP-Protocol-Version") ?? LEGACY
+        asked.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.name, SESSION) })
+        if settings.legacy_clients && version != MODERN {
+            shake_hands(mut server, version)?
+            asked.headers.push(header(SESSION, "one"))
+        }
+        let outcome = server.handle(asked, 0, .Some("two"))?
+        outcome.response.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.name, SESSION) })
+        outcome
+    } catch { _ => fail stinger.http.problem(500, "internal_server_error", "") }
+}
+
+priv const SESSION: str = "Mcp-Session-Id"
+
+priv fn header(name: str, value: str) -> mcp.http.Header { mcp.http.Header { name: name.clone(), value: value.clone() } }
+
+priv fn shake_hands(mut server: mcp.http.Server, version: str) fails { mcp.http.Error } {
+    let headers: Vec<mcp.http.Header> = [
+        header("Content-Type", "application/json"), header("Accept", "application/json, text/event-stream"), header(SESSION, "one"),
+    ]
+    let hello = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{},\"clientInfo\":{\"name\":\"client\",\"version\":\"0\"}}}"
+    let _ = server.handle(mcp.http.Request { method: .Post, headers: headers.clone(), body: std.bytes.of_str(hello) }, 0, .Some("one"))?
+    let _ = server.handle(mcp.http.Request { method: .Post, headers, body: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") })?
+}
+
+/// Runs a tool that the caller may use. What goes wrong is a result that the model reads.
+priv fn run_tool(tools: Vec<mcp.Tool>, name: str, arguments: str) -> mcp.Tool.Result needs { Toolbox } {
+    for t in tools { if t.name == name {
+        if unknown_argument(t, arguments) is .Some(key) { return mcp.Tool.Result.error("There is no argument $key.") }
+        return match try Toolbox.call(name, arguments) {
+            .Ok(.Some(result)) => result,
+            .Ok(.None) => mcp.Tool.Result.error("The tool does not exist."),
+            .Err(e) => mcp.Tool.Result.error(explain(e.answer)),
+        }
+    } }
+    mcp.Tool.Result.error("The tool does not exist.")
+}
+
+/// An argument that the tool does not have. Ignoring it would leave the model believing that it
+/// had an effect.
+priv fn unknown_argument(t: mcp.Tool, arguments: str) -> Option<str> {
+    let schema = std.json.Value.parse(t.input_schema.as_str().to_owned()) ?? std.json.Value.Null
+    let known = schema.get_view("properties") ?? return .None
+    try {
+        let given = std.json.Cursor.new(arguments)
+        while given.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if known.get_view(key) is .None { return .Some(key) }
+        }
+        .None
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// An error in words for the model. A cause that the handler did not choose to tell stays here.
+priv fn explain(answer: http.Response) -> str {
+    let text = match answer.body { .Text(t) => t.clone(), _ => "" }
+    let .Ok(p) = try std.json.decode<stinger.http.Problem>(text) else { return http.reason(answer.status) }
+    let out = if p.detail == "" { http.reason(p.status) } else { p.detail }
+    for e in p.errors { out.push(" ${e.field}: ${e.message}.") }
+    out
+}
+
+/// The code of a problem whose detail is the whole answer. `stinger.http.Stack` makes a problem of
+/// every error, and [[Front]] takes the answer out again.
+priv const WHOLE: str = "mcp_answer"
+
+priv fn wrap(move res: http.Response) -> http.Response {
+    if res.status < 400 { return res }
+    let text = match res.body { .Text(t) => t.clone(), .Bytes(b) => std.bytes.to_str(b) ?? "", _ => "" }
+    http.Response { headers: res.headers, ..stinger.http.problem(res.status, WHOLE, text).answer }
+}

@@ -1,0 +1,198 @@
+/// Logs for an OpenTelemetry collector, by OTLP over HTTP. gRPC is not supported.
+/// The variables and the batches are those of Groot's `packages/core` by Ashik Nesin (MIT).
+namespace stinger.report
+
+@derive(Copy, Eq, Show)
+pub enum Protocol { Protobuf, Json }
+
+pub struct Otlp {
+    /// The full address, such as `https://collector.example/v1/logs`.
+    pub url: str,
+    pub protocol: Protocol = .Protobuf,
+    pub headers: Vec<otel.Header> = [],
+    /// Who sends, above all `service.name`.
+    pub resource: otel.Resource = otel.Resource.standard(),
+    pub timeout_ms: u64 = 10_000,
+}
+
+/// What the environment says of something that can be on: how, or why not. Without any of its
+/// variables there is no reason either.
+pub enum Wanted<T> { On { value: T }, Off { reason: str } }
+
+/// Reads the standard `OTEL_*` variables. An empty variable counts as unset.
+pub fn Otlp.from_env(app_name: str) -> Wanted<Otlp> needs { std.sys.Env } {
+    let base = variable("OTEL_EXPORTER_OTLP_ENDPOINT")
+    let url = variable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+    if url == "" && base != "" { url = "${std.text.trim_end(without_slashes(base))}/v1/logs" }
+    if url == "" { return .Off { reason: "" } }
+    if otel.sdk_disabled_from_env() { return .Off { reason: "OTEL_SDK_DISABLED is true, so no logs are exported." } }
+    let exporters = variable("OTEL_LOGS_EXPORTER")
+    if exporters != "" {
+        let names = [std.text.ascii_lower_str(name).trim() for name in exporters.split(",")]
+        if names.contains("none") { return .Off { reason: "OTEL_LOGS_EXPORTER is none, so no logs are exported." } }
+        if !names.contains("otlp") { return .Off { reason: "OTEL_LOGS_EXPORTER is $exporters, and only otlp is supported." } }
+    }
+    let wanted = variable("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL")
+    let protocol: Protocol = match wanted {
+        "" | "http/protobuf" => .Protobuf,
+        "http/json" => .Json,
+        _ => return .Off { reason: "The OTLP protocol $wanted is not supported. Use http/protobuf or http/json." },
+    }
+    if !is_web(url) { return .Off { reason: "The OTLP endpoint is not an http:// or https:// address." } }
+    let given = variable("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS")
+    let parsed = try otel.parse_headers_env(given)
+    let .Ok(headers) = parsed else { return .Off { reason: "OTEL_EXPORTER_OTLP_HEADERS is not of the form name=value,name2=value2." } }
+    for h in headers { if !http.is_valid_request_header(h.name, h.value.expose()) { return .Off { reason: "OTEL_EXPORTER_OTLP_HEADERS has a header that is not allowed: ${h.name}." } } }
+    let timeout = variable("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT")
+    let ms: u64 = if timeout == "" { 10_000 } else { std.num.parse_u64(timeout) ?? 10_000 }
+    .On { value: Otlp { url, protocol, headers, resource: resource_of(app_name), timeout_ms: std.num.clamp(ms, 1, 60_000) } }
+}
+
+/// The app's name, unless the environment gives the service another.
+priv fn resource_of(app_name: str) -> otel.Resource needs { std.sys.Env } {
+    let found = otel.resource_from_env()
+    for a in found.attributes { if a.key == "service.name" && !(a.value is .Str("unknown_service")) { return found } }
+    found.merge(otel.Resource.with_service_name(app_name))
+}
+
+priv fn variable(name: str, otherwise: str = "") -> str needs { std.sys.Env } {
+    let value = (std.sys.Env.var(name) ?? "").trim()
+    if value == "" && otherwise != "" { (std.sys.Env.var(otherwise) ?? "").trim() } else { value }
+}
+
+priv fn is_web(url: str) -> bool { (try http.parse_url(url)) is .Ok(_) }
+
+priv fn without_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn logs_request(to: Otlp, batch: Vec<Item>) -> http.ClientRequest {
+    let wire = export_of(to.resource, batch)
+    let req = http.ClientRequest.post(to.url)
+    // `from_env` has looked at the headers. One it would refuse is left out.
+    for h in to.headers { if http.is_valid_request_header(h.name, h.value.expose()) { req = add_header(move req, h.name, h.value.expose()) } }
+    match to.protocol {
+        .Protobuf => add_header(req.with_bytes_body(otel.encode_export_logs_request(wire)), "Content-Type", "application/x-protobuf"),
+        .Json => add_header(req.with_json_body(logs_json(wire).encode()), "Content-Type", "application/json"),
+    }
+}
+
+priv fn add_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest {
+    let _ = (try req.headers.append(name, value)).is_ok()
+    req
+}
+
+/// The collector may take a batch and refuse some of its records.
+priv fn logs_outcome(protocol: Protocol, response: http.ClientResponse) -> Outcome {
+    let refused: i64 = match protocol {
+        .Protobuf => match try otel.decode_export_logs_response(response.bytes()) {
+            .Ok(r) => match r.partial_success { .Some(p) => p.rejected_log_records, .None => 0 },
+            .Err(_) => 0,
+        },
+        .Json => match try std.json.Value.parse_bytes(response.bytes()) {
+            .Ok(v) => {
+                let n = (v.get("partialSuccess") ?? .Null).get("rejectedLogRecords") ?? .Null
+                // 64-bit numbers are written as text there, and not by everybody.
+                n.as_i64() ?? (std.num.parse_i64(n.as_str() ?? "0") ?? 0)
+            },
+            .Err(_) => 0,
+        },
+    }
+    .Sent { refused: if refused > 0 { refused.to_u64() } else { 0 }, pause_ms: 0 }
+}
+
+/// One scope for each run of records of the same part of the program.
+priv fn export_of(resource: otel.Resource, batch: Vec<Item>) -> otel.ExportLogsRequest {
+    let scopes: Vec<otel.ScopeLogs> = []
+    for item in batch {
+        let .Record { record } = item else { continue }
+        let last = scopes.len()
+        if last == 0 || scopes[last - 1].scope.name != record.target { scopes.push(otel.ScopeLogs { scope: otel.Scope.new(record.target) }); last += 1 }
+        scopes[last - 1].log_records.push(log_record(record))
+    }
+    otel.ExportLogsRequest { resource_logs: [otel.ResourceLogs { resource: resource.clone(), scope_logs: scopes }] }
+}
+
+priv fn log_record(r: std.log.Record) -> otel.LogRecord {
+    let at = if r.ts_ns > 0 { r.ts_ns.to_u64() } else { 0 }
+    let attributes: Vec<otel.Attribute> = []
+    for f in r.fields {
+        // The steps are for whoever looks at one error, and long.
+        if f.key == "steps" { continue }
+        let key = if f.key == "cause" && r.level is .Error { "exception.message" } else { f.key }
+        attributes.push(match f.value {
+            .Str(v) => otel.Attribute.str(key, v),
+            .Int(v) => otel.Attribute.int(key, v),
+            .Uint(v) => if v <= std.i64.MAX.to_u64() { otel.Attribute.int(key, v.to_i64()) } else { otel.Attribute.str(key, "$v") },
+            .Float(v) => otel.Attribute.float(key, v),
+            .Bool(v) => otel.Attribute.bool(key, v),
+        })
+    }
+    let out = otel.LogRecord {
+        time_unix_nano: at, observed_time_unix_nano: at, severity_number: otel.SeverityNumber.from_level(r.level), severity_text: word_of(r.level),
+        body: .Some(.Str(r.msg.clone())), attributes,
+    }
+    if r.ctx is .Some(ctx) { out.trace_id = .Some(ctx.trace_id); out.span_id = .Some(ctx.span_id); out.flags = ctx.flags }
+    out
+}
+
+priv fn word_of(level: std.log.Level) -> str {
+    match level { .Trace => "TRACE", .Debug => "DEBUG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR" }
+}
+
+/// The JSON form, which Blood's `otel` has for spans only.
+priv fn logs_json(wire: otel.ExportLogsRequest) -> std.json.Value {
+    let resources: Vec<std.json.Value> = []
+    for r in wire.resource_logs {
+        let scopes: Vec<std.json.Value> = []
+        for s in r.scope_logs {
+            let records = [record_json(l) for l in s.log_records]
+            scopes.push(object_of([("scope", object_of([("name", text(s.scope.name))])), ("logRecords", list_of(records))]))
+        }
+        resources.push(object_of([("resource", object_of([("attributes", attributes_json(r.resource.attributes))])), ("scopeLogs", list_of(scopes))]))
+    }
+    object_of([("resourceLogs", list_of(resources))])
+}
+
+priv fn record_json(l: otel.LogRecord) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [
+        ("timeUnixNano", text("${l.time_unix_nano}")), ("observedTimeUnixNano", text("${l.observed_time_unix_nano}")),
+        ("severityNumber", std.json.Value.from_i64(l.severity_number.to_i32().to_i64())), ("severityText", text(l.severity_text)),
+        ("attributes", attributes_json(l.attributes)),
+    ]
+    if l.body is .Some(body) { out.push(("body", any_json(body))) }
+    if l.trace_id is .Some(t) && l.span_id is .Some(s) {
+        out.push(("traceId", text(t.to_hex())))
+        out.push(("spanId", text(s.to_hex())))
+        out.push(("flags", std.json.Value.from_u64(l.flags.to_u64())))
+    }
+    object_of(out)
+}
+
+priv fn attributes_json(attributes: Vec<otel.Attribute>) -> std.json.Value {
+    list_of([object_of([("key", text(a.key)), ("value", any_json(a.value))]) for a in attributes])
+}
+
+priv fn any_json(v: otel.AttrValue) -> std.json.Value {
+    match v {
+        .Str(s) => object_of([("stringValue", text(s))]),
+        .Int(n) => object_of([("intValue", text("$n"))]),
+        .Bool(b) => object_of([("boolValue", .Bool { value: b })]),
+        .Float(f) => object_of([("doubleValue", std.json.Value.from_f64(f))]),
+        // Lists and bytes do not come from a log, only from `OTEL_RESOURCE_ATTRIBUTES`, which has none.
+        _ => object_of([]),
+    }
+}
+
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn object_of(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for (key, value) in move fields { keys.push(key); values.push(value) }
+    .Object { keys, values }
+}
+
+priv fn list_of(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }

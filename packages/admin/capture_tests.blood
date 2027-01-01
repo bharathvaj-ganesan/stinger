@@ -1,0 +1,144 @@
+/// The writer at work beside the app.
+namespace stinger.admin
+
+/// Logs an error for every statement, which a writer that listened to itself would store forever.
+layer Db.Chatty: sql.Db needs { sql.Db, std.Log } {
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        std.Log.log(.Error, "sql", "slow statement")
+        sql.Db.run(scope, kind, s, params, stmt_id)?
+    }
+    ..
+}
+
+@derive(Copy, Show)
+struct Crash {}
+
+fn fail_often(who: u64) needs { std.Log } { for i in 0..250u64 { fail_as("r$who-$i", "order $i failed") } }
+
+fn many_at_once() needs { std.Log, std.tasks.Tasks } {
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for who in 0..8u64 { all.push_linear(fork { fail_often(who) }) }
+        for t in move all { t.join_ok() }
+    }
+}
+
+/// Two kinds of failure, as `stinger.http.serve` has.
+fn maybe_crash(crash: bool) fails { Crash, std.sys.IoError } {
+    if crash { fail Crash {} }
+    if std.tasks.job_id() == 0 { fail std.sys.io(.NotFound, "never") }
+}
+
+fn run_app(crash: bool) -> str needs { Inbox, sql.Db, std.Log, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    try {
+        capturing(.{}) {
+            many_at_once()
+            maybe_crash(crash)?
+            "done"
+        }?
+    } catch { Crash {} => "crashed", std.sys.IoError { .. } => "no signals" }
+}
+
+fn stored() -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>("SELECT CAST(coalesce(sum(times), 0) AS BIGINT) FROM admin_errors", [])? }
+
+@timeout(ms: 60000)
+test "errors from many threads are all stored, also when the app crashes" {
+    let lines = log.Ring.Buffer.new(10_000)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        std.Log.Null, log.Ring(lines), Inbox.Live(5000), Capture, sql.sqlite.MemoryWith(.{ migrations: migrations() }), Db.Chatty,
+    } {
+        assert run_app(false) == "done"
+        assert Inbox.len() == 0
+        assert Inbox.dropped() == 0
+        assert stored()? == 2000
+        assert rows("admin_logs")? == 2000
+        // The chatter of the writer went to the log and not to the database.
+        assert lines.snapshot().find_index({ r => r.target == "sql" }) is .Some(_)
+        assert sql.scalar<i64>("SELECT count(*) FROM admin_logs WHERE target = 'sql'", [])? == 0
+    } }
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        std.Log.Null, Inbox.Live(5000), Capture, sql.sqlite.MemoryWith(.{ migrations: migrations() }),
+    } {
+        assert run_app(true) == "crashed"
+        assert stored()? == 2000
+    } }
+}
+
+@timeout(ms: 60000)
+test "the program ends when the database is away at the end" {
+    let lines = log.Ring.Buffer.new(10_000)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        std.Log.Null, log.Ring(lines), Switch.Live, Inbox.Live(5000), Capture, sql.sqlite.MemoryWith(.{ migrations: migrations() }), Db.Switched,
+    } {
+        Switch.turn(true)
+        assert run_app(false) == "done"
+        assert lines.snapshot().find_index({ r => r.msg == "the last errors could not be stored" }) is .Some(_)
+        assert Inbox.len() == 0
+        // All of them went to the log as ever.
+        assert lines.snapshot().filter({ r => r.target == "shop" }).len() == 2000
+    } }
+}
+
+/// What one process does: its own queue, and a database that others write to as well.
+fn write_as_a_process(who: u64) -> u64 needs { Inbox, sql.Db, std.Log, std.sys.Clock } {
+    let words = ["ash", "birch", "cedar", "elm"]
+    for round in 0..10u64 {
+        // Each starts with another error, so that they meet in every order.
+        for i in 0..words.len() { fail_as("p$who-$round-$i", "no ${words[(i + who) % words.len()]}") }
+        // A conflict leaves the records in the queue.
+        while !flush(Keep { occurrences: 5 }) {}
+    }
+    Inbox.dropped()
+}
+
+fn processes_together() needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error } {
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<u64, std.os.Errno>>()
+        for who in 0..6u64 { all.push_linear(fork { provide { std.Log.Null, Inbox.Live(1000), Capture } { write_as_a_process(who) } }) }
+        for t in move all { assert match t.join() { .Ok(dropped) => dropped == 0, .Err(_) => false } }
+    }
+    assert stored()? == 240
+    assert sql.scalar<i64>("SELECT count(*) FROM admin_errors WHERE times = 60", [])? == 4
+    assert rows("admin_occurrences")? == 20
+    assert sql.scalar<i64>("SELECT CAST(sum(errors) AS BIGINT) FROM admin_hours", [])? == 240
+}
+
+@timeout(ms: 60000)
+test "processes that write the same errors lose none on sqlite" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Log.Null, sql.sqlite.MemoryWith(.{ migrations: migrations() }) } { processes_together()? } }
+}
+
+@tag("postgres")
+@timeout(ms: 60000)
+test "processes that write the same errors lose none on postgres" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Disabled } {
+        let url = std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
+        let name = "stinger_admin_race_${std.sys.Process.pid()}"
+        let server = sql.pg.Pool.open_url(url)?
+        defer server.close()
+        provide { sql.pg.Pooled(server) } {
+            let _ = sql.exec("CREATE DATABASE $name", [])?
+            defer { let _ = (try sql.exec("DROP DATABASE $name WITH (FORCE)", [])).ok() }
+            let parts = url.split("/")
+            let pool = sql.pg.Pool.open_url("${std.text.join(parts.slice(0, parts.len() - 1), "/")}/$name")?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = sql.migrate(migrations())?
+                processes_together()?
+            }
+        }
+    }
+}
+
+test "what is stored has no secrets even when nothing redacts the log" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, std.Log.Null, Inbox.Live(10), Capture, sql.sqlite.MemoryWith(.{ migrations: migrations() }) } {
+        std.Log.log(.Error, "shop", "password=hunter2 refused", [.Str("api_key", "hunter2"), .Str("cause", "token=hunter2"), .Uint("otp", 482913)])
+        assert flush()
+        for (table, columns) in [("admin_errors", "message"), ("admin_logs", "message || fields"), ("admin_occurrences", "message || fields || steps")] {
+            assert rows(table)? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM $table WHERE $columns LIKE '%hunter2%' OR $columns LIKE '%482913%'", [])? == 0
+        }
+    } }
+}

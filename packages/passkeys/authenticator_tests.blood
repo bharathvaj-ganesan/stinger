@@ -1,0 +1,121 @@
+/// An authenticator and a browser in software, which can be told to answer wrongly.
+namespace stinger.passkeys
+
+/// How a [[Device]] signs.
+@derive(Copy, Eq)
+enum Scheme { P256, Ed25519 }
+
+/// One credential on a device. Everything about its next answer can be changed.
+struct Device {
+    scheme: Scheme = .P256,
+    /// Repeated 32 times this is the secret key.
+    seed: u8 = 7,
+    id: str = "ZGV2aWNlLWNyZWRlbnRpYWwtMQ",
+    relying_party: str = "example.org",
+    origin: str = "https://example.org",
+    flags: u8 = 0x05,
+    counter: u32 = 0,
+    user_handle: str = "dXNlcg",
+    transports: Vec<str> = ["internal"],
+    attachment: str = "platform",
+    /// More members for clientDataJSON, such as `,"crossOrigin":true`.
+    more_client_data: str = "",
+}
+
+fn Device.raw_public_key(d: Device) -> Vec<u8> needs { crypto.Crypto } fails { crypto.Error } {
+    let secret = Vec.filled<u8>(32, d.seed)
+    match d.scheme { .P256 => crypto.Crypto.p256_public_key(secret)?.to_vec(), .Ed25519 => crypto.Crypto.ed25519_public_key(secret)?.to_vec() }
+}
+
+fn Device.cose_key(d: Device) -> Vec<u8> needs { crypto.Crypto } fails { crypto.Error, std.Malformed } {
+    let raw = d.raw_public_key()?
+    match d.scheme {
+        .P256 => std.enc.hex_decode_vec("a5010203262001215820${std.enc.hex_str(raw[0..32])}225820${std.enc.hex_str(raw[32..64])}")?,
+        .Ed25519 => std.enc.hex_decode_vec("a4010103272006215820${std.enc.hex_str(raw)}")?,
+    }
+}
+
+fn Device.sign(d: Device, message: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { crypto.Error } {
+    let secret = Vec.filled<u8>(32, d.seed)
+    match d.scheme { .P256 => der_signature(crypto.Crypto.p256_sign(secret, message)?), .Ed25519 => crypto.Crypto.ed25519_sign(secret, message)?.to_vec() }
+}
+
+fn der_number(digits: [u8]) -> Vec<u8> {
+    let start: u64 = 0
+    while start + 1 < digits.len() && digits[start] == 0 { start += 1 }
+    let out: Vec<u8> = [2]
+    let pad: u64 = if digits[start] >= 0x80 { 1 } else { 0 }
+    out.push((digits.len() - start + pad).to_u8())
+    if pad == 1 { out.push(0) }
+    out.push_bytes(digits[start..])
+    out
+}
+
+fn der_signature(raw: [u8]) -> Vec<u8> {
+    let r = der_number(raw[0..32])
+    let s = der_number(raw[32..64])
+    let out: Vec<u8> = [0x30, (r.len() + s.len()).to_u8()]
+    out.push_bytes(r)
+    out.push_bytes(s)
+    out
+}
+
+/// Authenticator data with `credential` and everything after it as `tail`.
+fn Device.data(d: Device, flags: u8, tail: [u8]) -> Vec<u8> {
+    let out = std.crypto.sha256(d.relying_party).to_vec()
+    out.push(flags)
+    out.push_u32_be(d.counter)
+    out.push_bytes(tail)
+    out
+}
+
+/// The model, the id and the key of a credential, as they stand in authenticator data.
+fn attested(id: [u8], key: [u8]) -> Vec<u8> {
+    let out = Vec.filled<u8>(16, 0)
+    out.push_u16_be(id.len().to_u16())
+    out.push_bytes(id)
+    out.push_bytes(key)
+    out
+}
+
+fn attestation_object(data: [u8], format_and_statement: str) -> Vec<u8> fails { std.Malformed } {
+    let out = std.enc.hex_decode_vec("a3$format_and_statement")?
+    out.push_bytes(std.enc.hex_decode_vec("68617574684461746159")?)
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+    out
+}
+
+/// `"fmt": "none", "attStmt": {}`
+const NO_ATTESTATION: str = "63666d74646e6f6e656761747453746d74a0"
+
+fn Device.client_data(d: Device, kind: str, challenge: str) -> str {
+    "{\"type\":\"$kind\",\"challenge\":\"$challenge\",\"origin\":\"${d.origin}\"${d.more_client_data}}"
+}
+
+fn Device.register(d: Device, challenge: str) -> RegistrationResponse needs { crypto.Crypto } fails { crypto.Error, std.Malformed } {
+    let data = d.data(d.flags | 0x40, attested(std.enc.base64_decode_vec(d.id, .UrlNoPad)?, d.cose_key()?))
+    RegistrationResponse {
+        id: d.id.clone(), raw_id: d.id.clone(), kind: "public-key", attachment: .Some(d.attachment.clone()),
+        response: .{
+            client_data: encoded(d.client_data("webauthn.create", challenge)),
+            attestation: encoded(attestation_object(data, NO_ATTESTATION)?), transports: d.transports.clone(),
+        },
+    }
+}
+
+fn Device.log_in(d: Device, challenge: str) -> LoginResponse needs { crypto.Crypto } fails { crypto.Error } {
+    let client = d.client_data("webauthn.get", challenge)
+    let data = d.data(d.flags, [])
+    LoginResponse {
+        id: d.id.clone(), raw_id: d.id.clone(), kind: "public-key",
+        response: .{
+            client_data: encoded(client), authenticator_data: encoded(data),
+            signature: encoded(d.sign(signed_bytes(data, client))?), user_handle: .Some(d.user_handle.clone()),
+        },
+    }
+}
+
+fn Device.stored(d: Device) -> Credential needs { crypto.Crypto } fails { crypto.Error, std.Malformed } {
+    Credential { credential_id: d.id.clone(), public_key: encoded(d.cose_key()?), counter: 0, backup_eligible: false, user_handle: "dXNlcg" }
+}

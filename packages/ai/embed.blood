@@ -1,0 +1,39 @@
+/// Embeddings, which only OpenAI-style endpoints and the gateways have.
+/// The routes are adapted from Groot's `packages/ai` by Ashik Nesin (MIT).
+namespace stinger.ai
+
+priv const EMBEDDING_MODEL: str = "text-embedding-3-small"
+
+@derive(std.Json)
+priv struct Vector { index: u64 = 0, embedding: Vec<f32> }
+@derive(std.Json)
+priv struct Vectors { data: Vec<Vector> }
+
+priv fn embed_live(account: Account, model: str, texts: Vec<str>) -> Vec<Vec<f32>> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    if texts.len() == 0 { return [] }
+    let (url, name) = embedding_route(account, model) catch { failure => fail told(failure, account, model) }
+    let body = object_of([("model", text(name)), ("input", list_of([text(t) for t in texts])), ("encoding_format", text("float"))])
+    let req = http.ClientRequest.post(url).with_json_body(body.encode())
+    let value = fetch(account, .OpenaiChat, req, Limits { timeout_ms: 120_000 }, name)?
+    let bad = Failure { kind: .InvalidOutput, reason: "The endpoint did not answer with one vector for each text.", model: name.clone() }
+    let found = std.json.decode<Vectors>(value.encode()) catch { _ => fail bad }
+    if found.data.len() != texts.len() { fail bad }
+    found.data.sort_by { (a: Vector, b: Vector) -> Ordering => a.index.cmp(b.index) }
+    let out: Vec<Vec<f32>> = []
+    for vector in move found.data {
+        if vector.index != out.len() { fail bad }
+        out.push(vector.embedding)
+    }
+    out
+}
+
+/// The address and the model's name for embeddings on an account.
+priv fn embedding_route(account: Account, model: str) -> (str, str) fails { Failure } {
+    let name = if model == "" { EMBEDDING_MODEL } else { model.clone() }
+    match account.kind {
+        .OpenaiChat | .OpenaiResponses => ("${base_of(account)?}/embeddings", name),
+        .TinyAiGateway => ("${base_of(account)?}/v1/embeddings", if model == "" { "openai/$name" } else { name }),
+        .CloudflareAiGateway => ("${cloudflare_base(account)?}/openai/embeddings", if name.starts_with("openai/") { name[7..name.len()].clone() } else { name }),
+        .Anthropic | .Gemini => fail Failure.new(.Rejected, "Embeddings need an OpenAI-style endpoint."),
+    }
+}

@@ -1,0 +1,71 @@
+/// Registered clients that nobody uses.
+namespace stinger.mcp
+
+fn is_known(client: str) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM mcp_clients WHERE id = $client".scalar<i64>()? == 1 }
+
+fn unused_clients_go() needs { http.App, sql.Db, std.sys.Clock, std.sys.Clock.TestControl } fails { std.json.Bad, mcp.oauth.Error, sql.Error } {
+    let uri = "http://localhost/callback"
+    let pkce = mcp.oauth.Pkce.from_entropy([7; 32])
+    let unused = join([uri.clone()])?.client_id
+    let parked = join([uri.clone()])?.client_id
+    let coded = join([uri.clone()])?.client_id
+    let connected = flow()?
+    std.sys.Clock.Test.advance(std.time.seconds(CLIENT_SECONDS - 60))
+    sweep()
+    assert is_known(unused)?
+    connected = Flow { tokens: tokens_of(form("/oauth/token", refresh_form(connected.client, refresh_of(connected))?))?, ..connected }
+    let request = param_of(open_page(ask_url(parked, uri, pkce.challenge)?), "request")
+    let code = get_code(coded, uri, pkce)?
+
+    // The next caller sets off the sweep. Who is being let in and who was let in stay.
+    std.sys.Clock.Test.advance(std.time.seconds(60))
+    assert open_page("/oauth/authorize").starts_with("/connect?error=")
+    assert !is_known(unused)?
+    assert is_known(parked)?
+    assert is_known(coded)?
+    assert is_known(connected.client.client_id)?
+    let _ = tokens_of(form("/oauth/token", token_form(public(coded), uri, pkce, code)?))?
+    assert page(.Post, "/api/mcp/requests/$request", "ada", "{\"approve\":false}").status == 200
+
+    // A request that led to nothing keeps its client only for a while.
+    std.sys.Clock.Test.advance(std.time.seconds(ANSWER_SECONDS))
+    sweep()
+    assert !is_known(parked)?
+    assert is_known(coded)?
+    // One that is disconnected goes at its next review.
+    for app in std.json.decode<Vec<Connection>>(body_of(page(.Get, "/api/mcp/connections", "ada")))? {
+        if app.client_id == coded { assert page(.Delete, "/api/mcp/connections/${app.id}", "ada").status == 204 }
+    }
+    std.sys.Clock.Test.advance(std.time.seconds(REVIEW_SECONDS))
+    sweep()
+    assert !is_known(coded)?
+    assert is_known(connected.client.client_id)?
+    assert sql"SELECT count(*) FROM mcp_clients WHERE review_at <= ${now()}".scalar<i64>()? == 0
+}
+
+fn try_join(limit: i64) -> str needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } {
+    try { register(Settings { max_unused_clients: limit, ..settings() }, "{\"redirect_uris\":[\"https://a.example/\"]}")?; "registered" }
+    catch { Refusal { status, code, .. } => "$status $code", http.Answered { answer } => "${answer.status}" }
+}
+
+fn unused_clients_are_limited() needs { http.App, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl }
+    fails { std.json.Bad, mcp.oauth.Error, sql.Error } {
+    // A connected client does not count.
+    let _ = flow()?
+    assert try_join(2) == "registered"
+    assert try_join(2) == "registered"
+    assert try_join(2) == "503 temporarily_unavailable"
+    std.sys.Clock.Test.advance(std.time.seconds(CLIENT_SECONDS))
+    sweep()
+    assert try_join(2) == "registered"
+
+    // One sweep takes a part of many, and the next one goes on.
+    let now = now()
+    for i in 0..150 {
+        let _ = sql"INSERT INTO mcp_clients (id, name, redirect_uris, auth_method, created_at, unused, review_at) VALUES (${"old$i"}, ${"c"}, ${"[]"}, ${"none"}, 0, 1, $now)".exec()?
+    }
+    sweep()
+    assert sql"SELECT count(*) FROM mcp_clients WHERE review_at <= $now".scalar<i64>()? == 50
+    sweep()
+    assert sql"SELECT count(*) FROM mcp_clients WHERE review_at <= $now".scalar<i64>()? == 0
+}

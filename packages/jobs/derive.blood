@@ -1,0 +1,255 @@
+/// `@derive(stinger.jobs.Jobs)` on a service makes each of its operations a job.
+namespace stinger.jobs
+
+/// For a service `Mail` with `fn send(input: Letter, run: stinger.jobs.Run) -> Sent fails { .. }`:
+///
+/// - `Mail.Jobs.send(input, options)` enqueues it and gives its ID, `Mail.Jobs.send_kind()` its settings.
+/// - `Mail.Jobs.Handlers` is the layer that runs the jobs of the service by name.
+///
+/// An operation takes at most one input and at most one [[Run]], in any order. Input and result
+/// derive `std.Json`, and errors `std.Show`, because all three are stored as text.
+@deriver(
+    derive_jobs,
+    outputs: ["struct {T}.Jobs", "layer {T}.Jobs.Handlers", "fn {T}.Jobs.{op}", "fn {T}.Jobs.{op}_kind"],
+    uses: [
+        job, Kind, Options, Run, Outcome, Check, Handlers, Unfit,
+        stinger.jobs.internal.take, stinger.jobs.internal.fits, stinger.jobs.internal.done, stinger.jobs.internal.done_silently,
+        stinger.jobs.internal.failed, stinger.jobs.internal.add, stinger.jobs.internal.enqueue, stinger.jobs.internal.enqueue_bare,
+        Wake, sql.Db, std.sys.Clock, std.sys.Random, std.Vec,
+    ],
+)
+pub trait Jobs {}
+
+/// An operation after its declaration was checked.
+priv struct Plan {
+    op: std.meta.OpSig,
+    name: str,
+    /// Which parameter is the input and which the [[Run]].
+    input: Option<u64> = .None,
+    run: Option<u64> = .None,
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+@budget(max_steps: 4000000)
+pub fn derive_jobs(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, mounts, .. } = info.shape else { fail refuse("", "only the operations of a service can be jobs") }
+    if ops.is_empty() { fail refuse("", "the service has no operations") }
+    if !mounts.is_empty() { fail refuse(mounts[0].name, "a mounted service cannot be a job") }
+    let plans: Vec<Plan> = []
+    for op in ops {
+        let p = plan_op(s, op)?
+        for other in plans { if other.name == p.name { fail refuse(op.sig.name, "two jobs are named \"${p.name}\"") } }
+        plans.push(move p)
+    }
+
+    let b = std.meta.builder(s)
+    let items: Vec<std.meta.Item> = [.Struct { name: "${info.name}.Jobs", fields: [] }]
+    for p in plans {
+        items.push(.Fn {
+            name: "${info.name}.Jobs.${p.op.sig.name}_kind", params: [], return_type: named(mut b, s, "Kind")?, needs: [],
+            overflow: .Default, body: kind_value(mut b, s, p)?,
+        })
+        let kind = call(mut b, std.meta.emitted_def(items.len() - 1), [], [])
+        items.push(enqueue_fn(mut b, s, info.name, p, kind)?)
+    }
+    let kinds = member(mut b, used(s, "Handlers")?, "kinds", [])
+    for i in 0..plans.len() {
+        let kind = call(mut b, std.meta.emitted_def(1 + i * 2), [], [])
+        kinds = call(mut b, used(s, "internal.add")?, [], [moved(kinds), std.meta.read_arg(kind)])
+    }
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+    // From the last branch to the first: another name is for the handlers to the left.
+    let run = member(mut b, used(s, "Handlers")?, "run", [std.meta.read_arg(p0), std.meta.read_arg(p1)])
+    let check = member(mut b, used(s, "Handlers")?, "check", [std.meta.read_arg(p0), std.meta.read_arg(p1)])
+    for i in 0..plans.len() {
+        let p = plans[plans.len() - 1 - i]
+        let mine = std.meta.str_lit(mut b, p.name)
+        let asked = std.meta.field_expr(mut b, p0, "name")
+        let is_mine = std.meta.bin(mut b, .Eq, asked, mine)
+        let then = run_arm(mut b, s, p)?
+        run = std.meta.if_expr(mut b, is_mine, then, run)
+        let also = std.meta.bin(mut b, .Eq, p0, mine)
+        let fits = match p.input {
+            .Some(at) => call(mut b, used(s, "internal.fits")?, [p.op.sig.params[at].ty], [std.meta.read_arg(p0), std.meta.read_arg(p1)]),
+            .None => std.meta.enum_unit(mut b, used(s, "Check")?, "Fits"),
+        }
+        check = std.meta.if_expr(mut b, also, fits, check)
+    }
+    let needs = [std.meta.named_ty(mut b, s.target), named(mut b, s, "Handlers")?]
+    items.push(.Layer {
+        name: "${info.name}.Jobs.Handlers", params: [], needs: [n for n in needs],
+        ops: [
+            std.meta.ImplFn { name: "kinds", overflow: .Default, body: kinds },
+            std.meta.ImplFn { name: "check", overflow: .Default, body: check },
+            std.meta.ImplFn { name: "run", overflow: .Default, body: run },
+        ],
+        target: .Some(used(s, "Handlers")?),
+    })
+    std.meta.items(b, items)
+}
+
+priv fn plan_op(s: std.meta.Schema, op: std.meta.OpSig) -> Plan fails { std.meta.Refused } {
+    let own = op.sig.name.clone()
+    if own == "Handlers" || own.ends_with("_kind") { fail refuse(own, "this name is taken by derived code") }
+    let p = Plan { op: op.clone(), name: own.clone() }
+    for a in settings(s, op)? {
+        match a.key {
+            "name" => {
+                let .Str { value } = a.value else { fail refuse(own, "name must be text") }
+                if value.trim().is_empty() { fail refuse(own, "a job needs a name") }
+                p.name = value.clone()
+            },
+            "cron" | "time_zone" => if !(a.value is .Str) { fail refuse(own, "${a.key} must be text") },
+            "priority" => if !(a.value is .Int) { fail refuse(own, "priority must be a whole number") },
+            "retries" | "retry_delay_seconds" | "timeout_seconds" | "delay_seconds" => {
+                let least = if a.key == "timeout_seconds" { 1 } else { 0 }
+                if !(a.value is .Int { value } && value >= least) { fail refuse(own, "${a.key} must be a whole number of at least $least") }
+            },
+            _ => fail refuse(own, "@stinger.jobs.job has no setting \"${a.key}\""),
+        }
+    }
+    let run = used(s, "Run")?
+    for i in 0..op.sig.params.len() {
+        let param = op.sig.params[i]
+        if !std.meta.is_read(param.convention) { fail refuse(own, "${param.name} must not be mut or move: the job may have to run again") }
+        let is_run = s.types[param.ty.id] is .Named { def, .. } && def.id == run.id
+        let slot = if is_run { p.run } else { p.input }
+        if slot is .Some { fail refuse(own, "a job takes one input, as a struct, and one stinger.jobs.Run") }
+        if is_run { p.run = .Some(i) } else { p.input = .Some(i) }
+    }
+    p
+}
+
+/// What `@stinger.jobs.job(..)` says on the operation.
+priv fn settings(s: std.meta.Schema, op: std.meta.OpSig) -> Vec<std.meta.AttrArg> fails { std.meta.Refused } {
+    let mark = used(s, "job")?
+    let found: Vec<std.meta.AttrArg> = []
+    let marks = 0u64
+    for a in op.attrs {
+        if a.by.id != mark.id { continue }
+        marks += 1
+        found = a.args.clone()
+    }
+    if marks > 1 { fail refuse(op.sig.name, "@stinger.jobs.job is written twice") }
+    found
+}
+
+/// `Kind { name: .., retries: .. }`. What is not set keeps the default of [[Kind]].
+priv fn kind_value(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan) -> std.meta.Expr fails { std.meta.Refused } {
+    let fields: Vec<std.meta.FieldInit> = [std.meta.FieldInit { name: "name", value: std.meta.str_lit(mut b, p.name) }]
+    for a in settings(s, p.op)? {
+        if a.key == "name" { continue }
+        let value = match a.value {
+            .Str { value } => std.meta.str_lit(mut b, value),
+            .Int { value } => if a.key == "priority" { std.meta.push_expr(mut b, .LitI64 { value }) } else { std.meta.u64_lit(mut b, value.to_u64()) },
+            _ => fail refuse(a.key, "this setting has the wrong type"),
+        }
+        fields.push(std.meta.FieldInit { name: a.key.clone(), value })
+    }
+    std.meta.push_expr(mut b, .StructInit { ty: used(s, "Kind")?, type_args: [], fields })
+}
+
+/// `fn Mail.Jobs.send(input: Letter, options: Options) -> str`.
+priv fn enqueue_fn(mut b: std.meta.Builder, s: std.meta.Schema, service: str, p: Plan, kind: std.meta.Expr) -> std.meta.Item fails { std.meta.Refused } {
+    let params: Vec<std.meta.ParamSig> = []
+    let args: Vec<std.meta.CallArg> = [std.meta.read_arg(kind)]
+    let types: Vec<std.meta.Ty> = []
+    let helper = "internal.enqueue_bare"
+    if p.input is .Some(at) {
+        params.push(std.meta.ParamSig { name: "input", ty: p.op.sig.params[at].ty, convention: .Read, attrs: [], refined: .None })
+        types.push(p.op.sig.params[at].ty)
+        args.push(std.meta.read_arg(std.meta.param(mut b, 0)))
+        helper = "internal.enqueue"
+    }
+    args.push(std.meta.read_arg(std.meta.param(mut b, params.len().to_u32())))
+    params.push(std.meta.ParamSig { name: "options", ty: named(mut b, s, "Options")?, convention: .Read, attrs: [], refined: .None })
+    let body = call(mut b, used(s, helper)?, types, args)
+    let needs: Vec<std.meta.Ty> = [named(mut b, s, "Wake")?]
+    for path in ["sql.Db", "std.sys.Clock", "std.sys.Random"] { needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, path)?)) }
+    .Fn {
+        name: "$service.Jobs.${p.op.sig.name}", params, return_type: std.meta.push_ty(mut b, .Str), needs, overflow: .Default,
+        body: std.meta.push_expr(mut b, .Propagate { value: body }),
+    }
+}
+
+/// `try { done(Mail.send(take(name, input)?, run)?) } catch { Unfit { .. } => .Invalid, .. }`.
+priv fn run_arm(mut b: std.meta.Builder, s: std.meta.Schema, p: Plan) -> std.meta.Expr fails { std.meta.Refused } {
+    let run = std.meta.param(mut b, 0)
+    let args: Vec<std.meta.CallArg> = []
+    for i in 0..p.op.sig.params.len() {
+        if p.run == .Some(i) { args.push(std.meta.read_arg(run)); continue }
+        let name = std.meta.str_lit(mut b, p.name)
+        let input = std.meta.param(mut b, 1)
+        let taken = call(mut b, used(s, "internal.take")?, [p.op.sig.params[i].ty], [std.meta.read_arg(name), std.meta.read_arg(input)])
+        args.push(std.meta.read_arg(std.meta.push_expr(mut b, .Propagate { value: taken })))
+    }
+    let answer = member(mut b, s.target, p.op.sig.name, args)
+    if !p.op.sig.fails.is_empty() { answer = std.meta.push_expr(mut b, .Propagate { value: answer }) }
+    let out = p.op.sig.return_type
+    let body = if s.types[out.id] is .Unit {
+        let done = call(mut b, used(s, "internal.done_silently")?, [], [])
+        std.meta.block_tail(mut b, [answer], done)
+    } else { call(mut b, used(s, "internal.done")?, [out], [std.meta.read_arg(answer)]) }
+
+    let arms: Vec<std.meta.MatchArm> = []
+    if p.input is .Some {
+        let error = std.meta.bind_pat(mut b, "job_error")
+        let pat = std.meta.push_pat(mut b, .Struct { ty: used(s, "Unfit")?, fields: [std.meta.PatField { name: "error", pat: error }] })
+        let said = std.meta.FieldInit { name: "error", value: std.meta.local(mut b, "job_error") }
+        let invalid = std.meta.push_expr(mut b, .EnumInit { ty: used(s, "Outcome")?, type_args: [], variant: "Invalid", fields: [said] })
+        arms.push(std.meta.arm(mut b, pat, invalid))
+    }
+    for e in p.op.sig.fails { add_error_arms(mut b, s, p.op.sig.name, e, mut arms)? }
+    if arms.is_empty() { body } else { std.meta.push_expr(mut b, .Try { body, arms, pass_on: false }) }
+}
+
+/// A `catch` over several error types cannot bind them under one name, so this takes each error
+/// apart and puts it together again to show it.
+priv fn add_error_arms(mut b: std.meta.Builder, s: std.meta.Schema, op: str, e: std.meta.Def, mut arms: Vec<std.meta.MatchArm>) fails { std.meta.Refused } {
+    let ty = std.meta.named_ty(mut b, e)
+    match std.meta.def_info(s, e).shape {
+        .Struct { linear: false, fields } => {
+            let (pats, inits) = rebuilt(mut b, fields)
+            let pat = std.meta.push_pat(mut b, .Struct { ty: e, fields: pats })
+            let value = std.meta.push_expr(mut b, .StructInit { ty: e, type_args: [], fields: inits })
+            let shown = call(mut b, used(s, "internal.failed")?, [ty], [std.meta.read_arg(value)])
+            arms.push(std.meta.arm(mut b, pat, shown))
+        },
+        .Enum { linear: false, variants } => for v in variants {
+            let (pats, inits) = rebuilt(mut b, v.fields)
+            let pat = std.meta.push_pat(mut b, .Variant { ty: e, variant: v.name.clone(), fields: pats })
+            let value = if std.meta.is_positional(v.fields) { std.meta.positional_variant(mut b, e, v.name, inits) }
+                else { std.meta.push_expr(mut b, .EnumInit { ty: e, type_args: [], variant: v.name.clone(), fields: inits }) }
+            let shown = call(mut b, used(s, "internal.failed")?, [ty], [std.meta.read_arg(value)])
+            arms.push(std.meta.arm(mut b, pat, shown))
+        },
+        _ => fail refuse(op, "an error of a job must be a struct or an enum"),
+    }
+}
+
+priv fn rebuilt(mut b: std.meta.Builder, fields: [std.meta.Field]) -> (Vec<std.meta.PatField>, Vec<std.meta.FieldInit>) {
+    let pats: Vec<std.meta.PatField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let local = std.meta.numbered("job_field_", i)
+        pats.push(std.meta.PatField { name: fields[i].name.clone(), pat: std.meta.bind_pat(mut b, local) })
+        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: std.meta.local(mut b, local) })
+    }
+    (pats, inits)
+}
+
+priv fn used(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } { std.meta.declared_use(s, "stinger.jobs.$name")? }
+priv fn named(mut b: std.meta.Builder, s: std.meta.Schema, name: str) -> std.meta.Ty fails { std.meta.Refused } { std.meta.named_ty(mut b, used(s, name)?) }
+priv fn moved(value: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Move, value } }
+
+priv fn call(mut b: std.meta.Builder, callee: std.meta.Def, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call { callee, type_args: type_args.clone(), has_member: false, member: "", args: args.clone() })
+}
+
+/// `Service.op(args)`.
+priv fn member(mut b: std.meta.Builder, service: std.meta.Def, op: str, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call { callee: service, type_args: [], has_member: true, member: op.clone(), args: args.clone() })
+}

@@ -1,0 +1,200 @@
+/// Anthropic's Messages API.
+/// What it wants for thinking, caching and PDFs is adapted from Groot's `packages/ai` by Ashik Nesin
+/// and from pi-ai by Earendil Inc. (both MIT).
+namespace stinger.ai
+
+priv fn anthropic_body(ask: Ask, req: Request) -> std.json.Value {
+    let facts = ask.facts
+    let max = req.max_tokens ?? facts.max_output
+    let out: Vec<(str, std.json.Value)> = [("model", text(ask.route.id)), ("stream", yes()), ("messages", anthropic_messages(ask, req))]
+    if req.system != "" { out.push(("system", list_of([with_cache([("type", text("text")), ("text", text(req.system))], req.cache)]))) }
+    if req.tools.len() > 0 {
+        let tools: Vec<std.json.Value> = []
+        for i in 0..req.tools.len() {
+            let tool = req.tools[i]
+            let fields: Vec<(str, std.json.Value)> = [("name", text(tool.name)), ("description", text(tool.description)), ("input_schema", tool.schema.clone())]
+            // Everything up to the mark is kept: one on the last tool covers them all.
+            tools.push(with_cache(move fields, if i + 1 == req.tools.len() { req.cache } else { .Off }))
+        }
+        out.push(("tools", list_of(tools)))
+        out.push(("tool_choice", match req.choice {
+            .Auto => object_of([("type", text("auto"))]),
+            .None => object_of([("type", text("none"))]),
+            .Required => object_of([("type", text("any"))]),
+            .Named { name } => object_of([("type", text("tool")), ("name", text(name))]),
+        }))
+    }
+    let thinks = false
+    if req.effort is .Some(wanted) && facts.reasoning {
+        // Models up to Opus 4.5 take a budget of tokens, the later ones a level.
+        if !facts.known || facts.efforts.contains(.Max) {
+            let level = fit_effort(facts, wanted) ?? .High
+            // Claude has no `minimal`.
+            let word = if level is .Minimal { "low" } else { word_of(level) }
+            out.push(("thinking", object_of([("type", text("adaptive")), ("display", text("summarized"))])))
+            out.push(("output_config", object_of([("effort", text(word))])))
+            thinks = true
+        } else {
+            // The budget counts as output, so it comes on top of what was asked for.
+            let budget = token_budget(wanted)
+            if req.max_tokens is .Some(_) { max = std.num.min(max.saturating_add(budget), std.num.max(max, facts.max_output)) }
+            budget = std.num.min(budget, max.saturating_sub(1024))
+            if budget >= 1024 {
+                out.push(("thinking", object_of([("type", text("enabled")), ("budget_tokens", number(budget))])))
+                thinks = true
+            }
+        }
+    } else if req.choice is .Required | .Named { .. } && facts.reasoning_off {
+        // A tool can be forced only when Claude does not think.
+        out.push(("thinking", object_of([("type", text("disabled"))])))
+    }
+    out.push(("max_tokens", number(max)))
+    if req.temperature is .Some(t) && !thinks && facts.temperature { out.push(("temperature", std.json.Value.from_f64(t))) }
+    object_of(out)
+}
+
+/// Tokens to think with, for the models that take a number.
+priv fn token_budget(effort: Effort) -> u64 {
+    match effort { .Minimal => 1024, .Low => 2048, .Medium => 8192, .High | .Xhigh | .Max => 16_384 }
+}
+
+/// A block, with the mark that has everything up to it kept.
+priv fn with_cache(move fields: Vec<(str, std.json.Value)>, cache: Cache) -> std.json.Value {
+    match cache {
+        .Off => (),
+        .Short => fields.push(("cache_control", object_of([("type", text("ephemeral"))]))),
+        .Long => fields.push(("cache_control", object_of([("type", text("ephemeral")), ("ttl", text("1h"))]))),
+    }
+    object_of(fields)
+}
+
+priv fn anthropic_messages(ask: Ask, req: Request) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..req.messages.len() {
+        // The mark on the newest message keeps the whole conversation so far.
+        let mark = if i + 1 == req.messages.len() { req.cache } else { Cache.Off }
+        let (role, blocks) = match req.messages[i] {
+            .User { parts } => ("user", anthropic_parts(parts, mark)),
+            .Tools { results } => {
+                let blocks: Vec<std.json.Value> = []
+                for j in 0..results.len() {
+                    let r = results[j]
+                    let content = anthropic_parts(r.parts, .Off)
+                    if content.len() == 0 { content.push(object_of([("type", text("text")), ("text", text(NO_OUTPUT))])) }
+                    let fields: Vec<(str, std.json.Value)> = [("type", text("tool_result")), ("tool_use_id", text(safe_id(r.call_id))), ("content", list_of(content))]
+                    if r.is_error { fields.push(("is_error", yes())) }
+                    blocks.push(with_cache(move fields, if j + 1 == results.len() { mark } else { .Off }))
+                }
+                ("user", blocks)
+            },
+            .Assistant { blocks, api, model } => ("assistant", anthropic_answer(blocks, ask.wrote(api, model) && !ask.no_thoughts)),
+        }
+        if blocks.len() > 0 { out.push(object_of([("role", text(role)), ("content", list_of(blocks))])) }
+    }
+    list_of(out)
+}
+
+priv fn anthropic_parts(parts: Vec<Part>, mark: Cache) -> Vec<std.json.Value> {
+    let fields: Vec<Vec<(str, std.json.Value)>> = []
+    for part in parts {
+        match part {
+            .Text { text: words } => if words != "" { fields.push([("type", text("text")), ("text", text(words))]) },
+            .File { media_type, data } => fields.push([
+                ("type", text(if is_image(media_type) { "image" } else { "document" })),
+                ("source", object_of([("type", text("base64")), ("media_type", text(media_type)), ("data", text(data))])),
+            ]),
+        }
+    }
+    let last = fields.len()
+    let out: Vec<std.json.Value> = []
+    for block in move fields { out.push(with_cache(block, if out.len() + 1 == last { mark } else { .Off })) }
+    out
+}
+
+priv fn anthropic_answer(blocks: Vec<Block>, same: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for block in blocks {
+        match block {
+            .Text { text: words, .. } => if words.trim() != "" { out.push(object_of([("type", text("text")), ("text", text(words))])) },
+            .Thinking { text: words, signature, redacted } => if same && signature != "" {
+                out.push(if redacted { object_of([("type", text("redacted_thinking")), ("data", text(signature))]) }
+                    else { object_of([("type", text("thinking")), ("thinking", text(words)), ("signature", text(signature))]) })
+            },
+            .Call { call } => out.push(object_of([
+                ("type", text("tool_use")), ("id", text(safe_id(call.id))), ("name", text(call.name)), ("input", arguments_of(call.arguments)),
+            ])),
+        }
+    }
+    out
+}
+
+/// The name of a call with the characters every provider takes, for one that another made.
+priv fn safe_id(id: str) -> str {
+    let out = ""
+    for byte in std.bytes.of_str(id) {
+        if out.len() == 64 { break }
+        let plain = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_'
+        if plain && byte < 128 { out.push_byte(byte) } else { out.push("_") }
+    }
+    out
+}
+
+priv fn take_anthropic(mut d: Draft, v: std.json.Value) fails { Miss } {
+    let slot = count_at(v, "index")
+    match str_at(v, "type") {
+        "message_start" => if v.get_view("message") is .Some(m) {
+            d.id = str_at(m, "id")
+            d.answered_by = str_at(m, "model")
+            if m.get_view("usage") is .Some(u) { anthropic_usage(mut d.usage, u) }
+        },
+        "content_block_start" => if v.get_view("content_block") is .Some(b) {
+            match str_at(b, "type") {
+                "text" => { let i = d.open(Piece { kind: .Text, slot })?; d.grow(i, str_at(b, "text")) },
+                "thinking" => {
+                    let i = d.open(Piece { kind: .Thinking, slot, signature: str_at(b, "signature") })?
+                    d.grow(i, str_at(b, "thinking"))
+                },
+                "redacted_thinking" => { let _ = d.open(Piece { kind: .Thinking, slot, signature: str_at(b, "data"), redacted: true })? },
+                "tool_use" => { let _ = d.open(Piece { kind: .Call, slot, id: str_at(b, "id"), name: str_at(b, "name") })? },
+                _ => (),
+            }
+        },
+        "content_block_delta" => if v.get_view("delta") is .Some(delta) {
+            match str_at(delta, "type") {
+                "text_delta" => if d.at(.Text, slot) is .Some(i) { d.grow(i, str_at(delta, "text")) },
+                "thinking_delta" => if d.at(.Thinking, slot) is .Some(i) { d.grow(i, str_at(delta, "thinking")) },
+                "signature_delta" => if d.at(.Thinking, slot) is .Some(i) { d.pieces[i].signature.push(str_at(delta, "signature")) },
+                "input_json_delta" => if d.at(.Call, slot) is .Some(i) { d.grow(i, str_at(delta, "partial_json")) },
+                _ => (),
+            }
+        },
+        "content_block_stop" => if d.at(.Call, slot) is .Some(i) { d.close(i) },
+        "message_delta" => {
+            if v.get_view("usage") is .Some(u) { anthropic_usage(mut d.usage, u) }
+            if v.get_view("delta") is .Some(delta) {
+                match str_at(delta, "stop_reason") {
+                    "" => (),
+                    "end_turn" | "stop_sequence" | "pause_turn" => d.stop = .Some(.End),
+                    "tool_use" => d.stop = .Some(.Tools),
+                    "max_tokens" | "model_context_window_exceeded" => d.stop = .Some(.Length),
+                    "refusal" | "sensitive" => {
+                        d.refused = .Some(if delta.get_view("stop_details") is .Some(details) { str_at(details, "explanation") } else { "" })
+                    },
+                    other => fail miss(.InvalidOutput, "The model stopped with $other."),
+                }
+            }
+        },
+        "message_stop" => d.ended = true,
+        "error" => fail miss_of_event(v),
+        _ => (),
+    }
+}
+
+/// Later events repeat some counts and leave out others.
+priv fn anthropic_usage(mut usage: Usage, v: std.json.Value) {
+    if v.get_view("input_tokens") is .Some(n) { usage.input = n.as_u64() ?? usage.input }
+    if v.get_view("output_tokens") is .Some(n) { usage.output = n.as_u64() ?? usage.output }
+    if v.get_view("cache_read_input_tokens") is .Some(n) { usage.cache_read = n.as_u64() ?? usage.cache_read }
+    if v.get_view("cache_creation_input_tokens") is .Some(n) { usage.cache_write = n.as_u64() ?? usage.cache_write }
+    if v.get_view("output_tokens_details") is .Some(details) { usage.reasoning = count_at(details, "thinking_tokens") }
+}

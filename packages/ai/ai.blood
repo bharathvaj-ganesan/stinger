@@ -1,0 +1,57 @@
+/// Asking a model: `complete`, `reply`, `stream` and `object`, over one service that an app
+/// provides once and a test replaces.
+namespace stinger.ai
+
+/// The seam between an app and its models. `Models.Live` asks them, `Models.Scripted` answers by
+/// itself. Call the functions of this package rather than the service.
+pub shareable service Models {
+    /// The whole answer. An attempt that fails is repeated while that may help.
+    fn reply(model: Model, request: Request) -> Reply fails { Failure }
+    /// The answer, with every piece of it given to `on` as it arrives. Once a piece was given out the
+    /// call is not repeated. When `on` returns false the rest is not waited for, and the reply holds
+    /// what there is, with `Stop.Cancelled`.
+    fn stream(model: Model, request: Request, on: |Event| -> bool) -> Reply fails { Failure }
+    /// One vector for each text, in their order.
+    fn embed(account: Account, model: str, texts: Vec<str>) -> Vec<Vec<f32>> fails { Failure }
+    /// The answers of a model that only judges. See `classify`.
+    fn classify(model: Model, case: Case) -> Verdict fails { Failure }
+}
+
+/// Asks the providers through `http.Client`. To see an answer while it is written, provide
+/// `http.Client.Live`: `http.ClientFetch` waits for the end.
+pub layer Models.Live: Models needs { http.Client, std.sys.Clock, std.sys.Random } {
+    fn reply(model: Model, request: Request) -> Reply fails { Failure } { ask_live(model, request, false, |_| true)? }
+    fn stream(model: Model, request: Request, on: |Event| -> bool) -> Reply fails { Failure } { ask_live(model, request, true, on)? }
+    fn embed(account: Account, model: str, texts: Vec<str>) -> Vec<Vec<f32>> fails { Failure } { embed_live(account, model, texts)? }
+    fn classify(model: Model, case: Case) -> Verdict fails { Failure } { classify_live(model, case)? }
+}
+
+/// The text a model answers to a prompt.
+pub fn complete(model: Model, prompt: str) -> str needs { Models } fails { Failure } {
+    Models.reply(model, Request.ask(prompt))?.text()
+}
+
+/// A model's whole answer to a conversation.
+pub fn reply(model: Model, request: Request) -> Reply needs { Models } fails { Failure } { Models.reply(model, request)? }
+
+/// A model's answer as it writes it. See `Models.stream`.
+pub fn stream(model: Model, request: Request, on: |Event| -> bool) -> Reply needs { Models } fails { Failure } {
+    Models.stream(model, request, on)?
+}
+
+/// A vector for each text, from a model of an OpenAI-style endpoint or a gateway. "" takes OpenAI's
+/// `text-embedding-3-small`. Providers limit how many texts fit in one request.
+pub fn embed(account: Account, texts: Vec<str>, model: str = "") -> Vec<Vec<f32>> needs { Models } fails { Failure } {
+    Models.embed(account, model, texts)?
+}
+
+/// Asks for one word and says how long it took, to try an account out.
+pub fn check(model: Model) -> u64 needs { Models, std.sys.Clock } fails { Failure } {
+    let started = std.sys.Clock.now()
+    let request = Request {
+        messages: [user("Say OK.")], system: "Answer with one word.", max_tokens: .Some(16), cache: .Off,
+        limits: Limits { timeout_ms: 15_000, attempts: 1 },
+    }
+    let _ = Models.reply(model, request)?
+    (std.sys.Clock.now() - started) / 1_000_000
+}
