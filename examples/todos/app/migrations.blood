@@ -18,5 +18,6 @@ pub fn migrations() -> Vec<sql.Migration> {
                 CREATE INDEX todos_account ON todos (account_id);
                 """,
         },
+        sql.Migration { version: 9, name: "account_names", up: stinger.auth.schema_3() },
     ]
 }

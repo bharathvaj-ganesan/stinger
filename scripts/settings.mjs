@@ -43,6 +43,22 @@ try {
     await looks('account')
   })
 
+  await step('a name is saved as it was typed, and the account menu shows it', async () => {
+    const name = `Ada $& $$ "L"`
+    await fill('[name=name]', name); await t.enter()
+    await t.until(`${news}.includes('Name saved')`)
+    await t.open('/')
+    await t.until(`document.querySelector('.account').innerText.includes(${JSON.stringify(name)})`)
+    await t.open('/admin/jobs')
+    assert.equal(await t.run(`document.querySelector('#account [aria-current=page]').innerText.trim()`), 'Admin')
+    await t.ready()
+    await t.click('.account')
+    await t.until(`document.querySelector('#account').matches(':popover-open')`)
+    await t.shot('admin-current')
+    await t.open('/settings/account'); await t.ready()
+    assert.equal(await t.run(`document.querySelector('[name=name]').value`), name)
+  })
+
   await step('the search finds a single setting, and Enter on it opens its section', async () => {
     await key('/', 'Slash', 0, 191)
     await t.until(`document.activeElement.matches('[type=search]')`)

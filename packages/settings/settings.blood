@@ -42,7 +42,8 @@ pub layer Settings.Live: Settings
         http.Response.empty(303).with_header("Location", first)
     }
     fn account() -> http.Response fails { http.Answered } {
-        stinger.shell.open_from("/settings/account", AccountPage { me: stinger.auth.Me.info()?, sessions: stinger.ui.Loaded.ready(stinger.auth.Me.sessions()?) }, PROGRAM)?
+        let me = stinger.auth.Me.info()?
+        stinger.shell.open_from("/settings/account", AccountPage { name: me.name.clone(), me, sessions: stinger.ui.Loaded.ready(stinger.auth.Me.sessions()?) }, PROGRAM)?
     }
     fn appearance() -> http.Response fails { http.Answered } { stinger.shell.open_plain("/settings/appearance", "Appearance", appearance_content())? }
     fn security() -> http.Response fails { http.Answered } {

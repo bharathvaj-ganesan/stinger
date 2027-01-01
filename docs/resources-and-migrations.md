@@ -6,11 +6,11 @@ A *resource* is a table, the rules for it and its JSON API. This page adds one b
 ## 1. The table
 
 Add a migration to the end of the list in `app/migrations.blood`. The framework's own tables have the versions 1 to 7 and the
-example's todos have 8, so this is 9:
+example has 8 and 9, so this is 10:
 
 ```blood
 sql.Migration {
-    version: 9,
+    version: 10,
     name: "notes",
     up: """
         CREATE TABLE notes (

@@ -7,8 +7,8 @@ fn demo() -> Config {
     }
 }
 
-fn opened(path: str, admin: bool = false) -> str {
-    provide { stinger.page.Assets.None } { frame(path, Person { email: "ada@example.com", admin }, demo(), html.Attrs.new().set("data-page", "count"), html"<p>7</p>").into_str() }
+fn opened(path: str, admin: bool = false, name: str = "") -> str {
+    provide { stinger.page.Assets.None } { frame(path, Person { email: "ada@example.com", name: name.clone(), admin }, demo(), html.Attrs.new().set("data-page", "count"), html"<p>7</p>").into_str() }
 }
 
 test "a page stands in the frame with a state of its own" {
@@ -25,6 +25,12 @@ test "everyone sees their own pages, and the one they are on" {
     // Signing out is the first thing in the account menu.
     let menu = member.split("role=\"menu\"")[1]
     assert (menu.find("Sign out") ?? 999999) < (menu.find("Commands") ?? 0) && (menu.find("Commands") ?? 999999) < (menu.find("Settings") ?? 0)
+}
+
+test "a page that only the menus have is the current one there, and a name stands in place of the email" {
+    let page = opened("/jobs/7", true, "Ada")
+    assert page.contains("href=\"/jobs\" aria-current=\"page\"") && !opened("/", true).contains("href=\"/jobs\" aria-current")
+    assert page.contains("Account of Ada") && !page.contains("ada@example.com") && opened("/").contains("Account of ada@example.com")
 }
 
 test "a page that is full has no sidebar, and a section has that of the settings" {
@@ -46,7 +52,7 @@ test "the settings are searched by name, by single setting and by other words" {
 
 fn menu(admin: bool = false) -> Commands {
     let pages: Vec<Destination> = [p.clone() for p in Places.pages("") if !p.admin || admin]
-    let s = Commands { entries: entries(demo(), pages, Places.sections(""), admin) }
+    let s = Commands { entries: entries("/jobs/7", demo(), pages, Places.sections(""), admin) }
     hear(mut s, .Open { open: true })
     s
 }

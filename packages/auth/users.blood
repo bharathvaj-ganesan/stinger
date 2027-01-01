@@ -41,7 +41,7 @@ pub layer Users.Live(key: Option<std.Redacted<str>>): Users
     fn list(after: Option<str>, req: http.Request) -> Users.List fails { http.Answered } {
         check_key(key, req)?
         let from = after ?? ""
-        let found = stinger.http.db(try sql"SELECT id, email, role, created_at FROM accounts WHERE id > $from ORDER BY id LIMIT $PAGE".query_as<Account>())?
+        let found = stinger.http.db(try sql"SELECT id, email, name, role, created_at FROM accounts WHERE id > $from ORDER BY id LIMIT $PAGE".query_as<Account>())?
         Users.List { users: [info_of(a) for a in found], next: if found.len() == PAGE { found[found.len() - 1].id.clone() } else { "" } }
     }
 
@@ -50,7 +50,7 @@ pub layer Users.Live(key: Option<std.Redacted<str>>): Users
         stinger.http.valid(user)?
         let hash = Passwords.hash(user.password) catch { PasswordsBusy { .. } => fail busy() }
         let id = match try std.Uuid.v7() { .Ok(new) => "$new", .Err(_) => fail stinger.http.problem(503, "no_randomness", "Try again.") }
-        let account = Account { id, email: same_email(user.email), role: if user.super_admin { SUPER_ADMIN } else { MEMBER }, created_at: std.time.format_rfc3339(std.sys.Clock.wall()) }
+        let account = Account { id, email: same_email(user.email), name: "", role: if user.super_admin { SUPER_ADMIN } else { MEMBER }, created_at: std.time.format_rfc3339(std.sys.Clock.wall()) }
         let made = match try add_account(account, hash) {
             .Err(.UniqueViolation) => fail stinger.http.problem(409, "already_exists", "An account with this email exists already."),
             other => stinger.http.db(other)?,
@@ -75,7 +75,7 @@ priv fn add_account(a: Account, hash: str) -> Account needs { sql.Db } fails { s
     })?
 }
 
-priv fn info_of(a: Account) -> Me.Info { Me.Info { id: a.id.clone(), email: a.email.clone(), super_admin: a.role == SUPER_ADMIN, created_at: a.created_at.clone() } }
+priv fn info_of(a: Account) -> Me.Info { Me.Info { id: a.id.clone(), email: a.email.clone(), name: a.name.clone(), super_admin: a.role == SUPER_ADMIN, created_at: a.created_at.clone() } }
 
 priv fn check_key(key: Option<std.Redacted<str>>, req: http.Request) fails { http.Answered } {
     let .Some(right) = key else { fail stinger.http.problem(404, "not_found", "") }

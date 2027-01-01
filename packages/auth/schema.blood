@@ -29,3 +29,6 @@ pub fn schema_2() -> str {
         ALTER TABLE sessions ADD COLUMN last_seen_at BIGINT NOT NULL DEFAULT 0;
         """
 }
+
+/// What people are called. A project from before gets this with a migration of its own.
+pub fn schema_3() -> str { "ALTER TABLE accounts ADD COLUMN name TEXT NOT NULL DEFAULT '';" }

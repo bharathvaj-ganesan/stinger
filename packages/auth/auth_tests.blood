@@ -1,7 +1,7 @@
 /// Accounts, sessions and setup on both databases. Passwords use cheap parameters here.
 namespace stinger.auth
 
-fn schema() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "accounts", up: schema_1() }, sql.Migration { version: 2, name: "sessions", up: schema_2() }] }
+fn schema() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "accounts", up: schema_1() }, sql.Migration { version: 2, name: "sessions", up: schema_2() }, sql.Migration { version: 3, name: "account_names", up: schema_3() }] }
 
 @derive(http.Api, stinger.http.Declared)
 service Home {
@@ -88,7 +88,8 @@ fn setup_and_sessions() needs { http.App, sql.Db } fails { sql.Error } {
 
 fn sign_in() needs { http.App, sql.Db, crypto.Crypto, std.sys.Random } fails { sql.Error } {
     add_code("right")?
-    let _ = post("/setup", "code=right&email=ada%40example.com&password=correct+horse")
+    let _ = post("/setup", "code=right&name=+Ada+&email=ada%40example.com&password=correct+horse")
+    assert sql"SELECT name FROM accounts".scalar<str>()? == "Ada"
     let unknown = post("/login", "email=bob%40example.com&password=correct+horse")
     let wrong = post("/login", "email=ada%40example.com&password=wrong")
     assert unknown.status == 422
@@ -154,12 +155,13 @@ test "setup, sessions and signing in on postgres" {
 }
 
 fn claim(n: u64) -> str needs { sql.Db, Passwords, stinger.http.Current, std.sys.Clock, std.sys.Random } {
-    match try set_up("code$n", "person$n@example.com", "correct horse") { .Ok(.Done { .. }) => "won", .Ok(_) => "refused", .Err(_) => "failed" }
+    match try set_up("code$n", "", "person$n@example.com", "correct horse") { .Ok(.Done { .. }) => "won", .Ok(_) => "refused", .Err(_) => "failed" }
 }
 
 /// Many people claim a new deployment at once, each with a code that is right.
 fn race() -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error } {
     sql.exec_script(schema_1())?
+    sql.exec_script(schema_3())?
     for n in 0..8 { add_code("code$n")? }
     let results: Vec<str> = []
     provide { crypto.Unaudited, Passwords.Argon2(CHEAP, 8), stinger.http.Current.Live } {

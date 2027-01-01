@@ -10,7 +10,7 @@ priv fn frame(at: str, person: Person, c: Config, main: html.Attrs, content: htm
     let body = if here is .Some(i) { with_side("Settings", settings_side(at, c, sections), settings_page(sections[i], main, content)) }
         else if pages.any({ p => p.full && p.holds(at) }) { inside }
         else { with_side(c.brand, app_side(at, person, c, pages), inside) }
-    let menu = Commands { entries: entries(c, pages, sections, person.admin) }
+    let menu = Commands { entries: entries(at, c, pages, sections, person.admin) }
     html"""
         <a class="skip button" href="#content">Skip to the content</a>
         $body
@@ -45,7 +45,7 @@ priv fn app_side(at: str, person: Person, c: Config, pages: [Destination]) -> ht
     html"""
         <div class="side-head"><a class="brand grow" href="${c.home}">${c.brand}</a>${menu_button_with_keys()}</div>
         <nav class="side-nav" aria-label="Pages">${[nav_link(p, at) for p in pages if p.primary]}</nav>
-        <div class="side-foot">${account_menu(person, pages)}</div>
+        <div class="side-foot">${account_menu(at, person, pages)}</div>
         """
 }
 
@@ -56,9 +56,9 @@ priv fn nav_link(d: Destination, at: str) -> html.Html {
 priv fn keys_for(d: Destination) -> html.Attrs { if d.shortcut == "" { html.Attrs.new() } else { stinger.page.shortcut(d.shortcut) } }
 
 /// Signing out is first and so the farthest from the button, which is below.
-priv fn account_menu(person: Person, pages: [Destination]) -> html.Html {
+priv fn account_menu(at: str, person: Person, pages: [Destination]) -> html.Html {
     let name = called(person)
-    let others: Vec<html.Html> = [html"<a role=\"menuitem\" class=\"float-row\" href=\"${p.path}\" ${keys_for(p)}>${stinger.ui.icon(p.icon)}<span class=\"grow\">${p.label}</span>${html.when(p.shortcut != "") { keys_of(p.shortcut) }}</a>" for p in pages if !p.primary]
+    let others: Vec<html.Html> = [html"<a role=\"menuitem\" class=\"float-row\" href=\"${p.path}\" ${html.attr_if("aria-current", "page", p.holds(at))} ${keys_for(p)}>${stinger.ui.icon(p.icon)}<span class=\"grow\">${p.label}</span>${html.when(p.shortcut != "") { keys_of(p.shortcut) }}</a>" for p in pages if !p.primary]
     html"""
         <button type="button" class="float-row account" popovertarget="account" aria-haspopup="menu" aria-label="Account of $name"><span class="initial" aria-hidden="true">${initial(name)}</span><span class="grow">$name</span>${stinger.ui.icon(.More)}</button>
         <div class="float menu" popover role="menu" id="account" aria-label="Account">

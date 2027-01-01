@@ -2,7 +2,7 @@
 namespace stinger.auth
 
 @derive(std.Json, Eq, Show)
-pub struct Me.Info { pub id: str, pub email: str, pub super_admin: bool, pub created_at: str }
+pub struct Me.Info { pub id: str, pub email: str, pub name: str, pub super_admin: bool, pub created_at: str }
 
 @derive(std.Json, Eq, Show)
 pub struct Session {
@@ -15,6 +15,10 @@ pub struct Session {
     /// The one that asks.
     pub current: bool,
 }
+
+/// An empty name takes it away, and the email stands in its place.
+@derive(std.Json, stinger.http.Input)
+pub struct NewName { @stinger.http.Input(max: 100) pub name: str }
 
 @derive(std.Json, stinger.http.Input)
 pub struct NewPassword {
@@ -30,6 +34,10 @@ pub struct Leave { @stinger.http.Input(required: true, max: 200) pub password: s
 pub service Me {
     @http.get(path: "/") @stinger.http.session
     fn info() -> Me.Info fails { http.Answered }
+
+    @http.put(path: "/name", max_body: 8192) @stinger.http.session
+    @http.body(input)
+    fn rename(input: NewName) -> Me.Info fails { http.Answered }
 
     /// The newest first.
     @http.get(path: "/sessions") @stinger.http.session
@@ -69,6 +77,14 @@ pub layer Me.Live: Me
     needs { sql.Db, Passwords, stinger.limits.Store, ThisSession, Leaving, stinger.http.Current, std.sys.Clock, std.sys.Random, std.Log } {
     fn info() -> Me.Info fails { http.Answered } {
         info_of(current_account()?)
+    }
+
+    fn rename(input: NewName) -> Me.Info fails { http.Answered } {
+        stinger.http.valid(input)?
+        let account = current_account()?
+        let name = input.name.trim()
+        let _ = stinger.http.db(try sql"UPDATE accounts SET name = $name WHERE id = ${account.id}".exec())?
+        info_of(Account { name, ..account })
     }
 
     fn sessions() -> Vec<Session> fails { http.Answered } {

@@ -5,6 +5,8 @@ namespace stinger.settings
 pub struct AccountPage {
     priv me: stinger.auth.Me.Info,
     priv sessions: stinger.ui.Loaded<Vec<stinger.auth.Session>>,
+    /// What is typed as the name.
+    priv name: str,
     priv current: str = "",
     priv new: str = "",
     priv errors: Vec<stinger.http.FieldError> = [],
@@ -13,6 +15,9 @@ pub struct AccountPage {
 
 @derive(std.Json)
 pub enum AccountPage.Msg {
+    Name { text: str },
+    Rename,
+    Renamed { reply: stinger.page.Reply<stinger.auth.Me.Info> },
     Current { text: str },
     New { text: str },
     Change,
@@ -29,6 +34,13 @@ priv const ME: stinger.auth.Me.Calls = stinger.auth.Me.Calls { base: "/api/me" }
 
 pub fn AccountPage.on(mut s: AccountPage, move msg: AccountPage.Msg, mut cmds: stinger.page.Commands<AccountPage.Msg>) {
     match move msg {
+        .Name { text } => { s.name = text; s.errors.retain({ e => e.field != "name" }) },
+        .Rename => {
+            let input = stinger.auth.NewName { name: s.name.clone() }
+            s.errors = stinger.http.Input.problems(input)
+            if s.errors.is_empty() && s.doing.start("name") { cmds.call(ME.rename(input), { move reply => AccountPage.Msg.Renamed { reply } }) }
+        },
+        .Renamed { reply } => if s.doing.end("name", reply, mut cmds, done: "Name saved", failed: "The name was not saved") is .Some(me) { s.name = me.name.clone(); s.me = me },
         .Current { text } => { s.current = text; s.errors.retain({ e => e.field != "current" }) },
         .New { text } => { s.new = text; s.errors.retain({ e => e.field != "new" }) },
         .Change => {
@@ -71,10 +83,20 @@ impl stinger.page.Page for AccountPage {
             <div>${stinger.ui.submit("Change password", busy: s.doing.is("password"))}</div>
             </form>
             """
+        let name = html"""
+            <form class="stack" ${stinger.page.submit(AccountPage.Msg.Rename)}>
+            ${stinger.ui.field("Name", stinger.page.limits(stinger.auth.NewName.fields().name).set("autocomplete", "name").set("value", s.name), stinger.ui.error_of(s.errors, "name"),
+                about: "What this app calls you. Without one it is your email.", on: .Some(stinger.page.input({ text => AccountPage.Msg.Name { text: text.clone() } })))}
+            <div>${stinger.ui.submit("Save", busy: s.doing.is("name"))}</div>
+            </form>
+            """
+        let called = if s.me.name == "" { s.me.email.clone() } else { s.me.name.clone() }
+        let role = if s.me.super_admin { "Super admin" } else { "Member" }
         let sessions = stinger.ui.loaded_list(s.sessions, "the sessions", stinger.ui.empty("No sessions", ""),
             loading: stinger.ui.skeleton_list(2), retry: stinger.page.click(AccountPage.Msg.Reload)) { list => stinger.ui.list("Sessions", [session_row(x, s.doing.is(x.id)) for x in list]) }
         html"""
-            ${stinger.ui.card(stinger.ui.item(s.me.email, text: if s.me.super_admin { "Super admin" } else { "Member" }, start: html"<span class=\"initial large\" aria-hidden=\"true\">${stinger.shell.initial(s.me.email)}</span>"))}
+            ${stinger.ui.card(stinger.ui.item(called, text: if s.me.name == "" { role } else { "${s.me.email} · $role" }, start: html"<span class=\"initial large\" aria-hidden=\"true\">${stinger.shell.initial(called)}</span>"))}
+            ${stinger.ui.card(name, title: "Your name")}
             ${stinger.ui.card(password, title: "Change password", text: "This signs you out everywhere else.")}
             <div ${stinger.page.on_return(AccountPage.Msg.Reload)}>${stinger.ui.card(sessions, title: "Sessions", text: "Where you are signed in.", flush: true,
                 actions: stinger.ui.button("Sign out everywhere", stinger.ui.opens("end-all"), look: .Outline, size: .Small))}</div>

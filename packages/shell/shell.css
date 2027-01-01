@@ -51,6 +51,7 @@
   .commands-groups > button { min-height: 1.75rem; flex-shrink: 0; font-size: var(--text-small); }
   .commands-list { height: min(22rem, 50dvh); padding: 0.25rem 0.5rem 0.5rem; }
   .commands-list .float-row { min-height: 2.5rem; color: inherit; }
+  .commands-list .float-row[aria-current] { font-weight: 600; }
   .commands-list .float-row > .icon { visibility: visible; }
   .commands-list .float-row:is(:hover):not([data-active]) { background: color-mix(in oklch, var(--muted) 50%, transparent); }
   .commands .finder-none { position: absolute; inset: 9rem 0 auto; }

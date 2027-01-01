@@ -2,7 +2,14 @@
 namespace stinger.auth
 
 @derive(sql.Row, Eq, Show)
-pub struct Account { pub id: str, pub email: str, pub role: str, pub created_at: str }
+pub struct Account {
+    pub id: str,
+    pub email: str,
+    /// What to call them, or "".
+    pub name: str,
+    pub role: str,
+    pub created_at: str,
+}
 
 /// The first account. It may do everything, including what is only for the people who run the app.
 pub const SUPER_ADMIN: str = "super_admin"
@@ -62,7 +69,7 @@ pub fn end_session(token: str) needs { sql.Db, stinger.http.Current } fails { ht
 /// The account of the caller, for pages that show who is signed in.
 pub fn current_account() -> Account needs { sql.Db, stinger.http.Current } fails { http.Answered } {
     let .Some(caller) = stinger.http.Current.caller() else { fail stinger.http.problem(401, "unauthenticated", "This needs a signed-in caller.") }
-    stinger.http.db(try sql"SELECT id, email, role, created_at FROM accounts WHERE id = ${caller.id}".query_one<Account>())?
+    stinger.http.db(try sql"SELECT id, email, name, role, created_at FROM accounts WHERE id = ${caller.id}".query_one<Account>())?
 }
 
 @derive(sql.Row)
@@ -117,7 +124,7 @@ pub fn open_setup() -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.
 pub enum SetUp { Done { account_id: str }, WrongCode, Closed }
 
 /// Makes the first account. Of any number of attempts at the same time, one wins.
-pub fn set_up(code: str, email: str, password: str) -> SetUp
+pub fn set_up(code: str, name: str, email: str, password: str) -> SetUp
     needs { sql.Db, Passwords, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { http.Answered } {
     if !stinger.http.db(try needs_setup())? { return .Closed }
     let key = "code:${digest(code.trim())}"
@@ -125,7 +132,7 @@ pub fn set_up(code: str, email: str, password: str) -> SetUp
     let hash = Passwords.hash(password) catch { PasswordsBusy { .. } => fail busy() }
     let id = match try std.Uuid.v7() { .Ok(new) => "$new", .Err(_) => fail stinger.http.problem(503, "no_randomness", "Try again.") }
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
-    match try first_account(Account { id: id.clone(), email: same_email(email), role: SUPER_ADMIN, created_at: now }, hash) {
+    match try first_account(Account { id: id.clone(), email: same_email(email), name: name.trim(), role: SUPER_ADMIN, created_at: now }, hash) {
         .Ok(_) => .Done { account_id: id },
         .Err(.UniqueViolation) => .Closed,
         .Err(e) => { let _ = stinger.http.db(Result<i64, sql.Error>.Err(e))?; .Closed },
@@ -137,6 +144,6 @@ priv fn first_account(a: Account, hash: str) -> i64 needs { sql.Db } fails { sql
         // Everyone inserts the same key, so the database lets one transaction through.
         let _ = tx.exec(sql"INSERT INTO setup (key) VALUES (${"done"})")?
         let _ = tx.exec(sql"DELETE FROM setup WHERE key <> ${"done"}")?
-        tx.exec(sql"INSERT INTO accounts (id, email, password_hash, role, created_at) VALUES (${a.id}, ${a.email}, $hash, ${a.role}, ${a.created_at})")?
+        tx.exec(sql"INSERT INTO accounts (id, email, name, password_hash, role, created_at) VALUES (${a.id}, ${a.email}, ${a.name}, $hash, ${a.role}, ${a.created_at})")?
     })?
 }

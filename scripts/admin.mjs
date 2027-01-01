@@ -138,6 +138,13 @@ try {
     await t.until(`${text('main')}.includes('No job fits')`)
     await press('Clear the filters')
     await t.until(`document.querySelectorAll('tbody tr').length === 3`)
+    // A name that no job has is a choice only as long as it is chosen.
+    const choices = `[...document.querySelectorAll('[name=name] option')].map(e => e.value)`
+    await t.open('/admin/jobs?name=gone'); await ready()
+    assert.ok(await t.run(`${choices}.includes('gone') && document.querySelector('[name=name]').value === 'gone'`))
+    await press('Clear the filters')
+    await t.until(`!${choices}.includes('gone') && document.querySelector('[name=name]').value === ''`)
+    await go('/admin/jobs')
     await everywhere('jobs')
     // The menu of a row, with the keyboard alone.
     await t.run(`document.querySelector('tbody tr .icon-only').focus()`)
