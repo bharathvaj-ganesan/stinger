@@ -57,10 +57,12 @@
   let placing = false
 
   function place(menu, x, y, above = y) {
-    const { width, height } = menu.getBoundingClientRect()
-    root.style.setProperty('--place-x', `${Math.max(8, Math.min(x, innerWidth - width - 8))}px`)
-    root.style.setProperty('--place-y', `${Math.max(8, y + height + 8 > innerHeight ? above - height : y)}px`)
+    const put = (x, y) => { root.style.setProperty('--place-x', `${x}px`); root.style.setProperty('--place-y', `${y}px`) }
+    // In the corner it has the size it likes.
     root.dataset.place = ''
+    put(0, 0)
+    const { width, height } = menu.getBoundingClientRect()
+    put(Math.max(8, Math.min(x, innerWidth - width - 8)), Math.max(8, y + height + 8 > innerHeight ? above - height : y))
   }
 
   function openAt(menu, x, y) {
