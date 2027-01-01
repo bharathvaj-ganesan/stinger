@@ -1,0 +1,16 @@
+namespace stinger.jobs
+
+test "every state allows exactly these actions" {
+    assert State.Created.actions() == [.Cancel, .Delete]
+    assert State.Active.actions() == [.Cancel, .Delete]
+    assert State.Completed.actions() == [.Rerun, .Delete]
+    assert State.Failed.actions() == [.Retry, .Rerun, .Delete]
+    assert State.Cancelled.actions() == [.Retry, .Resume, .Delete]
+    for s in STATES {
+        assert State.parse(s.text()) == .Some(s)
+        assert std.json.encode(s) == "\"${s.text()}\""
+        assert s.is_final() == (s.actions().contains(.Cancel) == false)
+    }
+    assert State.parse("Created") is .None
+    for a in ACTIONS { assert std.json.encode(a) == "\"${a.text()}\"" }
+}

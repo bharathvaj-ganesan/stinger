@@ -1,0 +1,184 @@
+/// Every change of a job's row. Each names the state it expects in the same statement, so whoever
+/// comes second changes nothing.
+///
+/// The retry policy and the transitions follow Groot's `packages/jobs/src/server/transitions.ts`
+/// (Ashik Nesin, MIT).
+namespace stinger.jobs
+
+/// The longest wait for a job or between its retries.
+const YEAR_SECONDS: u64 = 31_536_000
+/// Waits between retries grow up to this.
+const MAX_BACKOFF_MS: u64 = 86_400_000
+const MAX_RETRIES: u64 = 1_000_000
+const MAX_TEXT: u64 = 16_384
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+pub fn stinger.jobs.internal.enqueue<T: std.Json>(kind: Kind, input: T, options: Options) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Wake } fails { sql.Error } {
+    insert(kind, std.json.encode(input), options)?
+}
+
+pub fn stinger.jobs.internal.enqueue_bare(kind: Kind, options: Options) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Wake } fails { sql.Error } {
+    insert(kind, "{}", options)?
+}
+
+/// The only insert into the queue. It runs in whatever transaction `sql.Db` stands for.
+priv fn insert(kind: Kind, input: str, options: Options) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Wake } fails { sql.Error } {
+    let now = now_ms()
+    let seconds = std.num.min(options.delay_seconds ?? kind.delay_seconds, YEAR_SECONDS)
+    let run_at = match options.run_at { .Some(t) => t.ns / 1_000_000, .None => now + seconds.to_i64() * 1000 }
+    let retries = std.num.min(options.retries ?? kind.retries, MAX_RETRIES)
+    let retry_delay = std.num.min(options.retry_delay_seconds ?? kind.retry_delay_seconds, YEAR_SECONDS)
+    let timeout = std.num.clamp(options.timeout_seconds ?? kind.timeout_seconds, 1, YEAR_SECONDS)
+    // The job that holds the key may end between the two statements, which frees the key.
+    for _ in 0..5 {
+        let id = match try std.Uuid.v7() { .Ok(new) => "$new", .Err(_) => fail sql.Error.Internal }
+        let added = sql"""
+            INSERT INTO jobs_queue (id, name, input, state, priority, retries, retries_used, retry_delay_seconds, timeout_seconds,
+                singleton_key, attempts, run_at, created_at)
+            VALUES ($id, ${kind.name}, $input, 'created', ${options.priority ?? kind.priority}, $retries, 0, $retry_delay, $timeout,
+                ${options.singleton_key}, 0, $run_at, $now)
+            ON CONFLICT DO NOTHING
+            """.exec()?
+        if added == 1 {
+            if run_at <= now { Wake.notify() }
+            return id
+        }
+        let holder = sql"""
+            SELECT id FROM jobs_queue
+            WHERE name = ${kind.name} AND singleton_key = ${options.singleton_key} AND state IN ('created', 'active')
+            """.scalar_opt<str>()?
+        if holder is .Some(other) { return other.clone() }
+    }
+    fail sql.Error.Busy
+}
+
+/// A job that a worker holds. `attempts` counts how often the job was claimed, so it tells this
+/// attempt from every other.
+@derive(Eq, Show, sql.Row)
+priv struct Claimed {
+    id: str, name: str, input: str, attempts: i64, priority: i64, run_at: i64,
+    retries: i64, retries_used: i64, retry_delay_seconds: i64, timeout_seconds: i64,
+}
+
+priv fn run_of(c: Claimed) -> Run { Run { job_id: c.id.clone(), name: c.name.clone(), attempt: c.attempts.to_u64() } }
+
+/// Takes up to `limit` jobs that are due, highest priority first and then oldest first. One
+/// statement chooses and marks them, so no two callers get the same attempt.
+priv fn claim(names: [str], limit: u64) -> Vec<Claimed> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if names.is_empty() || limit == 0 { return [] }
+    let now = now_ms()
+    // PostgreSQL passes over rows another process is claiming instead of waiting for them, and
+    // `ARRAY(..)` makes it choose only once.
+    let (from, until) = if sql.Db.dialect() is .Postgres { ("= ANY(ARRAY(", "FOR UPDATE SKIP LOCKED))") } else { ("IN (", ")") }
+    let mine = sql"""
+        UPDATE jobs_queue SET state = 'active', attempts = attempts + 1, started_at = $now, deadline_at = $now + timeout_seconds * 1000
+        WHERE state = 'created' AND id ${sql.frag(from)}
+            SELECT id FROM jobs_queue WHERE state = 'created' AND run_at <= $now AND name IN ${sql.list(names)}
+            ORDER BY priority DESC, run_at, id LIMIT $limit ${sql.frag(until)}
+        RETURNING id, name, input, attempts, priority, run_at, retries, retries_used, retry_delay_seconds, timeout_seconds
+        """.returning_all<Claimed>()?
+    mine.sort_by { (a: Claimed, b: Claimed) -> Ordering => b.priority.cmp(a.priority).then(a.run_at.cmp(b.run_at)).then(a.id.cmp(b.id)) }
+    mine
+}
+
+/// How a worker says an attempt ended.
+@derive(Eq, Show)
+priv enum End {
+    Done { output: str },
+    /// Tried again while retries remain.
+    Failed { error: str },
+    /// Not tried again.
+    Hopeless { error: str },
+}
+
+/// Writes the end of an attempt with its log line, and returns the new state. `None` means that the
+/// job has moved on without this attempt: it was cancelled, deleted, or its time ran out.
+priv fn settle(c: Claimed, end: End, took_ms: Option<i64> = .None) -> Option<State>
+    needs { sql.Db, std.sys.Clock, std.Log } fails { sql.Error } {
+    let now = now_ms()
+    let still_mine = sql"WHERE id = ${c.id} AND state = 'active' AND attempts = ${c.attempts}"
+    let again = end is .Failed && c.retries_used < c.retries
+    let (state, change, error): (State, sql.Query, str) = match end {
+        .Done { output } => (.Completed, sql"state = 'completed', finished_at = $now, output = $output, error = NULL", ""),
+        .Failed { error } | .Hopeless { error } => {
+            let why = clean(error)
+            if again {
+                let wait = backoff_ms(c.retry_delay_seconds.to_u64(), c.retries_used.to_u64())
+                (.Created, sql"state = 'created', run_at = ${now + wait}, started_at = NULL, finished_at = NULL, retries_used = retries_used + 1, error = $why", why)
+            } else { (.Failed, sql"state = 'failed', finished_at = $now, error = $why", why) }
+        },
+    }
+    let level: std.log.Level = if state is .Completed { .Info } else if again { .Warn } else { .Error }
+    let message = match state { .Completed => "Attempt ${c.attempts} completed", .Created => "Attempt ${c.attempts} failed and will be retried: $error", _ => "Attempt ${c.attempts} failed: $error" }
+    let data = match took_ms { .Some(ms) => "{\"duration_ms\":$ms}", .None => "{}" }
+    let moved = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let changed = tx.exec(sql"UPDATE jobs_queue SET $change, deadline_at = NULL $still_mine")? == 1
+        if changed { provide { sql.InTx(tx.id()) } { store_log(c.id, level, message, data, now)? } }
+        changed
+    })?
+    if !moved { return .None }
+    std.Log.log(level, "stinger.jobs", message, [.Str("job", c.name), .Str("job_id", c.id)])
+    .Some(state)
+}
+
+/// `delay * 2^used`, up to a day.
+priv fn backoff_ms(delay_seconds: u64, used: u64) -> i64 {
+    std.num.min(schedule.sat_shl_u64(std.num.min(delay_seconds, YEAR_SECONDS) * 1000, used), MAX_BACKOFF_MS).to_i64()
+}
+
+/// Gives an unfinished attempt back, without using up a retry, so another process can make it.
+priv fn release(c: Claimed) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql"""
+        UPDATE jobs_queue SET state = 'created', run_at = ${now_ms()}, started_at = NULL, deadline_at = NULL
+        WHERE id = ${c.id} AND state = 'active' AND attempts = ${c.attempts}
+        """.exec()? == 1
+}
+
+/// Ends the attempts whose time ran out: their process died, or they still run and nobody waits for
+/// them any more. Returns how many.
+priv fn recover() -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { sql.Error } {
+    let now = now_ms()
+    let recovered = 0u64
+    while true {
+        let late = sql"""
+            SELECT id, name, '' AS input, attempts, priority, run_at, retries, retries_used, retry_delay_seconds, timeout_seconds
+            FROM jobs_queue WHERE state = 'active' AND deadline_at <= $now ORDER BY deadline_at LIMIT 100
+            """.query_as<Claimed>()?
+        for c in late { if settle(c, .Failed { error: "Timed out after ${c.timeout_seconds} seconds." })? is .Some { recovered += 1 } }
+        if late.len() < 100 { return recovered }
+    }
+    recovered
+}
+
+/// Deletes completed and cancelled jobs that ended long ago, with their logs. Failed jobs stay until
+/// someone deletes them.
+priv fn clean_up(keep_days: u64) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let before = now_ms() - std.num.min(keep_days, 36_500).to_i64() * 86_400_000
+    let gone = 0u64
+    for state in ["completed", "cancelled"] { gone += delete_where(sql"state = $state AND finished_at < $before")? }
+    gone
+}
+
+/// Deletes in small statements, so that other writers get their turn. The logs go with the job.
+priv fn delete_where(what: sql.Query) -> u64 needs { sql.Db } fails { sql.Error } {
+    let gone = 0u64
+    while true {
+        let n = sql"DELETE FROM jobs_queue WHERE id IN (SELECT id FROM jobs_queue WHERE $what LIMIT 500)".exec()?
+        gone += n.to_u64()
+        if n == 0 { break }
+    }
+    gone
+}
+
+/// PostgreSQL has no NUL character and refuses a statement that carries one.
+priv fn no_nul(text: str) -> str { text.replace("\0", "") }
+
+/// What a handler said, short enough to show in a page.
+priv fn clean(text: str) -> str {
+    let out = no_nul(text)
+    if out.len() <= MAX_TEXT { out } else { "${out[0..out.floor_char_boundary(MAX_TEXT)].clone()}..." }
+}

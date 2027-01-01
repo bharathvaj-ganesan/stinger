@@ -1,0 +1,197 @@
+/// The API as an administrator calls it, on SQLite and on PostgreSQL.
+namespace stinger.jobs
+
+fn ask(method: http.Method, path: str, body: str = "") -> http.Response needs { http.App } {
+    http.call(method, path, "Authorization: Bearer root", body)
+}
+fn body_of(res: http.Response) -> str { match res.body { .Text(t) => t.clone(), _ => "" } }
+/// `409 job_key_taken`, or only the status when it is not a problem.
+fn code_of(res: http.Response) -> str {
+    match try std.json.decode<stinger.http.Problem>(body_of(res)) { .Ok(p) if p.code != "" => "${res.status} ${p.code}", _ => "${res.status}" }
+}
+fn field_of(res: http.Response) -> str {
+    match try std.json.decode<stinger.http.Problem>(body_of(res)) { .Ok(p) if !p.errors.is_empty() => p.errors[0].field.clone(), _ => "" }
+}
+fn listed(query: str) -> str needs { http.App } fails { std.json.Bad } {
+    let page = std.json.decode<Page>(body_of(ask(.Get, "/$query")))?
+    let names: Vec<str> = [j.name.clone() for j in page.jobs]
+    "${page.total}: ${std.text.join(names, " ")}"
+}
+fn added(body: str) -> str needs { http.App } fails { std.json.Bad } {
+    let res = ask(.Post, "/", body)
+    assert res.status == 201
+    std.json.decode<Enqueued>(body_of(res))?.id
+}
+
+fn only_for_administrators() needs { http.App } {
+    for rule in admin_rules("") {
+        assert rule.access == .Admin
+        let path = rule.path.replace("{id}", "x").replace("{name}", "x").replace("{state}", "failed")
+        assert code_of(http.call(rule.method, path)) == "401 unauthenticated"
+        assert code_of(http.call(rule.method, path, "Authorization: Bearer member")) == "403 forbidden"
+    }
+    assert admin_rules("").len() == 17
+}
+
+fn adds_and_shows() needs { http.App, Registry, Zones, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { std.json.Bad, sql.Error } {
+    let id = added("{\"name\":\"send\",\"input\":{\"to\":\"talk\"},\"priority\":4,\"singleton_key\":\"k\"}")?
+    assert added("{\"name\":\"send\",\"input\":{\"to\":\"ada\"},\"singleton_key\":\"k\"}")? == id
+    let before = std.json.decode<Detail>(body_of(ask(.Get, "/$id")))?
+    assert before.job == Job {
+        id: id.clone(), name: "send", state: .Created, priority: 4, attempts: 0, retries: 2, retries_used: 0, retry_delay_seconds: 10, timeout_seconds: 30,
+        singleton_key: .Some("k"), run_at: "2026-01-01T00:00:00Z", started_at: .None, finished_at: .None, created_at: "2026-01-01T00:00:00Z", error: .None,
+    }
+    assert "${before.input}" == "{\"to\":\"talk\"}"
+    assert before.output is .Null
+    pass(1)
+    let _ = run_tick()?
+    let after = std.json.decode<Detail>(body_of(ask(.Get, "/$id")))?
+    assert (after.job.state, "${after.output}") == (.Completed, "{\"count\":1}")
+    assert after.job.finished_at == .Some("2026-01-01T00:00:01Z")
+
+    let lines = std.json.decode<Vec<LogLine>>(body_of(ask(.Get, "/$id/logs")))?
+    assert [l.id for l in lines] == [1, 2, 3]
+    assert "${lines[1].data}".contains("\"colour\":\"blue\"")
+    assert std.json.decode<Vec<LogLine>>(body_of(ask(.Get, "/$id/logs?after=2")))?.len() == 1
+    assert std.json.decode<Vec<LogLine>>(body_of(ask(.Get, "/$id/logs?limit=2")))?.len() == 2
+    assert std.json.decode<Vec<LogLine>>(body_of(ask(.Get, "/$id/logs?after=3")))?.is_empty()
+    assert code_of(ask(.Get, "/nobody")) == "404 job_not_found"
+    assert code_of(ask(.Get, "/nobody/logs")) == "404 job_not_found"
+
+    // A job without input needs none.
+    let _ = added("{\"name\":\"work.sweep\"}")?
+    let _ = insert(Kind { name: "elsewhere" }, "{}", .{})?
+    assert body_of(ask(.Get, "/names")) == "[\"elsewhere\",\"nightly\",\"send\",\"work.sweep\"]"
+    for path in ["/%00", "/%00/logs", "/?search=%00", "/?name=%00"] { assert ask(.Get, path).status < 500 }
+    assert std.json.decode<Vec<Kind>>(body_of(ask(.Get, "/kinds")))? == Registry.kinds()
+}
+
+fn refuses_bad_orders() needs { http.App, sql.Db } fails { sql.Error } {
+    let wrong = ask(.Post, "/", "{\"name\":\"send\",\"input\":{\"to\":\"ada\",\"copies\":\"x\"}}")
+    assert (code_of(wrong), field_of(wrong)) == ("422 validation_failed", "input.copies")
+    assert code_of(ask(.Post, "/", "{\"name\":\"sweep\"}")) == "422 job_not_registered"
+    assert code_of(ask(.Post, "/", "{\"name\":")) == "422 invalid_body"
+    for (setting, field) in [
+        ("\"retries\":101", "retries"), ("\"delay_seconds\":31536001", "delay_seconds"), ("\"timeout_seconds\":0", "timeout_seconds"),
+        ("\"priority\":-1000001", "priority"), ("\"singleton_key\":\"\"", "singleton_key"), ("\"singleton_key\":\"a\\u0000\"", "singleton_key"),
+    ] { assert field_of(ask(.Post, "/", "{\"name\":\"work.sweep\",$setting}")) == field }
+    assert count()? == 0
+}
+
+fn filters_and_pages() needs { http.App, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, Wake } fails { std.json.Bad, sql.Error } {
+    let first = Work.Jobs.send(letter("ada"), .{})?
+    pass(60)
+    let _ = Work.Jobs.sweep(.{})?
+    pass(60)
+    let _ = Work.Jobs.send(letter("bob"), .{})?
+    assert ask(.Post, "/$first/cancel").status == 204
+    assert listed("")? == "3: send work.sweep send"
+    assert listed("?limit=1&offset=1")? == "3: work.sweep"
+    assert listed("?state=cancelled")? == "1: send"
+    assert listed("?name=send&state=created")? == "1: send"
+    assert listed("?search=SWEEP")? == "1: work.sweep"
+    // Wildcards of SQL mean themselves, and a quote is only a quote.
+    assert listed("?search=%25")? == "0: "
+    assert listed("?search=work_sweep")? == "0: "
+    assert listed("?search='")? == "0: "
+    assert listed("?search=${first[4..30]}")? == "1: send"
+    assert listed("?from=2026-01-01T00:01:00Z")? == "2: send work.sweep"
+    assert listed("?from=2026-01-01T00:00:30Z&to=2026-01-01T00:01:30Z")? == "1: work.sweep"
+    for (query, field) in [("?state=Failed", "state"), ("?from=yesterday", "from"), ("?limit=501", "limit"), ("?limit=0", "limit")] {
+        assert field_of(ask(.Get, "/$query")) == field
+    }
+    assert std.json.decode<Stats>(body_of(ask(.Get, "/stats")))? == Stats { created: 2, cancelled: 1 }
+}
+
+fn acts_on_jobs() needs { http.App, Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { std.json.Bad, sql.Error } {
+    let id = Work.Jobs.send(letter("full"), retries: .Some(0))?
+    assert code_of(ask(.Post, "/$id/retry")) == "409 job_action_not_allowed"
+    assert code_of(ask(.Post, "/$id/rerun")) == "409 job_action_not_allowed"
+    assert run_tick()?.failed == 1
+    assert ask(.Post, "/$id/retry").status == 204
+    assert see(id)?.state == .Created
+    assert ask(.Post, "/$id/cancel").status == 204
+    assert ask(.Post, "/$id/resume").status == 204
+    assert run_tick()?.failed == 1
+    let again = ask(.Post, "/$id/rerun")
+    assert again.status == 201
+    let copy = std.json.decode<Enqueued>(body_of(again))?.id
+    assert (copy == id, see(copy)?.state, see(id)?.state) == (false, .Created, .Failed)
+
+    let many = std.json.decode<Vec<Rerun>>(body_of(ask(.Post, "/rerun", "{\"ids\":[\"$id\",\"$copy\",\"nobody\"]}")))?
+    assert many[0].new_id is .Some && many[0].error is .None
+    assert many[1].new_id is .None && many[1].error == .Some("A job that is created cannot be changed with rerun. That takes one that is completed or failed.")
+    assert many[2].error == .Some("There is no such job.")
+    assert field_of(ask(.Post, "/rerun", "{\"ids\":[]}")) == "ids"
+
+    assert ask(.Delete, "/$id").status == 204
+    assert code_of(ask(.Delete, "/$id")) == "404 job_not_found"
+    assert code_of(ask(.Delete, "/state/gone")) == "422 validation_failed"
+    assert body_of(ask(.Delete, "/state/created")) == "{\"deleted\":2}"
+    assert count()? == 0
+
+    let held = Work.Jobs.send(letter("ada"), singleton_key: .Some("k"))?
+    assert ask(.Post, "/$held/cancel").status == 204
+    let _ = Work.Jobs.send(letter("ada"), singleton_key: .Some("k"))?
+    assert code_of(ask(.Post, "/$held/resume")) == "409 job_key_taken"
+}
+
+fn edits_schedules() needs { http.App, Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { std.json.Bad, sql.Error } {
+    let _ = run_tick()?
+    let made = ask(.Put, "/schedules/send", "{\"cron\":\"0 12 * * *\",\"input\":{\"to\":\"ada\"}}")
+    assert made.status == 200
+    let noon = std.json.decode<Scheduled>(body_of(made))?
+    assert (noon.declared, noon.time_zone, noon.next_at, noon.last_at) == (false, "UTC", .Some("2026-01-01T12:00:00Z"), .None)
+    assert ask(.Put, "/schedules/nightly", "{\"cron\":\"0 1 * * *\",\"time_zone\":\"Europe/Berlin\",\"input\":{\"keep\":5}}").status == 200
+    let all = std.json.decode<Vec<Scheduled>>(body_of(ask(.Get, "/schedules")))?
+    assert all.len() == 2
+    assert all[0].name == "nightly" && all[0].declared
+    assert all[0].next_at == .Some("2026-01-02T00:00:00Z")
+    pass(86_400)
+    let _ = run_tick()?
+    assert Bench.notes() == ["nightly 5", "ada 1"] || Bench.notes() == ["ada 1", "nightly 5"]
+
+    for (body, field) in [
+        ("{\"cron\":\"never\",\"input\":{\"to\":\"a\"}}", "cron"), ("{\"cron\":\"@daily\",\"time_zone\":\"../x\",\"input\":{\"to\":\"a\"}}", "time_zone"), ("{\"cron\":\"@daily\"}", "input.to"),
+    ] { assert field_of(ask(.Put, "/schedules/send", body)) == field }
+    assert code_of(ask(.Put, "/schedules/nobody", "{\"cron\":\"@daily\"}")) == "422 job_not_registered"
+
+    for name in ["send", "nightly"] { assert ask(.Delete, "/schedules/$name").status == 204 }
+    assert code_of(ask(.Delete, "/schedules/send")) == "404 schedule_not_found"
+    // The next start does not bring the declared one back, and a person can.
+    pass(86_400)
+    assert run_tick()?.scheduled == 0
+    assert body_of(ask(.Get, "/schedules")) == "[]"
+    assert ask(.Put, "/schedules/nightly", "{\"cron\":\"@daily\"}").status == 200
+    assert std.json.decode<Vec<Scheduled>>(body_of(ask(.Get, "/schedules")))?.len() == 1
+}
+
+fn callers() -> Vec<(std.Redacted<str>, stinger.http.Caller)> {
+    [(std.Redacted.new("member"), .{ id: "ada" }), (std.Redacted.new("root"), .{ id: "root", admin: true })]
+}
+
+layer Served = { NoWake, AllWork, stinger.http.Current.Live, Admin.Sql, Admin.Http.App }
+
+fn every_answer()
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.Log }
+    fails { sql.Error, BadJobs, stinger.http.BadRoutes, std.json.Bad } {
+    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); only_for_administrators() } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); adds_and_shows()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); refuses_bad_orders()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); filters_and_pages()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); acts_on_jobs()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); edits_schedules()? } }
+}
+
+test "the API on sqlite" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { provide { std.sys.Clock.Test, sql.sqlite.Memory } { every_answer()? } }
+}
+
+@tag("postgres")
+test "the API on postgres" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(server_url())?
+        defer pool.close()
+        provide { std.sys.Clock.Test, sql.pg.Pooled(pool) } { every_answer()? }
+    }
+}

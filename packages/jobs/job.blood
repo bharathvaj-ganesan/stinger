@@ -1,0 +1,110 @@
+/// What a job is: how it is declared, what its handler is told, and how one is run by name.
+namespace stinger.jobs
+
+/// The settings of a job, written on an operation of a `@derive(stinger.jobs.Jobs)` service. All are
+/// optional and [[Kind]] describes them:
+///
+///     @stinger.jobs.job(retries: 5, retry_delay_seconds: 30, timeout_seconds: 60, cron: "0 3 * * *", time_zone: "Asia/Kolkata")
+pub trait job {}
+
+/// One kind of job, as it was declared.
+@derive(Eq, Show, std.Json)
+pub struct Kind {
+    /// The name of the operation, or `name: "..."`. It is stored with every job, so renaming a job
+    /// strands those already queued.
+    pub name: str,
+    /// How often a failed job is tried again after its first attempt.
+    pub retries: u64 = 3,
+    /// The wait before the first retry. It doubles with each one, up to a day.
+    pub retry_delay_seconds: u64 = 60,
+    /// An attempt that takes longer counts as failed, as does one whose process died.
+    pub timeout_seconds: u64 = 300,
+    /// The wait before the first attempt.
+    pub delay_seconds: u64 = 0,
+    /// Higher runs first.
+    pub priority: i64 = 0,
+    /// When to run by itself, as five cron fields or `@daily` and the like. Empty for never.
+    pub cron: str = "",
+    /// The time zone `cron` is read in.
+    pub time_zone: str = "UTC",
+}
+
+/// What may differ from [[Kind]] for one job.
+pub struct Options {
+    pub delay_seconds: Option<u64> = .None,
+    /// Runs it at this time, or as soon after as a worker is free. It replaces `delay_seconds`.
+    pub run_at: Option<std.time.Timestamp> = .None,
+    pub priority: Option<i64> = .None,
+    pub retries: Option<u64> = .None,
+    pub retry_delay_seconds: Option<u64> = .None,
+    pub timeout_seconds: Option<u64> = .None,
+    /// At most one job of a name with this key waits or runs at a time. Enqueueing another gives the
+    /// ID of the one that is there.
+    pub singleton_key: Option<str> = .None,
+}
+
+/// What a handler may know about the attempt it is making. An operation that wants it takes it as a
+/// parameter beside its input.
+@derive(Eq, Show)
+pub struct Run {
+    pub job_id: str,
+    pub name: str,
+    /// How often the job was started, this time included.
+    pub attempt: u64,
+}
+
+/// How an attempt ended.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// With the handler's result as JSON.
+    Done { output: str },
+    Failed { error: str },
+    /// The stored input is not what the handler takes. Trying again would not help.
+    Invalid { error: str },
+    /// No handler has this name.
+    Unknown,
+}
+
+/// Whether an input fits a job.
+@derive(Eq, Show)
+pub enum Check { Fits, Unknown, Invalid { field: str, error: str } }
+
+/// The jobs of an app. `{T}.Jobs.Handlers`, which the deriver writes, adds those of one service to
+/// what stands to its left:
+///
+///     provide { stinger.jobs.NoHandlers, Mail.Live, Mail.Jobs.Handlers, Reports.Live, Reports.Jobs.Handlers } { ... }
+pub service Handlers {
+    fn kinds() -> Vec<Kind>
+    fn check(name: str, input: str) -> Check
+    fn run(run: Run, input: str) -> Outcome
+}
+
+/// Where the chain of handlers begins.
+pub layer NoHandlers: Handlers {
+    fn kinds() -> Vec<Kind> { [] }
+    fn check(_name: str, _input: str) -> Check { .Unknown }
+    fn run(_run: Run, _input: str) -> Outcome { .Unknown }
+}
+
+// What derived code calls.
+
+priv struct Unfit { field: str, error: str }
+
+pub fn stinger.jobs.internal.take<T: std.Json>(name: str, input: str) -> T fails { Unfit } {
+    std.json.decode<T>(input) catch { bad => fail Unfit { field: (bad.field ?? "").clone(), error: complaint(name, bad) } }
+}
+
+priv fn complaint(name: str, bad: std.json.Bad) -> str {
+    let place = match bad.field { .Some(field) => "input.$field", .None => "input" }
+    let found = if bad.found is .Missing { "nothing" } else { "${bad.found}".replace("Token.", "") }
+    "Invalid input for job \"$name\". $place: expected ${bad.expected}, found $found."
+}
+
+pub fn stinger.jobs.internal.fits<T: std.Json>(name: str, input: str) -> Check {
+    match try stinger.jobs.internal.take<T>(name, input) { .Ok(_) => .Fits, .Err(Unfit { field, error }) => .Invalid { field, error } }
+}
+
+pub fn stinger.jobs.internal.done<T: std.Json>(output: T) -> Outcome { .Done { output: std.json.encode(output) } }
+pub fn stinger.jobs.internal.done_silently() -> Outcome { .Done { output: "null" } }
+pub fn stinger.jobs.internal.failed<E: std.Show>(error: E) -> Outcome { .Failed { error: "$error" } }
+pub fn stinger.jobs.internal.add(move kinds: Vec<Kind>, kind: Kind) -> Vec<Kind> { kinds.push(kind.clone()); kinds }

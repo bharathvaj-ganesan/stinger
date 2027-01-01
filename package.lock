@@ -88,7 +88,6 @@ Lock {
       hash: "blake3:7a1c9451c9b765c370ae0fc0dc555da547bbad2689ecbb12d1e5d2213a68280c"
       path: "pkg/pg"
       deps: ["crypto", "tls", "tls.io"]
-      test_only: true
       caps: [.Clock, .Fs, .Net, .Random]
     }
     LockedDep {
@@ -98,7 +97,6 @@ Lock {
       commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
       hash: "blake3:8c04eb64354f2fe03f2dd55626daf3c5b47b79387dcb5b050960ee4e327e999c"
       path: "pkg/pool"
-      test_only: true
     }
     LockedDep {
       name: "ratelimit"
@@ -113,6 +111,7 @@ Lock {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
       commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
       hash: "blake3:31fc3f5d5375206b5f348e54aa52891b1c5b9d6995e16429f0b773590a720351"
       path: "pkg/schedule"
@@ -137,7 +136,6 @@ Lock {
       hash: "blake3:5b62c0eb59729a0a32e0e7869c6cb62080e1537fffc76dc967bd5dd8f40e2365"
       path: "pkg/sql/pg"
       deps: ["crypto", "pg", "pool", "sql", "tls"]
-      test_only: true
       caps: [.Clock, .Fs, .Net, .Random]
     }
     LockedDep {
@@ -150,6 +148,16 @@ Lock {
       path: "pkg/sql/sqlite"
       deps: ["bsqlite", "sql"]
       caps: [.Clock, .Fs, .Random, .Stdio]
+    }
+    LockedDep {
+      name: "time"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:0cf397f05278dd09f2b1b77407d6f29cff4caceb7919dfd2116c82a8561ca62c"
+      path: "pkg/time"
+      caps: [.Fs]
     }
     LockedDep {
       name: "tls"

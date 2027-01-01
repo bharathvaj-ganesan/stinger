@@ -1,0 +1,206 @@
+/// Runs the jobs. The worker lives in the process of the server, next to `stinger.http.serve`, and any
+/// number of processes may have one.
+namespace stinger.jobs
+
+@derive(Copy)
+pub struct WorkerOptions {
+    /// Jobs run at the same time, at most 64. Each may hold a database connection.
+    pub workers: u64 = 4,
+    /// How long a job may go unnoticed that another process enqueued or that becomes due.
+    pub poll_ms: u64 = 5_000,
+    /// How long running jobs may take to finish when the worker stops. Those that do not are given
+    /// back and run again.
+    pub drain_ms: u64 = 10_000,
+    /// Days that completed and cancelled jobs are kept.
+    pub keep_days: u64 = 7,
+}
+
+/// Runs `body`, which is the HTTP server, with a worker beside it, and stops the worker when `body`
+/// returns or fails. SIGINT and SIGTERM do not end the process meanwhile: `body` has to listen for
+/// them, as `stinger.http.serve` does.
+///
+///     provide { stinger.jobs.LocalWake, stinger.jobs.SystemZones, stinger.jobs.NoHandlers, Mail.Jobs.Handlers, stinger.jobs.Registered } {
+///         stinger.jobs.with_worker(.{}) { stinger.http.serve(port)? }?
+///     }
+@inline
+pub fn with_worker<T>(options: WorkerOptions, body: || -> T from { body } fails E) -> T
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Signals, std.Log, std.tasks.Tasks, Wake }
+    fails { std.sys.IoError, E } {
+    // Linux delivers a signal to any thread that does not block it, and threads inherit what is
+    // blocked. So this comes before the threads of the worker, or one of them would end the process.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    scope {
+        let worker = fork { work(options) }
+        defer worker.join_ok()
+        defer Wake.stop()
+        body()?
+    }
+}
+
+/// Runs jobs until `Wake.stop()`. It outlives failures of the database: it logs them and tries again.
+pub fn work(options: WorkerOptions)
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } {
+    let width = std.num.clamp(options.workers, 1, 64)
+    let jobs = std.sync.Channel.new<Claimed>(width)
+    defer std.sync.Channel.release(move jobs)
+    let held = std.sync.Mutex.new<Vec<Claimed>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move held) }
+    std.Log.log(.Info, "stinger.jobs", "working", [.Uint("workers", width)])
+    scope {
+        let lanes = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..width { lanes.push_linear(fork { lane(jobs, held) }) }
+        defer join(move lanes)
+        // Ends the lanes on every way out. They finish the job they have.
+        defer jobs.close()
+        drive(options, width, jobs, held)
+        if !drain(options, held) { std.tasks.scope_token().cancel() }
+    }
+    std.Log.log(.Info, "stinger.jobs", "stopped")
+}
+
+priv fn join(move lanes: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } { for t in move lanes { t.join_ok() } }
+
+/// Claims jobs for free lanes and does the chores, until the worker is told to stop.
+priv fn drive(options: WorkerOptions, width: u64, jobs: std.sync.Channel<Claimed>, held: std.sync.Mutex<Vec<Claimed>>)
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.Log, Wake } {
+    let names = [k.name.clone() for k in Registry.kinds()]
+    let poll = std.num.clamp(options.poll_ms, 1, 3_600_000)
+    let patience = poll
+    let synced = false
+    let chores_at = 0u64
+    let clean_at = 0u64
+    while true {
+        try {
+            let now = std.sys.Clock.now() / 1_000_000
+            if now >= chores_at {
+                if !synced { sync_schedules()?; synced = true }
+                let _ = fire_schedules()?
+                let _ = recover()?
+                chores_at = now + poll
+            }
+            if now >= clean_at { let _ = clean_up(options.keep_days)?; clean_at = now + CLEAN_EVERY_MS }
+            let free = width - held.with { mut h => h.len() }
+            for c in claim(names, free)? {
+                held.with { mut h => h.push(c.clone()) }
+                // There is a free lane for each, so there is room.
+                let _ = jobs.try_send(c.clone())
+            }
+        } catch {
+            e => {
+                let reason = "$e"
+                std.Log.log(.Error, "stinger.jobs", "the queue could not be read", [.Str("reason", reason)])
+                patience = poll
+            },
+        }
+        match Wake.wait(patience) {
+            .Stop => return,
+            // The job may belong to a transaction that has not committed yet, so look again soon,
+            // and then less and less often.
+            .Work => patience = std.num.min(FIRST_LOOK_MS, poll),
+            .Nothing => patience = std.num.min(patience * 2, poll),
+        }
+    }
+}
+
+const FIRST_LOOK_MS: u64 = 10
+const CLEAN_EVERY_MS: u64 = 600_000
+
+/// Waits for the running jobs. Gives back those that take too long, and then returns false.
+priv fn drain(options: WorkerOptions, held: std.sync.Mutex<Vec<Claimed>>) -> bool
+    needs { sql.Db, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() / 1_000_000 + std.num.min(options.drain_ms, 3_600_000)
+    while true {
+        let left = held.with { mut h => h.clone() }
+        if left.is_empty() { return true }
+        if std.sys.Clock.now() / 1_000_000 >= until {
+            for c in left {
+                let back = release(c) ?? false
+                std.Log.log(.Warn, "stinger.jobs", "a job did not finish in time", [.Str("job", c.name), .Str("job_id", c.id), .Bool("given_back", back)])
+            }
+            return false
+        }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    true
+}
+
+/// Runs one job after another.
+priv fn lane(jobs: std.sync.Channel<Claimed>, held: std.sync.Mutex<Vec<Claimed>>)
+    needs { Registry, sql.Db, std.sys.Clock, std.Log, std.tasks.Tasks, Wake } {
+    while true {
+        let c = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let _ = attempt(c)
+        held.with { mut h => h.retain { x => x.id != c.id || x.attempts != c.attempts } }
+        Wake.notify()
+    }
+}
+
+/// Makes one attempt and stores how it ended.
+priv fn attempt(c: Claimed) -> Option<State> needs { Registry, sql.Db, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let run = run_of(c)
+    run.log(.Info, "Attempt ${run.attempt} started")
+    let started = std.sys.Clock.now()
+    // The time is up for everyone at `deadline_at`. This only tells the handler, if it is waiting.
+    let outcome = try { with_timeout(std.time.seconds(c.timeout_seconds)) { Registry.run(run, c.input) } } catch {
+        std.tasks.Timeout { .. } => Outcome.Failed { error: "Timed out after ${c.timeout_seconds} seconds." },
+    }
+    let end = match outcome {
+        .Done { output } => End.Done { output },
+        .Failed { error } => End.Failed { error },
+        .Invalid { error } => End.Hopeless { error },
+        .Unknown => End.Hopeless { error: "This program has no job \"${c.name}\"." },
+    }
+    let took = ((std.sys.Clock.now() - started) / 1_000_000).to_i64()
+    // A database that is busy for a moment must not cost a finished job its result.
+    for n in 0..SETTLE_TRIES {
+        match try settle(c, end, .Some(took)) {
+            .Ok(state) => return state,
+            .Err(e) => {
+                let reason = "$e"
+                std.Log.log(.Error, "stinger.jobs", "the end of an attempt was not stored", [.Str("job_id", c.id), .Str("reason", reason), .Bool("final", n + 1 == SETTLE_TRIES)])
+                if n + 1 < SETTLE_TRIES { std.tasks.sleep(std.time.millis((100u64 << n).to_i64())) ?? () }
+            },
+        }
+    }
+    .None
+}
+
+const SETTLE_TRIES: u64 = 5
+
+@derive(Copy)
+pub struct TickOptions {
+    /// Jobs run at most, one after another.
+    pub limit: u64 = 10,
+    pub keep_days: u64 = 7,
+}
+
+/// What one tick did. `claimed` also counts attempts whose job was cancelled or deleted meanwhile.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Tick {
+    pub scheduled: u64 = 0, pub recovered: u64 = 0, pub claimed: u64 = 0,
+    pub completed: u64 = 0, pub retried: u64 = 0, pub failed: u64 = 0, pub deleted: u64 = 0,
+}
+
+/// One pass over everything a worker does, for tests and for a runtime that calls it on a timer
+/// instead of keeping a process. It attempts a job only when it can run it at once, so none loses time
+/// while it waits for the one before it.
+pub fn run_tick(options: TickOptions = TickOptions {}) -> Tick
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks, Wake } fails { sql.Error } {
+    sync_schedules()?
+    let t = Tick { scheduled: fire_schedules()?, recovered: recover()? }
+    let names = [k.name.clone() for k in Registry.kinds()]
+    while t.claimed < options.limit {
+        let mine = claim(names, 1)?
+        if mine.is_empty() { break }
+        t.claimed += 1
+        match attempt(mine[0]) {
+            .Some(.Completed) => t.completed += 1,
+            .Some(.Created) => t.retried += 1,
+            .Some(.Failed) => t.failed += 1,
+            _ => (),
+        }
+    }
+    t.deleted = clean_up(options.keep_days)?
+    t
+}
