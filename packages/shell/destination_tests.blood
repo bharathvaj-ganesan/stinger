@@ -1,0 +1,41 @@
+namespace stinger.shell
+
+@derive(http.Api, stinger.http.Declared, Pages, Sections)
+service Places {
+    @http.get(path: "/") @stinger.http.session
+    @page(label: "Home", icon: .Home, primary)
+    fn home() -> str
+
+    @http.get(path: "/jobs/{id}") @stinger.http.admin
+    fn job(id: str) -> str
+
+    @http.get(path: "/jobs") @stinger.http.admin
+    @page(label: "Jobs", icon: .Clock, words: "queue work")
+    fn jobs() -> str
+
+    @http.get(path: "/settings") @stinger.http.session
+    @page(label: "Settings", icon: .Settings, full, shortcut: "mod+,")
+    fn settings() -> str
+
+    @http.get(path: "/settings/billing") @stinger.http.session
+    @section(label: "Billing", group: "Team", text: "What you pay.", finds: "Card, Invoices")
+    fn billing() -> str
+}
+
+test "a page is declared once, on its route" {
+    let pages = Places.pages("")
+    assert [p.path.clone() for p in pages] == ["/", "/jobs", "/settings"]
+    assert pages[0].primary && !pages[0].admin && pages[0].icon == .Home
+    // The access rule of the route decides who sees it.
+    assert pages[1].admin && !pages[1].primary && pages[1].words == "queue work"
+    assert pages[2].full && pages[2].shortcut == "mod+,"
+    assert [p.path.clone() for p in Places.pages("/shop")] == ["/shop", "/shop/jobs", "/shop/settings"]
+    let sections = Places.sections("")
+    assert sections.len() == 1 && sections[0].finds == "Card, Invoices" && sections[0].group == "Team"
+}
+
+test "a place holds what is below it" {
+    let pages = Places.pages("")
+    assert pages[1].holds("/jobs") && pages[1].holds("/jobs/7") && !pages[1].holds("/jobsite")
+    assert pages[0].holds("/") && !pages[0].holds("/jobs")
+}

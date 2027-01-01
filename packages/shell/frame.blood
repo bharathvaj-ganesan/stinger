@@ -1,0 +1,71 @@
+/// The app around its pages. A page does not know about it.
+namespace stinger.shell
+
+/// What an app says about itself. Implement it on any type of the app:
+///
+///     struct Shop {}
+///     impl stinger.shell.App for Shop {
+///         fn shell() -> stinger.shell.Config { .{ brand: "Shop", pages: Screens.pages("") } }
+///     }
+pub trait App {
+    fn shell() -> Config
+}
+
+pub struct Config {
+    /// The app's name.
+    pub brand: str,
+    pub pages: Vec<Destination>,
+    /// The sections of the settings, in order. An app adds its own, leaves some out or moves them.
+    pub sections: Vec<Destination> = [],
+    /// Commands beside the pages.
+    pub commands: Vec<Command> = [],
+    /// Where the brand leads.
+    pub home: str = "/",
+}
+
+/// An entry of the command menu that an app adds. It opens an address, such as `/todos?new`.
+pub struct Command {
+    pub label: str,
+    pub path: str,
+    pub icon: stinger.ui.Icon = .None,
+    /// Entries of one group stand together, under its name.
+    pub group: str = "Actions",
+    pub words: str = "",
+    /// Listed first while nothing is typed.
+    pub suggested: bool = false,
+    pub admin: bool = false,
+}
+
+/// Who is signed in.
+@derive(std.Json, Eq, Show)
+pub struct Person { pub email: str, pub name: str = "", pub admin: bool = false }
+
+/// What to call them.
+pub fn Person.called(p: Person) -> str { if p.name != "" { p.name.clone() } else { p.email.clone() } }
+
+/// Who is calling, for [[open]].
+pub fn person() -> Person needs { sql.Db, stinger.http.Current } fails { http.Answered } {
+    let account = stinger.auth.current_account()?
+    Person { email: account.email, admin: account.role == stinger.auth.SUPER_ADMIN }
+}
+
+/// Opens a page inside the shell. `at` is its path. Use it in the handler in place of
+/// `stinger.page.open`:
+///
+///     fn todos() -> http.Response fails { http.Answered } {
+///         stinger.shell.open<Shop, TodosPage>("/todos", stinger.shell.person()?, TodosPage { ... })
+///     }
+///
+/// The page draws what goes into `<main>`, and knows nothing of what is around it. See
+/// `packages/shell/README.md`.
+pub fn open<A: App, S: stinger.page.Page + std.Json>(at: str, person: Person, state: S) -> http.Response needs { stinger.page.Assets } {
+    open_from<A, S>(at, person, state, "app.wasm")
+}
+
+/// The same for a page in another program than the app's own.
+priv fn open_from<A: App, S: stinger.page.Page + std.Json>(at: str, person: Person, state: S, program: str) -> http.Response needs { stinger.page.Assets } {
+    let c = A.shell()
+    let after = " · ${c.brand}"
+    let main = stinger.page.part(state, program).set("data-after", after)
+    stinger.page.document(200, "${stinger.page.Page.title<S>(state)}$after", frame(at, person, c, main, stinger.page.Page.draw<S>(state)))
+}

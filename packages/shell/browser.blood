@@ -1,0 +1,11 @@
+/// What the browser runs of the shell, as WebAssembly beside that of the app.
+namespace stinger.shell
+
+fn route(t: stinger.page.Turn) -> str {
+    if t.is<Commands>() { return t.run<Commands, Commands.Msg>(Commands.on) }
+    if t.is<Find>() { return t.run<Find, Find.Msg>(Find.on) }
+    t.unknown()
+}
+
+@export("stinger_turn")
+pub fn turn(input: [u8], mut out: [u8]) -> u32 { stinger.page.answer(input, mut out, route) }

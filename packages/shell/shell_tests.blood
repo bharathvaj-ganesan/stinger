@@ -1,0 +1,139 @@
+namespace stinger.shell
+
+struct Demo {}
+
+impl App for Demo {
+    fn shell() -> Config {
+        .{
+            brand: "Demo", pages: Places.pages(""), sections: Places.sections(""),
+            commands: [Command { label: "New job", path: "/jobs?new", group: "Jobs", words: "add create", suggested: true, admin: true }],
+        }
+    }
+}
+
+@derive(std.Json)
+struct Count { n: u64 = 0 }
+
+@derive(std.Json)
+enum Count.Msg { Up }
+
+impl stinger.page.Page for Count {
+    fn name() -> str { "count" }
+    fn title(s: Self) -> str { "Count" }
+    fn draw(s: Self) -> html.Html { html"<p>${s.n}</p>" }
+}
+
+fn opened(path: str, admin: bool = false) -> str needs { stinger.page.Assets } {
+    match open<Demo, Count>(path, Person { email: "ada@example.com", admin }, Count { n: 7 }).body { .Text(t) => t.clone(), _ => "" }
+}
+
+test "a page stands in the frame with a state of its own" {
+    provide { stinger.page.Assets.None } {
+        let page = opened("/")
+        for part in ["<title>Count · Demo</title>", "data-page=\"count\" data-wasm=\"/assets/app.wasm\"", "<p>7</p></main>", "data-page=\"stinger.commands\" data-wasm=\"/assets/shell.wasm\"", "data-later", "<div hidden data-news=\"failed\"><div class=\"toast danger\""] { assert page.contains(part) }
+    }
+}
+
+test "everyone sees their own pages, and the one they are on" {
+    provide { stinger.page.Assets.None } {
+        let member = opened("/")
+        let admin = opened("/jobs/7", true)
+        // Not even what the browser gets for the command menu names a page that is not for them.
+        assert !member.contains("Jobs") && !member.contains("New job") && admin.contains("href=\"/jobs\"") && admin.contains("New job")
+        assert member.contains("href=\"/\" aria-current=\"page\"") && !admin.contains("href=\"/\" aria-current=\"page\"")
+        // Signing out is the first thing in the account menu.
+        let menu = member.split("role=\"menu\"")[1]
+        assert (menu.find("Sign out") ?? 999999) < (menu.find("Commands") ?? 0) && (menu.find("Commands") ?? 999999) < (menu.find("Settings") ?? 0)
+    }
+}
+
+test "a page that is full has no sidebar, and a section has that of the settings" {
+    provide { stinger.page.Assets.None } {
+        let full = opened("/settings")
+        assert !full.contains("id=\"side\"") && full.contains("id=\"commands\"")
+        let section = opened("/settings/billing")
+        for part in ["Back to Demo", "<h1>Billing</h1>", "What you pay.", "href=\"/settings/billing\" aria-current=\"page\"", "data-page=\"stinger.find\""] { assert section.contains(part) }
+    }
+}
+
+test "the settings are searched by name, by single setting and by other words" {
+    let s = Find { at: "/settings/billing", sections: [Section { label: "Billing", group: "Team", icon: .None, path: "/settings/billing", words: "pay money", finds: "Card, Invoices" }] }
+    let cmds = stinger.page.Commands.none<Find.Msg>()
+    for (text, shown) in [("invo", "Invoices"), ("BILL", "Billing"), ("team pay", "Billing"), ("nothing", "No setting is called that"), (" ", "Team")] {
+        Find.on(mut s, .Type { text: text.clone() }, mut cmds)
+        assert stinger.page.Page.draw(s).into_str().contains(shown)
+    }
+    assert found("card", s.sections) == [Hit { label: "Card", section: "Billing", path: "/settings/billing" }]
+}
+
+fn menu(admin: bool = false) -> Commands {
+    let pages: Vec<Destination> = [p.clone() for p in Places.pages("") if !p.admin || admin]
+    let s = Commands { entries: entries(Demo.shell(), pages, Places.sections(""), admin) }
+    hear(mut s, .Open { open: true })
+    s
+}
+
+fn hear(mut s: Commands, msg: Commands.Msg) {
+    let cmds = stinger.page.Commands.none<Commands.Msg>()
+    Commands.on(mut s, msg.clone(), mut cmds)
+}
+
+/// The names in the command menu, top to bottom.
+fn names(s: Commands) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, rows) in listed(s) { for e in rows { out.push(e.label.clone()) } }
+    out
+}
+
+test "the command menu suggests first, then lists by group" {
+    let s = menu(true)
+    assert names(s) == ["Home", "New job", "Jobs", "Settings", "Billing", "System theme", "Light theme", "Dark theme", "Sign out"]
+    assert !names(menu()).contains("New job")
+    hear(mut s, .Group { name: "Theme" })
+    assert names(s).len() == 3
+    // The next group, and around from the last to all.
+    hear(mut s, .Step { by: 1 })
+    assert names(s) == ["Sign out"]
+    hear(mut s, .Step { by: 1 })
+    assert names(s).len() == 9
+}
+
+test "the command menu finds by letters in order, a name before other words" {
+    let s = menu(true)
+    for (text, first) in [("jbs", "Jobs"), ("dark", "Dark theme"), ("log out", "Sign out"), ("invoices", "Billing"), ("SET", "Settings")] {
+        hear(mut s, .Query { text: text.clone() })
+        assert names(s)[0] == first
+    }
+    hear(mut s, .Query { text: "zzz" })
+    assert names(s).is_empty() && stinger.page.Page.draw(s).into_str().contains("Nothing found.")
+    hear(mut s, .Move { by: 1 })
+    assert s.active == 0
+}
+
+test "the arrow keys go around, and opening again starts anew" {
+    let s = menu(true)
+    hear(mut s, .Move { by: -1 })
+    assert s.active == 8
+    hear(mut s, .Move { by: 1 })
+    hear(mut s, .Move { by: 1 })
+    assert s.active == 1 && stinger.page.Page.draw(s).into_str().contains("aria-activedescendant=\"command-1\"")
+    hear(mut s, .Query { text: "x" })
+    assert s.active == 0
+    // The same keys close it.
+    hear(mut s, .Open { open: true })
+    assert !s.open && !stinger.page.Page.draw(s).into_str().contains("command-0")
+    hear(mut s, .Open { open: true })
+    assert s.query == ""
+}
+
+test "an action runs once at a time and says how it went" {
+    let d = Doing.none()
+    let cmds = stinger.page.Commands.none<Count.Msg>()
+    assert d.start("a") && !d.start("a") && d.start("b") && d.is("a")
+    assert d.end("a", stinger.page.Reply.ok(5u64), mut cmds, done: "Saved") == .Some(5)
+    assert !d.is("a") && d.is("b") && d.start("a")
+    let refused = stinger.http.Problem { status: 409, code: "x", title: "Conflict", detail: "Somebody else has it." }
+    assert d.end("a", stinger.page.Reply.failed<u64>(refused), mut cmds, failed: "Not saved") is .None
+    assert cmds.said() == ["Saved", "Not saved"]
+    assert d.end("b", stinger.page.Reply.ok(1u64), mut cmds) == .Some(1) && cmds.said().len() == 2
+}

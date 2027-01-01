@@ -1,0 +1,168 @@
+/// The command menu. It finds pages, settings and what the app adds, in the order of how well they
+/// fit what is typed.
+namespace stinger.shell
+
+/// The command menu as a part of every page. Its entries are those the person may use, so the
+/// browser never hears of the others.
+@derive(std.Json)
+pub struct Commands {
+    priv entries: Vec<Entry>,
+    priv open: bool = false, priv query: str = "", priv group: str = "", priv active: u64 = 0,
+}
+
+@derive(std.Json)
+pub enum Commands.Msg {
+    /// Opening it again closes it.
+    Open { open: bool },
+    Query { text: str },
+    /// Shows one group of entries, or all for "".
+    Group { name: str },
+    Move { by: i64 },
+    Step { by: i64 },
+}
+
+/// What choosing an entry does.
+@derive(std.Json)
+priv enum Does { Go { path: str }, Theme { value: str }, SignOut }
+
+@derive(std.Json)
+priv struct Entry {
+    label: str, group: str, does: Does, icon: stinger.ui.Icon = .None,
+    shortcut: str = "", words: str = "", suggested: bool = false,
+}
+
+/// Everything this person may do, in groups.
+priv fn entries(c: Config, pages: [Destination], sections: [Destination], admin: bool) -> Vec<Entry> {
+    let all: Vec<Entry> = []
+    for p in pages { all.push(Entry { label: p.label.clone(), group: "Pages", does: .Go { path: p.path.clone() }, icon: p.icon.clone(), shortcut: p.shortcut.clone(), words: p.words.clone(), suggested: p.primary }) }
+    for x in c.commands {
+        if x.admin && !admin { continue }
+        all.push(Entry { label: x.label.clone(), group: x.group.clone(), does: .Go { path: x.path.clone() }, icon: x.icon.clone(), words: x.words.clone(), suggested: x.suggested })
+    }
+    for p in sections { all.push(Entry { label: p.label.clone(), group: "Settings", does: .Go { path: p.path.clone() }, icon: p.icon.clone(), words: "${p.words} ${p.finds}" }) }
+    for (value, label, icon) in [("", "System theme", stinger.ui.Icon.Monitor), ("light", "Light theme", .Sun), ("dark", "Dark theme", .Moon)] {
+        all.push(Entry { label: label.clone(), group: "Theme", does: .Theme { value: value.clone() }, icon: icon.clone(), words: "appearance mode color" })
+    }
+    all.push(Entry { label: "Sign out", group: "Account", does: .SignOut, icon: SIGN_OUT, words: "log out leave" })
+    all
+}
+
+/// What the menu lists now, as `(heading, entries)`. While something is typed the best fit is first
+/// and there are no headings.
+priv fn listed(m: Commands) -> Vec<(str, Vec<Entry>)> {
+    let query = m.query.trim()
+    let inside: Vec<Entry> = [e.clone() for e in m.entries if m.group == "" || e.group == m.group]
+    if query != "" {
+        let ranked = ranked(query, inside)
+        return if ranked.is_empty() { [] } else { [("", ranked)] }
+    }
+    let out: Vec<(str, Vec<Entry>)> = []
+    if m.group == "" {
+        let first: Vec<Entry> = [e.clone() for e in inside if e.suggested]
+        if !first.is_empty() { out.push(("Suggested", first)) }
+    }
+    for name in groups_of(inside) {
+        let rest: Vec<Entry> = [e.clone() for e in inside if e.group == name && (m.group != "" || !e.suggested)]
+        if !rest.is_empty() { out.push((name.clone(), rest)) }
+    }
+    out
+}
+
+priv fn groups_of(all: [Entry]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in all { if !out.contains(e.group) { out.push(e.group.clone()) } }
+    out
+}
+
+/// The entries that fit, the best first. A label counts for more than the other words.
+priv fn ranked(query: str, all: [Entry]) -> Vec<Entry> {
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let found: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        if m.score_only(query, all[i].label) is .Some(score) { found.push((score + LABEL_BONUS, i)) }
+        else if m.score_only(query, "${all[i].group} ${all[i].words}") is .Some(score) { found.push((score, i)) }
+    }
+    // The position settles a tie, so equal entries keep their order.
+    found.sort_by({ (a: (i64, u64), b: (i64, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } })
+    [all[i].clone() for (_, i) in found]
+}
+
+priv const LABEL_BONUS: i64 = 10_000
+
+pub fn Commands.on(mut s: Commands, move msg: Commands.Msg, mut _cmds: stinger.page.Commands<Commands.Msg>) {
+    match move msg {
+        .Open { open } => { s.open = open && !s.open; s.query = ""; s.group = ""; s.active = 0 },
+        .Query { text } => { s.query = text; s.active = 0 },
+        .Group { name } => { s.group = name; s.active = 0 },
+        .Move { by } => {
+            let count: u64 = 0
+            for (_, rows) in listed(s) { count += rows.len() }
+            s.active = around(s.active, by, count)
+        },
+        .Step { by } => {
+            let names = with_all(groups_of(s.entries))
+            let here = names.find_index({ n => n == s.group }) ?? 0
+            s.group = names[around(here, by, names.len())].clone()
+            s.active = 0
+        },
+    }
+}
+
+/// `by` steps on from `at`, and from the end to the start.
+priv fn around(at: u64, by: i64, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    let n = count.to_i64()
+    (((at.to_i64() + by) % n + n) % n).to_u64()
+}
+
+impl stinger.page.Page for Commands {
+    fn name() -> str { "stinger.commands" }
+    fn title(s: Self) -> str { "Commands" }
+    fn draw(s: Self) -> html.Html {
+        html"""
+            <dialog id="commands" class="dialog commands" aria-label="Commands" data-open="${s.open}" ${html.flag("open", s.open)}>${html.when(s.open) { menu_content(s) }}
+            <button type="button" class="unseen" tabindex="-1" data-closer ${stinger.page.click(Commands.Msg.Open { open: false })}>Close</button></dialog>
+            """
+    }
+}
+
+priv fn menu_content(s: Commands) -> html.Html {
+    let keys: Vec<(str, Commands.Msg)> = [("ArrowDown", .Move { by: 1 }), ("ArrowUp", .Move { by: -1 })]
+    // Within a text these move the cursor.
+    if s.query == "" { keys.push(("ArrowRight", .Step { by: 1 })); keys.push(("ArrowLeft", .Step { by: -1 })) }
+    let at: u64 = 0
+    let parts: Vec<html.Html> = []
+    for (heading, rows) in listed(s) {
+        let lines: Vec<html.Html> = []
+        for e in rows { lines.push(entry_row(e, at, at == s.active)); at += 1 }
+        parts.push(if heading == "" { html"$lines" } else { html"<div role=\"group\" aria-label=\"$heading\"><div class=\"float-heading\" aria-hidden=\"true\">$heading</div>$lines</div>" })
+    }
+    html"""
+        <div class="finder-search">${stinger.ui.icon(.Search)}<input type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="commands-list" aria-label="Find a page or an action" ${html.attr_if("aria-activedescendant", "command-${s.active}", at > 0)}
+        placeholder="Find a page or an action…" autocomplete="off" spellcheck="false" autofocus value="${s.query}" ${stinger.page.input({ text => Commands.Msg.Query { text: text.clone() } })} ${stinger.page.press(keys)} ${stinger.page.enter_clicks("command-${s.active}")}></div>
+        <div class="toggles commands-groups" role="group" aria-label="Kind">${[html"<button type=\"button\" tabindex=\"-1\" aria-pressed=\"${g == s.group}\" ${stinger.page.click(Commands.Msg.Group { name: g.clone() })}>${if g == "" { "All" } else { g.clone() }}</button>" for g in with_all(groups_of(s.entries))]}</div>
+        <div class="finder-list commands-list" role="listbox" id="commands-list" aria-label="Commands">$parts</div>
+        ${html.when(at == 0) { html"<p class=\"finder-none\" role=\"status\">Nothing found.</p>" }}
+        """
+}
+
+priv fn with_all(groups: Vec<str>) -> Vec<str> { let out: Vec<str> = [""]; for g in groups { out.push(g.clone()) }; out }
+
+/// An entry is the link or the button that does it, so that a click, Enter and another tab all work.
+priv fn entry_row(e: Entry, at: u64, active: bool) -> html.Html {
+    let same = html.Attrs.new().set("id", "command-$at").set("class", "float-row").set("role", "option").set("tabindex", "-1").set("aria-selected", "$active").flag("data-active", active)
+    let inside = html"${stinger.ui.icon(e.icon)}<span class=\"grow\">${e.label}</span>${html.when(e.shortcut != "") { keys_of(e.shortcut) }}"
+    match e.does {
+        .Go { path } => html"<a href=\"$path\" $same>$inside</a>",
+        .Theme { value } => html"<button type=\"button\" data-theme-choice=\"$value\" ${stinger.page.click(Commands.Msg.Open { open: false })} $same>$inside</button>",
+        .SignOut => html"<button type=\"submit\" form=\"sign-out\" $same>$inside</button>",
+    }
+}
+
+/// The keys of a shortcut. `app.js` writes ⌘ for Ctrl on a Mac.
+priv fn keys_of(shortcut: str) -> html.Html {
+    let names: Vec<html.Html> = [if k == "mod" { html"<kbd data-mod>Ctrl</kbd>" } else { html"<kbd>${std.text.upper(k)}</kbd>" } for k in shortcut.split("+")]
+    html"<span class=\"keys\" aria-hidden=\"true\">$names</span>"
+}
+
+priv const SIGN_OUT: stinger.ui.Icon = .Path("M16 17l5-5-5-5M21 12H9M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4")

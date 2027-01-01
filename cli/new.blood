@@ -58,7 +58,7 @@ fn write_project(home: str, name: str, db: str) needs { std.sys.Fs } fails { std
     copy_folder(std.path.join(home, "templates/common"), name, name, true)?
     // Files of the database replace those of the example.
     copy_folder(std.path.join(home, "templates/$db"), name, name, true)?
-    for package in ["auth", "db", "http", "page", "ui"] {
+    for package in ["auth", "db", "http", "page", "shell", "ui"] {
         copy_folder(std.path.join(home, "packages/$package"), std.path.join(name, "vendor/stinger/$package"), name, false)?
     }
     for file in ["LICENSE", "NOTICE"] { std.sys.write_text(std.path.join(name, "vendor/stinger/$file"), read(std.path.join(home, file))?)? }

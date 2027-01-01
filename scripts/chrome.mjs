@@ -63,7 +63,7 @@ export async function start(base, shots) {
     return {
       cdp, run, until, click, press,
       open: async path => { await cdp('Page.navigate', { url: base + path }); await until(`document.readyState === 'complete' && location.href !== 'about:blank'`) },
-      ready: () => until(`'ready' in document.body.dataset`, 'the page to run in the browser'),
+      ready: () => until(`'ready' in document.querySelector('[data-page]').dataset`, 'the page to run in the browser'),
       type: text => cdp('Input.insertText', { text }),
       enter: () => press('Enter', 'Enter', 13, '\r'),
       look: (width, scheme) => cdp('Emulation.setDeviceMetricsOverride', { width, height: width < 600 ? 780 : 720, deviceScaleFactor: 2, mobile: width < 600 })
