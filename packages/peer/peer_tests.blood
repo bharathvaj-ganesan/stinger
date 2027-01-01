@@ -50,7 +50,7 @@ test "a handler learns who sent a request, whatever the client says" {
     defer lines.close()
     provide { std.sys.Host, std.tasks.PoolTasks, Sys } { provide {
         std.Log.Null, log.Ring(lines), std.sys.Signals.Test, Live, stinger.http.Streams.None, stinger.http.Current.Live, stinger.http.Auth.Nobody, Who.Live, Who.Http.App,
-        stinger.http.Stack(stinger.http.rules("", Who.Http.contract(), Who.access()), .{}),
+        stinger.http.ErrorPages.None, stinger.http.Stack(stinger.http.rules("", Who.Http.contract(), Who.access()), .{}),
     } {
         scope {
             let client = fork { talk(lines) }
@@ -107,7 +107,7 @@ test "clients on connections open at the same time are told apart" {
     defer lines.close()
     provide { std.sys.Host, std.tasks.PoolTasks, Sys } { provide {
         std.Log.Null, log.Ring(lines), std.sys.Signals.Test, Live, stinger.http.Streams.None, stinger.http.Current.Live, stinger.http.Auth.Nobody, Who.Live, Who.Http.App,
-        stinger.http.Stack(stinger.http.rules("", Who.Http.contract(), Who.access()), .{}),
+        stinger.http.ErrorPages.None, stinger.http.Stack(stinger.http.rules("", Who.Http.contract(), Who.access()), .{}),
     } {
         scope {
             let client = fork { take_turns(lines) }

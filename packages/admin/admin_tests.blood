@@ -338,7 +338,7 @@ test "the internal area on sqlite" {
         std.sys.Clock.Test, std.Log.Null, Inbox.Live(ROOM), Capture, stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact,
         Switch.Live, sql.sqlite.Memory, stinger.db.TestDb(migrations()), Db.Switched,
         stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Extras.None, Extras.Jobs,
-        Shop.Live, Admin.Live(about()), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}), stinger.log.Traced,
+        Shop.Live, Admin.Live(about()), Api.Live, Api.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(rules(), .{}), stinger.log.Traced,
     } { every_behavior()? } }
 }
 
@@ -362,7 +362,7 @@ test "the internal area on postgres" {
             std.sys.Clock.Test, std.Log.Null, Inbox.Live(ROOM), Capture, stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact,
             Switch.Live, sql.pg.Pooled(pool), stinger.db.TestDb(migrations()), Db.Switched,
             stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Extras.None, Extras.Jobs,
-            Shop.Live, Admin.Live(about()), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}), stinger.log.Traced,
+            Shop.Live, Admin.Live(about()), Api.Live, Api.Http.App, stinger.http.ErrorPages.None, stinger.http.Stack(rules(), .{}), stinger.log.Traced,
         } { every_behavior()? }
     }
 }

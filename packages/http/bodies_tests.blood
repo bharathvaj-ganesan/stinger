@@ -249,7 +249,7 @@ fn seen_by(scene: Scene, options: ServeOptions) -> Vec<str>
 test "clients who announce bodies and do not send them hold up nobody" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide {
         std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, Current.Live, Auth.Nobody, Uploads.Live, Uploads.Http.App,
-        Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
+        ErrorPages.None, Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
     } {
         // There is room for one body.
         let seen = seen_by(.Announce, .{ workers: 4, max_body_memory: BIG })?
@@ -261,7 +261,7 @@ test "clients who announce bodies and do not send them hold up nobody" {
 test "clients who stop just before the end make way" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide {
         std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, Current.Live, Auth.Nobody, Uploads.Live, Uploads.Http.App,
-        Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
+        ErrorPages.None, Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
     } {
         // No time limit could end them within this test.
         let options = ServeOptions { workers: 4, max_body_memory: 3 * BIG, min_pace: 1, pace_window_ms: 3_600_000, idle_ms: 3_600_000 }
@@ -273,6 +273,6 @@ test "clients who stop just before the end make way" {
 test "a large body may take its time, and nothing else" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide {
         std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, Current.Live, Auth.Nobody, Uploads.Live, Uploads.Http.App,
-        Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
+        ErrorPages.None, Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
     } { assert seen_by(.TakeTime, .{ workers: 2, idle_ms: 400 })? == ["", "", "200"] } }
 }
