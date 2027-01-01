@@ -1,0 +1,87 @@
+/// The fields that `stinger generate resource` understands, such as `name:text:max=100` and `due:date?`.
+namespace stinger.cli
+
+@derive(Eq, Show)
+enum Kind { Text, LongText, Int, Number, Bool, Date, Choice { of: Vec<str> }, Ref { to: str } }
+
+@derive(Eq, Show)
+struct Field { name: str, kind: Kind, optional: bool = false, unique: bool = false, min: Option<i64> = .None, max: Option<i64> = .None }
+
+const FIELD_TYPES: str = "text, longtext, int, number, bool, date, choice(a,b,c) or ref(resource)"
+
+fn bad_field(text: str, why: str) -> Failure { wrong_usage("The field \"$text\" cannot be made: $why") }
+
+fn parse_field(text: str) -> Field fails { Failure } {
+    let parts = text.split(":")
+    if parts.len() < 2 { fail bad_field(text, "write it as name:type, where type is $FIELD_TYPES.") }
+    let name = parts[0].clone()
+    if refusal_of(name) is .Some(why) { fail bad_field(text, why) }
+    if one_of("id account_id created_at", name) { fail bad_field(text, "every resource has \"$name\" already.") }
+    if one_of("q page", name) { fail bad_field(text, "\"$name\" is a parameter of every list.") }
+    let optional = parts[1].ends_with("?")
+    let f = Field { name, kind: kind_of(text, parts[1][0..parts[1].len() - if optional { 1 } else { 0 }])?, optional }
+    if optional && f.kind is .Bool { fail bad_field(text, "a bool is yes or no. Leave out the \"?\".") }
+    for part in parts.slice(2, parts.len()) {
+        let limit = part.split("=")
+        if part == "unique" {
+            if !(f.kind is .Text | .Int) { fail bad_field(text, "only text and int can be unique.") }
+            f.unique = true
+            continue
+        }
+        if limit.len() != 2 || (limit[0] != "min" && limit[0] != "max") { fail bad_field(text, "\"$part\" is not unique, min=N or max=N.") }
+        if !(f.kind is .Text | .LongText | .Int | .Number) { fail bad_field(text, "only text and numbers have limits.") }
+        let n = std.num.parse_i64(limit[1]) catch { _ => fail bad_field(text, "\"${limit[1]}\" is not a whole number.") }
+        if f.kind is .Text | .LongText && (n < 1 || n > 1_000_000) { fail bad_field(text, "a text has 1 to 1000000 characters.") }
+        if limit[0] == "min" { f.min = .Some(n) } else { f.max = .Some(n) }
+    }
+    if f.min is .Some(min) && f.max is .Some(max) && min > max { fail bad_field(text, "min is more than max.") }
+    if f.kind is .Text && f.max is .None { f.max = .Some(std.num.max(200, f.min ?? 0)) }
+    if f.kind is .LongText && f.max is .None { f.max = .Some(std.num.max(10_000, f.min ?? 0)) }
+    f
+}
+
+fn kind_of(text: str, kind: str) -> Kind fails { Failure } {
+    match kind {
+        "text" => return .Text, "longtext" => return .LongText, "int" => return .Int, "number" => return .Number, "bool" => return .Bool, "date" => return .Date,
+        _ => (),
+    }
+    let inside = if kind.ends_with(")") && kind.contains("(") { kind[(std.text.find(kind, "(") ?? 0) + 1..kind.len() - 1].clone() } else { "" }
+    if kind == "ref($inside)" {
+        if refusal_of(inside) is .Some(why) { fail bad_field(text, why) }
+        return .Ref { to: inside }
+    }
+    if kind != "choice($inside)" { fail bad_field(text, "there is no type \"$kind\". The types are $FIELD_TYPES.") }
+    let of = inside.split(",")
+    if of.len() < 2 { fail bad_field(text, "a choice needs at least two values.") }
+    let seen: Set<str> = Set.new()
+    for value in of {
+        if !is_plain(value) { fail bad_field(text, "the value \"$value\" may only have lower-case letters, digits and _.") }
+        if !seen.insert(value.clone()) { fail bad_field(text, "\"$value\" is there twice.") }
+    }
+    .Choice { of }
+}
+
+/// Lower-case letters, digits and single underscores, starting with a letter.
+fn is_plain(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = b >= 'a' && b <= 'z'
+        if !letter && (i == 0 || !std.text.is_ascii_digit(b) && b != '_') { return false }
+    }
+    name != "" && name.len() <= 40 && !name.ends_with("_") && !name.contains("__")
+}
+
+fn one_of(words: str, word: str) -> bool { words.split(" ").contains(word) }
+
+/// Why something cannot have this name, or `None`.
+fn refusal_of(name: str) -> Option<str> {
+    if !is_plain(name) { return .Some("\"$name\" is not a name. Use lower-case letters, digits and _, starting with a letter.") }
+    if one_of(BLOOD_WORDS, name) { return .Some("\"$name\" is a word of Blood.") }
+    if one_of(SQL_WORDS, name) { return .Some("\"$name\" is a word of SQL.") }
+    .None
+}
+
+const BLOOD_WORDS: str = "all any assert bool break catch const continue copy def defer derive dyn else ensures enum errdefer extern fail fails false fn for fork from generic if impl in inline is layer let linear loop match move mut namespace needs priv provide pub race recur region requires return scope self service shareable static str struct super test trait true try type unsafe use view where while yield"
+
+/// What PostgreSQL or SQLite does not take as the name of a table or a column.
+const SQL_WORDS: str = "abort add all alter analyse analyze and any array as asc asymmetric authorization autoincrement begin between binary both by cascade case cast check collate collation column commit concurrently conflict constraint create cross current_catalog current_date current_role current_schema current_time current_timestamp current_user database default deferrable deferred delete desc distinct do drop each else end escape except exclude exclusive exists explain false fetch for foreign freeze from full glob grant group having if ignore ilike in index indexed initially inner insert instead intersect into is isnull join key lateral leading left like limit localtime localtimestamp match natural no not notnull null of offset on only or order outer over overlaps placing pragma primary query raise references regexp reindex release rename replace restrict returning right rollback row rows savepoint select session_user set similar some symmetric table tablesample temp temporary then to trailing transaction trigger true union unique update user using vacuum values variadic verbose view virtual when where window with without"

@@ -1,0 +1,221 @@
+/// `stinger generate resource`: a table, its API, its page and its tests, connected to the app.
+///
+/// Everything is worked out before anything is written, so a refusal changes nothing.
+namespace stinger.cli
+
+/// What to do to one file of the project.
+@derive(Eq, Show)
+struct Change { path: str, text: str, is_new: bool }
+
+fn generate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    if args.is_empty() || args[0] != "resource" { fail wrong_usage("`stinger generate` makes a resource: stinger generate resource NAME field:type ...") }
+    let (names, fields, dry) = parse_resource(args.slice(1, args.len()))?
+    let root = project_root()?
+    let changes = plan_resource(root, std.path.join(framework_home()?, "templates/resource"), names, fields)?
+    if !dry { for c in changes { std.sys.write_text("$root/${c.path}", c.text)? } }
+    let told: Vec<str> = ["  ${if c.is_new { "new    " } else { "changed" }}  ${c.path}" for c in changes]
+    let next = if dry { "Nothing was written. Run it without --dry-run." } else { "`stinger dev` makes the table and serves the page at /${names.path}. `stinger test` runs its tests." }
+    std.sys.Stdio.write_out("${if dry { "Would write" } else { "Made ${names.labels}" }}:\n\n${std.text.join(told, "\n")}\n\n$next\n")?
+    0
+}
+
+/// The names of a resource, for code and for people.
+@derive(Eq, Show)
+struct Names { one: str, many: str, type_one: str, type_many: str, path: str, label: str, labels: str, command: str }
+
+fn Names.of(one: str, many: str, command: str) -> Names {
+    Names {
+        one: one.clone(), many: many.clone(), type_one: type_name(one), type_many: type_name(many), path: many.replace("_", "-"),
+        label: one.replace("_", " "), labels: many.replace("_", " "), command: command.clone(),
+    }
+}
+
+/// `order_item` is `OrderItem`.
+fn type_name(name: str) -> str { std.text.join(["${std.text.upper(word[0..1])}${word[1..]}" for word in name.split("_")], "") }
+
+/// `due_date` is "Due date".
+fn label_of(name: str) -> str { let text = name.replace("_", " "); "${std.text.upper(text[0..1])}${text[1..]}" }
+
+/// The plural of most English words. `--plural` is for the others.
+fn plural_of(one: str) -> str {
+    let before = if one.len() > 1 { one.byte(one.len() - 2) } else { 'a' }
+    let vowel = before == 'a' || before == 'e' || before == 'i' || before == 'o' || before == 'u'
+    if one.ends_with("y") && !vowel { "${one[0..one.len() - 1]}ies" }
+    else if one.ends_with("s") || one.ends_with("x") || one.ends_with("ch") || one.ends_with("sh") { "${one}es" }
+    else { "${one}s" }
+}
+
+fn parse_resource(args: Vec<str>) -> (Names, Vec<Field>, bool) fails { Failure } {
+    let one = ""
+    let many = ""
+    let dry = false
+    let fields: Vec<Field> = []
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--dry-run" { dry = true; continue }
+        words.push(a.clone())
+        if a == "--plural" && i < args.len() { many = args[i].clone(); words.push(many.clone()); i += 1 }
+        else if a.starts_with("-") { fail wrong_usage("`stinger generate resource` does not understand \"$a\".") }
+        else if one == "" { one = a }
+        else {
+            let f = parse_field(a)?
+            for before in fields { if column(before) == column(f) { fail bad_field(a, "there is a field \"${column(f)}\" already.") } }
+            fields.push(f)
+        }
+    }
+    if one == "" { fail wrong_usage("A resource needs a name, such as: stinger generate resource project name:text") }
+    if refusal_of(one) is .Some(why) { fail wrong_usage(why) }
+    if many == "" {
+        if one.ends_with("s") && !one.ends_with("ss") { fail wrong_usage("Name one of them, such as \"${one[0..one.len() - 1]}\". If \"$one\" is one, add --plural and what several are called.") }
+        many = plural_of(one)
+    }
+    if refusal_of(many) is .Some(why) { fail wrong_usage(why) }
+    if many == one { fail wrong_usage("One and several need different names.") }
+    if !fields.any({ f => f.kind is .Text }) { fail wrong_usage("A resource needs a field of the type text, which names it in lists. For example: stinger generate resource $one name:text") }
+    let shell: Vec<str> = [if w.contains("(") || w.contains("?") { "'$w'" } else { w.clone() } for w in words]
+    (Names.of(one, many, std.text.join(shell, " ")), fields, dry)
+}
+
+/// The column of a field.
+fn column(f: Field) -> str { if f.kind is .Ref { "${f.name}_id" } else { f.name.clone() } }
+
+/// What another resource of the app offers to one that refers to it.
+///
+/// `title` is the column that names it. `sample` is JSON for a new one, or empty when its checks can make one.
+struct Parent { names: Names, title: str, sample: str }
+
+/// Addresses of the framework and of the example.
+const TAKEN_PATHS: str = "admin api assets connect delete files folders health login logout mcp me oauth passkeys password ready sessions settings setup users"
+
+/// Every file as it should be, or why not.
+fn plan_resource(root: str, templates: str, n: Names, fields: Vec<Field>) -> Vec<Change> needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let app = sources(root, "app")?
+    if one_of(TAKEN_PATHS, n.path) { fail taken("The address /${n.path} belongs to the framework.") }
+    for (name, _) in app { if name == "app/${n.many}.blood" { fail taken("$name exists already.") } }
+    for name in [n.type_one.clone(), n.type_many.clone(), "${n.type_many}Page", "${n.type_one}Tools"] {
+        if one_of(PRELUDE, name) { fail taken("\"$name\" is a name of Blood.") }
+        for (path, text) in app { if defines(text, name) { fail taken("$path has a \"$name\" already.") } }
+    }
+    for (path, text) in all_sources(root)? { if text.contains("CREATE TABLE ${n.many} (") { fail taken("$path makes a table \"${n.many}\" already.") } }
+
+    let parents: Vec<Parent> = []
+    for f in fields { if f.kind is .Ref { to } && parents.find_index({ p => p.names.one == to }) is .None { parents.push(parent_of(app, to)?) } }
+    let words = words_of(n, fields, parents)
+    let out: Vec<Change> = []
+    for (template, name) in [("resource", ""), ("page", "_page"), ("tools", "_tools"), ("checks", "_checks"), ("page_tests", "_page_tests")] {
+        out.push(Change { path: "app/${n.many}$name.blood", text: fill(read("$templates/$template.blood")?, words), is_new: true })
+    }
+    for c in out { if std.sys.Fs.exists("$root/${c.path}")? { fail taken("${c.path} exists already.") } }
+    out.push(Change { path: "app/migrations.blood", text: with_migration(read("$root/app/migrations.blood")?, n, fields, parents)?, is_new: false })
+    out.push(Change { path: "app/routes.blood", text: with_routes(read("$root/app/routes.blood")?, n, fields, words)?, is_new: false })
+    out.push(Change { path: "app/testing.blood", text: with_checks(read("$root/app/testing.blood")?, n)?, is_new: false })
+    out
+}
+
+fn taken(why: str) -> Failure { Failure { code: "taken", message: "$why Nothing was written." } }
+
+fn lost(path: str, place: str) -> Failure {
+    Failure { code: "not_recognized", message: "$path has no $place that looks as `stinger new` made it, so nothing was written. Restore it, or add the resource by hand: see docs/resources-and-migrations.md of Stinger." }
+}
+
+/// Names that a file of every app can use without saying where they are from.
+const PRELUDE: str = "Arena Array Box Bytes Char Copy Discard Eq Err Hash List Map Move None NotFound Ok Option Ord Ordering Overflow Result Self Set Show Slice Some Storable String Vec View"
+
+fn sources(root: str, folder: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, str)> = []
+    for entry in std.sys.Fs.list("$root/$folder")? { if entry.name.ends_with(".blood") { out.push(("$folder/${entry.name}", read("$root/$folder/${entry.name}")?)) } }
+    out
+}
+
+/// The app and the packages of the framework, which have tables of their own.
+fn all_sources(root: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = sources(root, "app")?
+    if !std.sys.Fs.exists("$root/vendor/stinger")? { return out }
+    for entry in std.sys.Fs.list("$root/vendor/stinger")? {
+        if entry.kind is .Dir { for s in sources(root, "vendor/stinger/${entry.name}")? { out.push(s.clone()) } }
+    }
+    out
+}
+
+/// Whether the source defines `name` at its top level.
+fn defines(text: str, name: str) -> bool {
+    for line in text.split("\n") {
+        let words = line.replace("pub ", "").replace("priv ", "").replace("shareable ", "").split(" ")
+        if words.len() < 2 || !one_of("struct enum service layer trait type const fn", words[0]) { continue }
+        if words[1].replace("(", " ").replace(":", " ").replace("{", " ").replace("<", " ").split(" ")[0] == name { return true }
+    }
+    false
+}
+
+/// Finds the resource that a field refers to: its struct, its input and its table with an owner.
+fn parent_of(app: [(str, str)], one: str) -> Parent fails { Failure } {
+    let many = plural_of(one)
+    for (path, text) in app {
+        if !defines(text, type_name(one)) { continue }
+        // A resource made with --plural says so at its top.
+        for line in text.split("\n") { if line.contains(" --plural ") { many = line.split(" --plural ")[1].split(" ")[0].replace("`.", "").replace("`", "").clone() } }
+        let n = Names.of(one, many, "")
+        let input = block_of(text, "struct ${n.type_one}.Input {")
+        let title = ""
+        let sample: Vec<str> = []
+        for line in input {
+            let parts = line.trim().split(": ")
+            if line.trim().starts_with("@") || line.trim().ends_with(",") || parts.len() > 1 {
+                let (field, kind) = declared(line)
+                if field == "" { continue }
+                if title == "" && kind.starts_with("str") && !field.ends_with("_id") { title = field.clone() }
+                if !kind.contains(" = ") { sample.push("\\\"$field\\\":${if kind.starts_with("str") { "\\\"Sample-$$n\\\"" } else if kind.starts_with("bool") { "false" } else { "1" }}") }
+            }
+        }
+        let has_table = app.any({ s => s.1.contains("CREATE TABLE $many (") }) && app.any({ s => s.1.contains("account_id TEXT NOT NULL REFERENCES accounts") })
+        if title == "" || !has_table || !defines(text, n.type_many) { break }
+        let own = app.any({ s => defines(s.1, "a_$one") })
+        return Parent { names: n, title, sample: if own { "" } else { "{${std.text.join(sample, ",")}}" } }
+    }
+    fail wrong_usage("There is no resource \"$one\" to refer to. Make it first, with `stinger generate resource $one ...`. It needs ${type_name(one)}, ${type_name(one)}.Input with a text, and a table with account_id.")
+}
+
+/// `@stinger.http.Input(max: 5) name: str = "",` is `name` and `str = ""`.
+fn declared(line: str) -> (str, str) {
+    let text = line.trim()
+    if text.starts_with("//") || text == "" { return ("", "") }
+    let rest = if text.starts_with("@") { text[(std.text.find(text, ") ") ?? text.len() - 2) + 2..].clone() } else { text.replace("pub ", "") }
+    let colon = std.text.find(rest, ": ") ?? 0
+    if colon == 0 { return ("", "") }
+    let kind = rest[colon + 2..].clone()
+    (rest[..colon].clone(), if kind.ends_with(",") { kind[..kind.len() - 1].clone() } else { kind })
+}
+
+/// The lines between the line that starts a block and its closing brace.
+fn block_of(text: str, opening: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for line in text.split("\n") {
+        if inside && line.starts_with("}") { return out }
+        if inside { out.push(line.clone()) }
+        if line.replace("pub ", "") == opening { inside = true }
+    }
+    []
+}
+
+/// Puts the words into a template. A word alone on its line may be several lines, each with the indentation of
+/// the place, and the line goes when there are none.
+fn fill(template: str, words: Map<str, str>) -> str {
+    let out: Vec<str> = []
+    for line in template.split("\n") {
+        let text = line.trim()
+        if text.starts_with("{{") && text.ends_with("}}") && !text[2..text.len() - 2].contains("{{") && words.contains(text[2..text.len() - 2].clone()) {
+            let value = words.get(text[2..text.len() - 2].clone()) ?? ""
+            let indent = line[0..line.len() - line.trim_start().len()].clone()
+            if value != "" { for part in value.split("\n") { out.push(if part == "" { "" } else { "$indent$part" }) } }
+            continue
+        }
+        let filled = line.clone()
+        words.for_each({ k, v => filled = filled.replace("{{$k}}", v) })
+        out.push(filled)
+    }
+    std.text.join(out, "\n")
+}

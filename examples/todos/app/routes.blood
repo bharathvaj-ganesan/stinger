@@ -1,4 +1,5 @@
-/// The pages and resources of this app, where they are mounted and who may call them.
+/// The pages and resources of this app: where they are, who may call them and what they stand on. To add one
+/// by hand, go through this file from top to bottom. `stinger generate resource` does that.
 namespace app
 
 /// The pages. A page is declared here once, which makes its route, its place in the sidebar or the
@@ -13,7 +14,7 @@ service Screens {
 
 layer Screens.Live: Screens needs { stinger.shell.Shell, stinger.page.Assets, sql.Db, stinger.http.Current } {
     fn todos(filters: Filters) -> http.Response fails { http.Answered } {
-        stinger.shell.open("/", TodosPage { todos: stinger.ui.Loaded.ready(todos_of(owner())?), filters: filters.clone() })?
+        stinger.shell.open("/", TodosPage { todos: stinger.ui.Loaded.ready(todos_of(stinger.http.caller_id())?), filters: filters.clone() })?
     }
 }
 
@@ -47,4 +48,15 @@ pub fn access_rules() -> Vec<stinger.http.Rule> {
     let all = stinger.http.rules("", Screens.Http.contract(), Screens.access())
     for rule in stinger.http.rules("/api/todos", Todos.Http.contract(), Todos.access()) { all.push(rule.clone()) }
     all
+}
+
+/// The pages that go on in the browser.
+fn in_browser(t: stinger.page.Turn) -> str {
+    if t.is<TodosPage>() { return t.run<TodosPage, TodosPage.Msg>(TodosPage.on) }
+    t.unknown()
+}
+
+/// The layers of the resources, their tools and their jobs. The server and the tests provide them.
+pub layer Resources = {
+    Todos.Sql, TodoTools.Live, TodoTools.Mcp, TodoJobs.Live, TodoJobs.Jobs.Handlers,
 }

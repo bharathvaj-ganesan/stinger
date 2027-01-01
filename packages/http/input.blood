@@ -1,4 +1,4 @@
-/// Limits of the text a client sends, declared once. The API refuses what breaks them and a form
+/// Limits of the text and numbers a client sends, declared once. The API refuses what breaks them and a form
 /// on a page shows them.
 ///
 ///     @derive(std.Json, stinger.http.Input)
@@ -6,7 +6,6 @@
 namespace stinger.http
 
 /// What may be declared on a field.
-@derive(Copy)
 pub struct Input.Limits {
     /// Spaces alone do not count as text.
     pub required: bool = false,
@@ -14,18 +13,31 @@ pub struct Input.Limits {
     pub min: u64 = 0,
     pub max: u64 = 0,
     pub email: bool = false,
+    /// A day such as `2027-01-31`.
+    pub date: bool = false,
+    /// The values that are allowed, as `"open,closed"`.
+    pub choices: str = "",
+    /// The smallest and the largest number.
+    pub least: i64 = 0,
+    pub most: i64 = 0,
 }
 
 /// A declared field.
 @derive(Eq, Show)
-pub struct Field { pub name: str, pub required: bool, pub min: u64, pub max: u64, pub email: bool }
+pub struct Field {
+    pub name: str, pub required: bool = false, pub min: u64 = 0, pub max: u64 = 0, pub email: bool = false,
+    pub date: bool = false, pub choices: Vec<str> = [],
+    /// For a number: whether it has to be whole, and its limits.
+    pub number: bool = false, pub whole: bool = false, pub least: Option<i64> = .None, pub most: Option<i64> = .None,
+}
 
-/// Derive it on a struct. It also writes `{T}.fields()`, which has the [[Field]] of each text field.
+/// Derive it on a struct. It also writes `{T}.fields()`, which has the [[Field]] of each text and of each
+/// `i64` or `f64`. An `Option` of a number may be left out.
 @deriver(
     derive_input,
     attrs: Input.Limits,
     outputs: ["default", "struct {T}.Fields", "fn {T}.fields"],
-    uses: [Field, Field.of, Field.check, FieldError, Vec, no_errors],
+    uses: [Field, Field.of, Field.date, Field.choices, Field.number, Field.least, Field.most, Field.check, Field.within, FieldError, Vec, std.Option, no_errors],
 )
 pub trait Input {
     /// What is wrong with the value, by field.
@@ -39,6 +51,11 @@ pub fn valid<T: Input>(value: T) fails { http.Answered } {
 }
 
 pub fn Field.of(name: str, required: bool, min: u64, max: u64, email: bool) -> Field { Field { name: name.clone(), required, min, max, email } }
+pub fn Field.date(move f: Field) -> Field { f.date = true; f }
+pub fn Field.choices(move f: Field, choices: str) -> Field { f.choices = choices.split(","); f }
+pub fn Field.number(move f: Field, whole: bool) -> Field { f.number = true; f.whole = whole; f }
+pub fn Field.least(move f: Field, n: i64) -> Field { f.least = .Some(n); f }
+pub fn Field.most(move f: Field, n: i64) -> Field { f.most = .Some(n); f }
 
 pub fn no_errors() -> Vec<FieldError> { [] }
 
@@ -50,10 +67,28 @@ pub fn Field.check(f: Field, text: str, move errors: Vec<FieldError>) -> Vec<Fie
         else if length < f.min && !blank { "must have at least ${f.min} characters" }
         else if f.max > 0 && length > f.max { "must have at most ${f.max} characters" }
         else if f.email && !blank && !is_email(text.trim()) { "must be an email address" }
+        else if f.date && !blank && !is_date(text) { "must be a date such as 2027-01-31" }
+        else if !f.choices.is_empty() && (!blank || f.required) && !f.choices.contains(text) { "must be ${std.text.join(f.choices, " or ")}" }
         else { "" }
     if message != "" { errors.push(FieldError { field: f.name.clone(), message }) }
     errors
 }
+
+/// What [[Field.within]] can compare.
+pub trait Measured { fn measure(v: Self) -> Option<f64> }
+impl Measured for i64 { fn measure(v: Self) -> Option<f64> { .Some(v.to_f64()) } }
+impl Measured for f64 { fn measure(v: Self) -> Option<f64> { .Some(v) } }
+impl<T: Measured> Measured for Option<T> { fn measure(v: Self) -> Option<f64> { match v { .Some(n) => T.measure(n), .None => .None } } }
+
+pub fn Field.within<T: Measured>(f: Field, value: T, move errors: Vec<FieldError>) -> Vec<FieldError> {
+    let .Some(n) = T.measure(value) else { return errors }
+    let message = if f.least is .Some(least) && n < least.to_f64() { "must be at least $least" } else if f.most is .Some(most) && n > most.to_f64() { "must be at most $most" } else { "" }
+    if message != "" { errors.push(FieldError { field: f.name.clone(), message }) }
+    errors
+}
+
+/// A day that exists, as `YYYY-MM-DD`.
+priv fn is_date(text: str) -> bool { text.len() == 10 && (try std.time.parse_rfc3339("${text}T00:00:00Z")).is_ok() }
 
 /// Only an address that receives mail is really one. This catches slips.
 priv fn is_email(text: str) -> bool {
@@ -76,17 +111,25 @@ pub fn derive_input(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     let inits: Vec<std.meta.FieldInit> = []
     let errors = std.meta.fn_call(mut b, std.meta.declared_use(s, "stinger.http.no_errors")?, [])
     for f in fields {
-        if !std.meta.is_str(s, f.ty) {
-            if !f.attrs.is_empty() { fail std.meta.Refused { field: f.name.clone(), reason: "only text fields have limits" } }
+        let inner = std.meta.instance_item(s, f.ty, "std.Option") ?? f.ty
+        let number = s.types[inner.id] is .Scalar { kind: .I64 | .F64 }
+        if !std.meta.is_str(s, f.ty) && !number {
+            if !f.attrs.is_empty() { fail std.meta.Refused { field: f.name.clone(), reason: "only text, i64 and f64 have limits" } }
             continue
         }
-        let made = limits_of(mut b, make, f)?
+        for a in f.attrs {
+            let for_number = a.key == "least" || a.key == "most"
+            if for_number != number { fail std.meta.Refused { field: f.name.clone(), reason: "${a.key} is for ${if for_number { "numbers" } else { "text" }}" } }
+        }
+        let made = limits_of(mut b, s, make, f, number, s.types[inner.id] is .Scalar { kind: .I64 })?
         declared.push(std.meta.StructField { name: f.name.clone(), ty: field_ty })
         inits.push(std.meta.FieldInit { name: f.name.clone(), value: made })
         let value = std.meta.param(mut b, 0)
         let text = std.meta.field_expr(mut b, value, f.name)
-        let limits = limits_of(mut b, make, f)?
-        errors = std.meta.fn_call(mut b, check, [std.meta.read_arg(limits), std.meta.read_arg(text), std.meta.CallArg { convention: .Move, value: errors }])
+        let limits = limits_of(mut b, s, make, f, number, s.types[inner.id] is .Scalar { kind: .I64 })?
+        let args = [std.meta.read_arg(limits), std.meta.read_arg(text), std.meta.CallArg { convention: .Move, value: errors }]
+        errors = if number { std.meta.push_expr(mut b, .Call { callee: std.meta.declared_use(s, "stinger.http.Field.within")?, type_args: [f.ty], has_member: false, member: "", args: [a for a in args] }) }
+            else { std.meta.fn_call(mut b, check, [a for a in args]) }
     }
     let fields_ty = std.meta.push_ty(mut b, .Emitted { item: 0 })
     let all = std.meta.push_expr(mut b, .StructInit { ty: std.meta.emitted_def(0), type_args: [], fields: inits })
@@ -101,11 +144,28 @@ pub fn derive_input(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     }
 }
 
-priv fn limits_of(mut b: std.meta.Builder, make: std.meta.Def, f: std.meta.Field) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn limits_of(mut b: std.meta.Builder, s: std.meta.Schema, make: std.meta.Def, f: std.meta.Field, number: bool, whole: bool) -> std.meta.Expr fails { std.meta.Refused } {
     let name = std.meta.str_lit(mut b, f.name)
     let required = std.meta.bool_lit(mut b, std.meta.attr_bool(f.attrs, "required")?)
     let min = std.meta.u64_lit(mut b, std.meta.attr_int(f.attrs, "min", 0)?.to_u64())
     let max = std.meta.u64_lit(mut b, std.meta.attr_int(f.attrs, "max", 0)?.to_u64())
     let email = std.meta.bool_lit(mut b, std.meta.attr_bool(f.attrs, "email")?)
-    std.meta.fn_call(mut b, make, [std.meta.read_arg(name), std.meta.read_arg(required), std.meta.read_arg(min), std.meta.read_arg(max), std.meta.read_arg(email)])
+    let out = std.meta.fn_call(mut b, make, [std.meta.read_arg(name), std.meta.read_arg(required), std.meta.read_arg(min), std.meta.read_arg(max), std.meta.read_arg(email)])
+    if number { let arg = std.meta.bool_lit(mut b, whole); out = with(mut b, s, "number", out, .Some(arg))? }
+    if std.meta.attr_bool(f.attrs, "date")? { out = with(mut b, s, "date", out, .None)? }
+    let choices = std.meta.attr_str(f.attrs, "choices", "")?
+    if choices != "" { let arg = std.meta.str_lit(mut b, choices); out = with(mut b, s, "choices", out, .Some(arg))? }
+    for key in ["least", "most"] {
+        if !std.meta.has_attr(f.attrs, key)? { continue }
+        let arg = std.meta.push_expr(mut b, .LitI64 { value: std.meta.attr_int(f.attrs, key, 0)? })
+        out = with(mut b, s, key, out, .Some(arg))?
+    }
+    out
+}
+
+/// `Field.{step}(field, arg)`.
+priv fn with(mut b: std.meta.Builder, s: std.meta.Schema, step: str, field: std.meta.Expr, arg: Option<std.meta.Expr>) -> std.meta.Expr fails { std.meta.Refused } {
+    let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: field }]
+    if arg is .Some(a) { args.push(std.meta.read_arg(a)) }
+    std.meta.fn_call(mut b, std.meta.declared_use(s, "stinger.http.Field.$step")?, args)
 }

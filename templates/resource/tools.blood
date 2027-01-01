@@ -1,0 +1,29 @@
+/// What AI clients can do with the {{labels}} of the person who connected them. The tools use the same
+/// service as the API, so the same limits and the same owner apply.
+namespace app
+
+@derive(stinger.mcp.Tools)
+pub service {{One}}Tools {
+    /// Finds {{labels}}, newest first and 50 at a time. `q` finds text in them, and `page` counts from 1.
+    @stinger.mcp.tool(read_only, idempotent)
+    fn list_{{many}}(q: Option<str>, page: Option<u64>) -> {{Many}}.Page fails { http.Answered }
+
+    /// Adds a {{label}}.
+    @stinger.mcp.tool
+    fn create_{{one}}(input: {{One}}.Input) -> {{One}} fails { http.Answered }
+
+    /// Changes a {{label}}. Send all of it, not only what is different.
+    @stinger.mcp.tool(idempotent)
+    fn update_{{one}}(id: str, input: {{One}}.Input) -> {{One}} fails { http.Answered }
+
+    /// Deletes a {{label}} for good.
+    @stinger.mcp.tool(idempotent)
+    fn delete_{{one}}(id: str) fails { http.Answered }
+}
+
+pub layer {{One}}Tools.Live: {{One}}Tools needs { {{Many}} } {
+    fn list_{{many}}(q: Option<str>, page: Option<u64>) -> {{Many}}.Page fails { http.Answered } { {{Many}}.list({{tool_args}})? }
+    fn create_{{one}}(input: {{One}}.Input) -> {{One}} fails { http.Answered } { {{Many}}.create(input)? }
+    fn update_{{one}}(id: str, input: {{One}}.Input) -> {{One}} fails { http.Answered } { {{Many}}.update(id, input)? }
+    fn delete_{{one}}(id: str) fails { http.Answered } { {{Many}}.delete(id)? }
+}

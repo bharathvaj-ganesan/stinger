@@ -1,0 +1,11 @@
+namespace stinger.db
+
+test "a search finds what was typed and nothing else" {
+    assert containing(" 50%_OFF! ") == "%50!%!_off!!%"
+    assert containing("") == "%%"
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let found = sql.scalar<bool>("SELECT lower('A 50% rest') LIKE ? ESCAPE '!'", [sql.text(containing("50%"))])?
+        let other = sql.scalar<bool>("SELECT lower('A 500 rest') LIKE ? ESCAPE '!'", [sql.text(containing("50%"))])?
+        assert found && !other
+    }
+}

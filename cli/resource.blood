@@ -1,0 +1,313 @@
+/// The parts of a resource that depend on its fields, and its places in the files of the app.
+namespace stinger.cli
+
+fn lines(parts: [str]) -> str { std.text.join([p.clone() for p in parts if p != ""], "\n") }
+fn commas(parts: [str]) -> str { std.text.join([p.clone() for p in parts if p != ""], ", ") }
+
+/// Blood source for a list of `(value, label)`.
+fn options_source(of: [str], optional: bool) -> str {
+    let all: Vec<str> = ["(\"$v\", \"${label_of(v)}\")" for v in of]
+    "[${if optional { "(\"\", \"None\"), " } else { "" }}${commas(all)}]"
+}
+
+fn words_of(n: Names, fields: [Field], parents: [Parent]) -> Map<str, str> {
+    let w: Map<str, str> = Map.new()
+    for (k, v) in [
+        ("one", n.one.clone()), ("many", n.many.clone()), ("One", n.type_one.clone()), ("Many", n.type_many.clone()), ("ONE", std.text.upper(n.one)), ("MANY", std.text.upper(n.many)),
+        ("path", n.path.clone()), ("label", n.label.clone()), ("labels", n.labels.clone()), ("Labels", label_of(n.many)), ("command", n.command.clone()),
+    ] { w.insert(k.clone(), v.clone()) }
+    let title = fields[fields.find_index({ f => f.kind is .Text }) ?? 0].clone()
+    let longest = title.max ?? 200
+    w.insert("title", title.name.clone())
+    w.insert("too_long", "${longest + 1}")
+    w.insert("changed", sized("Changed", title.min ?? 0, longest))
+
+    // The API.
+    w.insert("row_fields", lines(["${column(f)}: ${row_type(f)}," for f in fields]))
+    w.insert("input_fields", lines([input_line(f) for f in fields]))
+    w.insert("names", commas([column(f) for f in fields]))
+    w.insert("selected", commas([if f.kind is .Ref && f.optional { "coalesce(${column(f)}, '') AS ${column(f)}" } else { column(f) } for f in fields]))
+    w.insert("values", commas([value_of(f) for f in fields]))
+    w.insert("sets", commas(["${column(f)} = ${value_of(f)}" for f in fields]))
+    w.insert("searched", std.text.join([f.name.clone() for f in fields if f.kind is .Text | .LongText], " || ' ' || "))
+    let filters: Vec<Field> = [f.clone() for f in fields if f.kind is .Choice]
+    w.insert("list_names", commas(["q", commas([f.name.clone() for f in filters]), "page"]))
+    w.insert("list_params", commas(["q: Option<str>", commas(["${f.name}: Option<str>" for f in filters]), "page: Option<u64>"]))
+    w.insert("wanted", lines(["sql.opt(stinger.db.given(${f.name})) { value => sql\"${f.name} = $$value\" }," for f in filters]))
+    w.insert("tool_args", commas(["q", commas([".None" for _ in filters]), "page"]))
+    w.insert("refer", if parents.is_empty() { "" } else { "${n.one}_refers(input)?" })
+    w.insert("reference_functions", if parents.is_empty() { "" } else { references(n, fields, parents) })
+
+    // The page.
+    w.insert("filter_fields", std.text.join(["${f.name}: str = \"\", " for f in filters], ""))
+    w.insert("of_args", commas([".Some(of.q.clone())", commas([".Some(of.${f.name}.clone())" for f in filters]), ".Some(of.page)"]))
+    let blank: Vec<str> = ["s.filter.q == \"\""]
+    for f in filters { blank.push("s.filter.${f.name} == \"\"") }
+    w.insert("unfiltered", std.text.join(blank, " && "))
+    w.insert("filter_controls", lines([filter_control(n, f) for f in filters]))
+    w.insert("choices_state", lines(["/// The ${p.names.labels} to choose from, as ID and name.\n${p.names.one}_options: Vec<(str, str)> = []," for p in parents]))
+    w.insert("new_values", commas(["(\"${f.name}\", \"${first_choice(f)}\")" for f in filters if !f.optional]))
+    w.insert("edit_values", lines([edit_value(n, f) for f in fields]))
+    w.insert("read_values", lines([read_value(f) for f in fields]))
+    let shown: Vec<Field> = [title.clone()]
+    for f in fields { if shown.len() < 5 && f.name != title.name && !(f.kind is .LongText) { shown.push(f.clone()) } }
+    w.insert("column_count", "${shown.len()}")
+    w.insert("table_columns", commas(["stinger.ui.column(\"${label_of(f.name)}\"${if f.kind is .Int | .Number { ", true" } else { "" }})" for f in shown]))
+    w.insert("table_cells", lines([cell(f) for f in shown]))
+    w.insert("form_lines", lines([form_line(n, f) for f in fields]))
+
+    // The tests.
+    w.insert("plain_values", lines([plain_value(f) for f in fields if f.name != title.name]))
+    w.insert("parents", lines([parent_line(p) for p in parents]))
+    w.insert("sample", "{${std.text.join(["\\\"${column(f)}\\\":${sample(f)}" for f in fields], ",")}}")
+    w.insert("foreign_status", if parents.is_empty() { "404" } else { "422" })
+    let refused: Vec<str> = [refusal(n, f) for f in fields]
+    if fields.any({ f => f.unique }) { refused.push("assert code_of(send(.Post, \"/api/${n.path}\", \"ada\", std.json.encode(input)))? == \"already_exists\"") }
+    w.insert("refusals", lines(refused))
+    w
+}
+
+fn row_type(f: Field) -> str {
+    let of = match f.kind { .Int => "i64", .Number => "f64", .Bool => "bool", _ => return "str" }
+    if f.optional { "Option<$of>" } else { of }
+}
+
+/// One line of the input, with its limits.
+fn input_line(f: Field) -> str {
+    let number = f.kind is .Int | .Number
+    let limits: Vec<str> = []
+    if !f.optional && !number && !(f.kind is .Bool) { limits.push("required: true") }
+    if f.kind is .Date { limits.push("date: true") }
+    if f.kind is .Choice { of } { limits.push("choices: \"${std.text.join(of, ",")}\"") }
+    if f.min is .Some(min) { limits.push("${if number { "least" } else { "min" }}: $min") }
+    if f.max is .Some(max) { limits.push("${if number { "most" } else { "max" }}: $max") }
+    let missing = if f.kind is .Bool { " = false" } else if !f.optional { "" } else if number { " = .None" } else { " = \"\"" }
+    "${if limits.is_empty() { "" } else { "@stinger.http.Input(${commas(limits)}) " }}${column(f)}: ${row_type(f)}$missing,"
+}
+
+/// The value of a field in an INSERT or an UPDATE.
+fn value_of(f: Field) -> str {
+    match f.kind {
+        .Text => "$${input.${f.name}.trim()}",
+        .Ref if f.optional => "nullif($${input.${column(f)}}, '')",
+        _ => "$${input.${column(f)}}",
+    }
+}
+
+fn references(n: Names, fields: [Field], parents: [Parent]) -> str {
+    let checks: Vec<str> = []
+    for f in fields {
+        let .Ref { to } = f.kind else { continue }
+        let p = parents[parents.find_index({ p => p.names.one == to }) ?? 0]
+        let given = if f.optional { "input.${column(f)} != \"\" && " } else { "" }
+        checks.push("    let found = stinger.http.db(try sql\"SELECT count(*) FROM ${p.names.many} WHERE id = $${input.${column(f)}} AND account_id = $${stinger.http.caller_id()}\".scalar<i64>())?\n    if ${given}found == 0 { fail stinger.http.invalid([.{ field: \"${column(f)}\", message: \"must be one of your ${p.names.labels}\" }]) }")
+    }
+    let out = "\n/// Refuses what belongs to somebody else, or is not there.\nfn ${n.one}_refers(input: ${n.type_one}.Input) needs { sql.Db, stinger.http.Current } fails { http.Answered } {\n${lines(checks)}\n}\n"
+    for p in parents {
+        out.push("\n/// The caller's ${p.names.labels} to choose from, as ID and name.\nfn ${n.one}_${p.names.one}_options() -> Vec<(str, str)> needs { sql.Db, stinger.http.Current } fails { http.Answered } {\n    stinger.http.db(try stinger.db.choices(sql\"SELECT id, ${p.title} AS label FROM ${p.names.many} WHERE account_id = $${stinger.http.caller_id()} ORDER BY lower(${p.title}), id LIMIT 1000\"))?\n}\n")
+    }
+    out
+}
+
+fn filter_control(n: Names, f: Field) -> str {
+    let .Choice { of } = f.kind else { return "" }
+    let all = options_source(of, true).replace("(\"\", \"None\")", "(\"\", \"All\")")
+    "$${stinger.ui.toggle_group(\"${label_of(f.name)}\", $all, s.filter.${f.name}, { v => stinger.page.click(${n.type_many}Page.Msg.Filter { to: ${n.type_many}.Filter { ${f.name}: v.clone(), page: 1, ..s.filter.clone() } }) })}"
+}
+
+fn first_choice(f: Field) -> str { match f.kind { .Choice { of } => of[0].clone(), _ => "" } }
+
+fn edit_value(n: Names, f: Field) -> str {
+    let value = "${n.one}.${column(f)}"
+    let text = match f.kind { .Int | .Number => if f.optional { "stinger.ui.or_blank($value)" } else { "\"$${$value}\"" }, .Bool => "\"$${$value}\"", _ => "$value.clone()" }
+    "(\"${column(f)}\", $text),"
+}
+
+fn read_value(f: Field) -> str {
+    let how = match f.kind { .Int => if f.optional { "maybe_whole" } else { "whole" }, .Number => if f.optional { "maybe_number" } else { "number" }, .Bool => "yes", _ => "text" }
+    "${column(f)}: s.form.$how(\"${column(f)}\"),"
+}
+
+fn cell(f: Field) -> str {
+    let value = "x.${column(f)}"
+    match f.kind {
+        .Choice => "html\"$${stinger.ui.worded($value)}\",",
+        .Bool => "html\"$${if $value { \"Yes\" } else { \"No\" }}\",",
+        .Ref { to } => "html\"$${stinger.ui.label_of(s.${to}_options, $value)}\",",
+        .Int | .Number if f.optional => "html\"$${stinger.ui.or_blank($value)}\",",
+        _ => "html\"$${$value}\",",
+    }
+}
+
+fn form_line(n: Names, f: Field) -> str {
+    let c = column(f)
+    let label = label_of(f.name)
+    let limits = "stinger.page.limits(fields.$c)"
+    let typed = "${n.one}_typed(\"$c\")"
+    match f.kind {
+        .LongText => "$${s.form.area(\"$label\", $limits, $typed)}",
+        .Choice { of } => "$${s.form.choice(\"$label\", $limits, ${options_source(of, f.optional)}, $typed)}",
+        .Ref { to } => "$${s.form.choice(\"$label\", $limits, stinger.ui.with_blank(\"${if f.optional { "None" } else { "Choose…" }}\", s.${to}_options), $typed)}",
+        .Bool => "$${stinger.ui.checkbox(\"$label\", s.form.yes(\"$c\"), stinger.page.click(${n.type_many}Page.Msg.Typed { name: \"$c\", text: \"$${!s.form.yes(\"$c\")}\" }))}",
+        _ => "$${s.form.line(\"$label\", $limits, $typed)}",
+    }
+}
+
+fn plain_value(f: Field) -> str {
+    let value = match f.kind {
+        .Int | .Number => if f.optional { ".None" } else if f.kind is .Int { "${f.min ?? 1}" } else { "${f.min ?? 1}.0" },
+        .Bool => "false", .Choice { of } => "\"${of[0]}\"", .Date => "\"2027-01-31\"", .Ref => "\"1\"",
+        _ => "\"${sized("Text", f.min ?? 0, f.max ?? 200)}\"",
+    }
+    "${column(f)}: $value,"
+}
+
+/// The text with at least `min` and at most `max` characters.
+fn sized(text: str, min: i64, max: i64) -> str {
+    let long = if text.len().to_i64() < min { "$text${"d".repeat((min - text.len().to_i64()).to_u64())}" } else { text.clone() }
+    if long.len().to_i64() > max { long[0..max.to_u64()].clone() } else { long }
+}
+
+/// JSON inside of a Blood text, where `n` is a number that is different each time.
+fn sample(f: Field) -> str {
+    match f.kind {
+        // The number makes it different each time, for what is unique.
+        .Text => { let room = (f.max ?? 200) - 6; "\\\"${if room < 1 { "" } else { sized("Sample-", f.min ?? 0, room) }}$$n\\\"" },
+        .LongText => "\\\"${sized("Text", f.min ?? 0, f.max ?? 200)}\\\"",
+        .Int => if f.unique { "$${n.to_i64() + ${f.min ?? 0}}" } else { "${within(f)}" },
+        .Number => "${within(f)}",
+        .Bool => "true",
+        .Date => "\\\"2027-01-31\\\"",
+        .Choice { of } => "\\\"${of[0]}\\\"",
+        .Ref { to } => "\\\"$$$to\\\"",
+    }
+}
+
+fn within(f: Field) -> i64 { std.num.clamp(1, f.min ?? std.i64.MIN, f.max ?? std.i64.MAX) }
+
+fn parent_line(p: Parent) -> str {
+    if p.sample == "" { return "let ${p.names.one} = a_${p.names.one}(token)?" }
+    "let ${p.names.one} = std.json.decode<${p.names.type_one}>(text_of(send(.Post, \"/api/${p.names.path}\", token, \"${p.sample}\")))?.id"
+}
+
+fn refusal(n: Names, f: Field) -> str {
+    let wrong = match f.kind { .Choice | .Ref | .Date => "\"nowhere\"", _ => return "" }
+    "assert code_of(send(.Post, \"/api/${n.path}\", \"ada\", std.json.encode(${n.type_one}.Input { ${column(f)}: $wrong, ..input.clone() })))? == \"validation_failed\""
+}
+
+// The places in the files of the app. Each has to look as `stinger new` or this command left it.
+
+/// Adds lines before the brace that ends the block starting with this line.
+fn into_block(text: str, path: str, opening: str, addition: str, before: str = "}") -> str fails { Failure } {
+    let out: Vec<str> = []
+    let inside = false
+    let done = false
+    for line in text.split("\n") {
+        if line.starts_with(opening) || line.starts_with("pub $opening") { inside = true }
+        else if inside && !done && line == before { out.push(addition.clone()); done = true }
+        if line == "}" { inside = false }
+        out.push(line.clone())
+    }
+    if !done { fail lost(path, "`$opening`") }
+    std.text.join(out, "\n")
+}
+
+/// Adds a name to the needs of the layer that starts with `opening`.
+fn into_needs(text: str, path: str, opening: str, name: str) -> str fails { Failure } {
+    let out: Vec<str> = []
+    let done = false
+    for line in text.split("\n") {
+        if (line.starts_with(opening) || line.starts_with("pub $opening")) && line.contains(" needs { ") && line.ends_with(" } {") { out.push("${line[0..line.len() - 4]}, $name } {"); done = true }
+        else { out.push(line.clone()) }
+    }
+    if !done { fail lost(path, "`$opening`") }
+    std.text.join(out, "\n")
+}
+
+fn with_routes(text: str, n: Names, fields: [Field], words: Map<str, str>) -> str fails { Failure } {
+    let path = "app/routes.blood"
+    let (many, type_many) = (n.many.clone(), n.type_many.clone())
+    let filters: Vec<str> = [".Some(filter.${f.name}.clone())" for f in fields if f.kind is .Choice]
+    let found = commas([".Some(filter.q.clone())", commas(filters), ".Some(filter.page)"])
+    let options: Vec<str> = []
+    for f in fields { if f.kind is .Ref { to } { let o = ", ${to}_options: ${n.one}_${to}_options()?"; if !options.contains(o) { options.push(o) } } }
+    let t = into_block(text, path, "service Screens {", """
+
+            @http.get(path: "/${n.path}") @stinger.http.session
+            @stinger.shell.page(label: "${label_of(many)}", icon: .Folder, primary)
+            @http.query_struct(filter)
+            fn $many(filter: $type_many.Filter) -> http.Response fails { http.Answered }
+        """)?
+    t = into_needs(t, path, "layer Screens.Live: Screens", type_many)?
+    t = into_block(t, path, "layer Screens.Live: Screens", """
+
+            fn $many(filter: $type_many.Filter) -> http.Response fails { http.Answered } {
+                let found = $type_many.list($found)?
+                stinger.shell.open("/${n.path}", ${type_many}Page { $many: stinger.ui.Loaded.ready(found), filter: filter.clone()${std.text.join(options, "")} })?
+            }
+        """)?
+    t = into_block(t, path, "service Site {", """
+
+            @http.mount(path: "/api/${n.path}")
+            fn $many(mut r: http.At<$type_many.Http.Routes>) -> http.Response
+        """)?
+    t = into_needs(t, path, "layer Site.Live: Site", type_many)?
+    t = into_block(t, path, "layer Site.Live: Site", "    fn $many(mut r: http.At<$type_many.Http.Routes>) -> http.Response { $type_many.Http.handle(mut r) }")?
+    t = into_block(t, path, "fn access_rules()", "    for rule in stinger.http.rules(\"/api/${n.path}\", $type_many.Http.contract(), $type_many.access()) { all.push(rule.clone()) }", "    all")?
+    t = into_block(t, path, "fn in_browser(", "    if t.is<${type_many}Page>() { return t.run<${type_many}Page, ${type_many}Page.Msg>(${type_many}Page.on) }", "    t.unknown()")?
+    into_block(t, path, "layer Resources = {", "    $type_many.Sql, ${n.type_one}Tools.Live, ${n.type_one}Tools.Mcp,")?
+}
+
+fn with_checks(text: str, n: Names) -> str fails { Failure } {
+    let out: Vec<str> = []
+    let inside = false
+    let done = false
+    for line in text.split("\n") {
+        if line.replace("pub ", "").starts_with("fn checks()") { inside = true }
+        // The layers end here, and the checks end at the same indentation.
+        if inside && !done && line == "        }" { out.push("            ${n.many}_work()?\n            ${n.many}_refuse()?"); done = true }
+        if line == "}" { inside = false }
+        out.push(line.clone())
+    }
+    if !done { fail lost("app/testing.blood", "`fn checks()`") }
+    std.text.join(out, "\n")
+}
+
+fn with_migration(text: str, n: Names, fields: [Field], parents: [Parent]) -> str fails { Failure } {
+    let path = "app/migrations.blood"
+    let newest: u64 = 0
+    for line in text.split("\n") {
+        if line.trim().starts_with("version: ") || line.contains("{ version: ") {
+            let digits = line.split("version: ")[1].split(",")[0].trim()
+            newest = std.num.max(newest, std.num.parse_u64(digits) ?? 0)
+        }
+    }
+    if newest == 0 { fail lost(path, "version") }
+    let columns: Vec<str> = []
+    let after: Vec<str> = []
+    for f in fields {
+        let kind = match f.kind { .Int => "BIGINT", .Number => "DOUBLE PRECISION", .Bool => "BOOLEAN", _ => "TEXT" }
+        let null = if f.optional && f.kind is .Int | .Number | .Ref { "" } else { " NOT NULL" }
+        let refers = match f.kind { .Ref { to } => " REFERENCES ${parents[parents.find_index({ p => p.names.one == to }) ?? 0].names.many} (id)${if f.optional { " ON DELETE SET NULL" } else { "" }}", _ => "" }
+        columns.push("                    ${column(f)} $kind$null$refers,")
+        // An optional text that is empty is not a duplicate of another empty one.
+        if f.unique { after.push("                CREATE UNIQUE INDEX ${n.many}_${f.name} ON ${n.many} (account_id, ${f.name})${if f.optional && f.kind is .Text { " WHERE ${f.name} <> ''" } else { "" }};") }
+        if f.kind is .Ref { after.push("                CREATE INDEX ${n.many}_${column(f)} ON ${n.many} (${column(f)});") }
+    }
+    let rest = if after.is_empty() { "" } else { "\n${lines(after)}" }
+    into_block(text, path, "fn migrations()", """
+                sql.Migration {
+                    version: ${newest + 1},
+                    name: "${n.many}",
+                    up: \"""
+                        CREATE TABLE ${n.many} (
+                            id TEXT PRIMARY KEY,
+                            account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        ${lines(columns)}
+                            created_at TEXT NOT NULL
+                        );
+                        CREATE INDEX ${n.many}_account ON ${n.many} (account_id);$rest
+                        \""",
+                },
+        """, "    ]")?
+}
