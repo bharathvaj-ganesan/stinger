@@ -17,7 +17,8 @@ pub struct NoDocument {}
 
 /// Fetches the metadata document of a client, from a URL that a stranger supplied. A layer must use
 /// HTTPS, follow no redirect, refuse addresses that are not public after resolving the name and
-/// connect to the address it checked, and stop at [[DOCUMENT_BYTES]] and [[DOCUMENT_MS]].
+/// connect to the address it checked, and stop at [[DOCUMENT_BYTES]] and [[DOCUMENT_MS]]. At most two
+/// requests wait for it at the same time, however long it takes.
 pub service Documents {
     fn fetch(url: str) -> str fails { NoDocument }
 }

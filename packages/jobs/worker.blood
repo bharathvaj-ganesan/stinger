@@ -13,6 +13,8 @@ pub struct WorkerOptions {
     pub drain_ms: u64 = 10_000,
     /// Days that completed and cancelled jobs are kept.
     pub keep_days: u64 = 7,
+    /// Days that failed jobs are kept.
+    pub keep_failed_days: u64 = 90,
 }
 
 /// Runs `body`, which is the HTTP server, with a worker beside it, and stops the worker when `body`
@@ -79,7 +81,7 @@ priv fn drive(options: WorkerOptions, width: u64, jobs: std.sync.Channel<Claimed
                 let _ = recover()?
                 chores_at = now + poll
             }
-            if now >= clean_at { let _ = clean_up(options.keep_days)?; clean_at = now + CLEAN_EVERY_MS }
+            if now >= clean_at { let _ = clean_up(options.keep_days, options.keep_failed_days)?; clean_at = now + CLEAN_EVERY_MS }
             let free = width - held.with { mut h => h.len() }
             for c in claim(names, free)? {
                 held.with { mut h => h.push(c.clone()) }
@@ -173,6 +175,8 @@ pub struct TickOptions {
     /// Jobs run at most, one after another.
     pub limit: u64 = 10,
     pub keep_days: u64 = 7,
+    /// Days that failed jobs are kept.
+    pub keep_failed_days: u64 = 90,
 }
 
 /// What one tick did. `claimed` also counts attempts whose job was cancelled or deleted meanwhile.
@@ -182,7 +186,7 @@ pub struct Tick {
     pub completed: u64 = 0, pub retried: u64 = 0, pub failed: u64 = 0, pub deleted: u64 = 0,
 }
 
-/// One pass over everything a worker does, for tests and for a runtime that calls it on a timer
+/// One pass over everything a worker does, for tests and for a program that calls it on a timer
 /// instead of keeping a process. It attempts a job only when it can run it at once, so none loses time
 /// while it waits for the one before it.
 pub fn run_tick(options: TickOptions = TickOptions {}) -> Tick
@@ -201,6 +205,6 @@ pub fn run_tick(options: TickOptions = TickOptions {}) -> Tick
             _ => (),
         }
     }
-    t.deleted = clean_up(options.keep_days)?
+    t.deleted = clean_up(options.keep_days, options.keep_failed_days)?
     t
 }

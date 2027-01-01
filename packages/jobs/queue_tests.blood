@@ -256,13 +256,18 @@ fn cleans_up()
     assert run_tick()? == Tick { claimed: 2, completed: 1, failed: 1 }
     pass(7 * 86_400)
     // Schedules fire meanwhile and are not the subject here.
-    assert clean_up(7)? == 0
+    assert clean_up(7, 90)? == 0
     pass(1)
-    assert clean_up(7)? == 2
+    assert clean_up(7, 90)? == 2
     assert count()? == 2
     assert (see(full)?.state, see(waiting)?.state) == (.Failed, .Created)
     assert sql"SELECT count(*) FROM jobs_logs WHERE job_id = $ada".scalar<i64>()? == 0
     assert sql"SELECT count(*) FROM jobs_logs WHERE job_id = $full".scalar<i64>()? == 2
+
+    // A failed one has longer, and then it goes too. What waits stays.
+    pass(83 * 86_400)
+    assert clean_up(7, 90)? == 1
+    assert count()? == 1
 
     // More than one statement deletes at once.
     let _ = sql.exec("DELETE FROM jobs_queue", [])?
@@ -287,6 +292,12 @@ fn logs_in_order()
     assert lines[1].data == .Some("{\"left\":3,\"colour\":\"blue\",\"ok\":false,\"t\":-2,\"f\":0.5}")
     assert said(lines[2]) == "info: Attempt 1 completed"
     assert said(lines_of(other)?[1]) == "warn: Attempt 1 failed and will be retried: Trouble.Lost { why: fog }"
+    // The database keeps no secret that the log would hide.
+    Run { job_id: id.clone(), name: "send", attempt: 1 }.log(.Info, "using Bearer abcdefgh12345678 {\"password\":\"hunter2\"}", [.Str("api_key", "hunter2"), .Str("to", "ada")])
+    let kept = lines_of(id)?[3]
+    assert said(kept) == "info: using Bearer [REDACTED] {\"password\":\"[REDACTED]\"}"
+    assert kept.data == .Some("{\"api_key\":\"[REDACTED]\",\"to\":\"ada\"}")
+    assert clean("no access: password=hunter2") == "no access: password=[REDACTED]"
     // A handler that outlives its job leaves nothing behind.
     assert act_ok(id, .Delete)
     Run { job_id: id, name: "send", attempt: 1 }.log(.Info, "anyone?")

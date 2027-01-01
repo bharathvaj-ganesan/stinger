@@ -21,7 +21,7 @@ layer Screens.Live: Screens needs { stinger.shell.Shell, stinger.page.Assets, sq
 pub fn shell() -> stinger.shell.Config {
     let pages = Screens.pages("")
     pages.append_cloned(stinger.settings.Settings.pages(""))
-    .{ brand: "Todos", pages, sections: stinger.settings.Settings.sections("") }
+    .{ brand: NAME, pages, sections: stinger.settings.Settings.sections("") }
 }
 
 @derive(http.Api)

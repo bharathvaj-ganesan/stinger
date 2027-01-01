@@ -32,6 +32,14 @@ test "secrets in text are known by their shape" {
         ("é token=ü é", "é token=[REDACTED] é"),
         ("a\n-----BEGIN RSA PRIVATE KEY-----\nMII\nabc\n-----END RSA PRIVATE KEY-----\nb", "a\n[REDACTED]\nb"),
         ("-----BEGIN PRIVATE KEY-----\nMII", "[REDACTED]"),
+        ("key ${"stinger_"}sk_AbCdEfGh12345678_-x, ok", "key [REDACTED], ok"),
+        ("${"stinger_"}rt_AbCdEfGh12345678.ZyXwVu98765432-_ ok", "[REDACTED] ok"),
+        ("${"stinger_"}at_AbCdEfGh12345678 ${"stinger_"}ac_AbCdEfGh12345678 ${"stinger_"}cs_AbCdEfGh12345678", "[REDACTED] [REDACTED] [REDACTED]"),
+        ("Cookie: __Host-session=abc; theme=dark\nHost: x", "Cookie: [REDACTED]\nHost: x"),
+        ("sent __Host-session=0123456789abcdef; Path=/", "sent __Host-session=[REDACTED]; Path=/"),
+        ("password: hunter, user: ada", "password: [REDACTED], user: ada"),
+        ("token: abc123", "token: [REDACTED]"),
+        ("open /setup?code=0123456789abcdef now", "open /setup?code=[REDACTED] now"),
     ]
     for (given, want) in cases {
         assert redact(given) == want
@@ -41,7 +49,7 @@ test "secrets in text are known by their shape" {
 
 test "ordinary text stays as it is" {
     for text in ["", "Invalid token: expired", "bearer authentication failed", "Bearer", "basic", "re_authentication_failed_again", "task-sk-1", "https://example.com:8080/a@b?c=d",
-        "mail ada@example.com", "http://[::1]:80/", "password", "password=", "-----BEGIN CERTIFICATE-----\nMII\n-----END CERTIFICATE-----", "eyJust a word", "10:30://", "naïve — ok"] {
+        "mail ada@example.com", "http://[::1]:80/", "password", "password=", "-----BEGIN CERTIFICATE-----\nMII\n-----END CERTIFICATE-----", "eyJust a word", "10:30://", "session=new", "exit code=12345678x", "the token: it expired", "authorization", "cookie:", "naïve — ok"] {
         assert redact(text) == text
     }
 }
@@ -49,7 +57,7 @@ test "ordinary text stays as it is" {
 @timeout(ms: 60000)
 test "the time does not rise with the square of the length" {
     // Each of these restarts a search as often as it can. With a square in it this takes minutes.
-    for part in ["://", "eyJ-", "eyJ.", "a:@", "token=\"", "\\\"token\\\":", "-----BEGIN ", "-----BEGIN PRIVATE KEY-----", "Bearer ", "sk-"] {
+    for part in ["://", "eyJ-", "eyJ.", "a:@", "token=\"", "\\\"token\\\":", "-----BEGIN ", "-----BEGIN PRIVATE KEY-----", "Bearer ", "sk-", "session=", "token:", "?code=", "cookie:"] {
         assert redact(part.repeat(200_000 / part.len())).len() > 0
     }
 }

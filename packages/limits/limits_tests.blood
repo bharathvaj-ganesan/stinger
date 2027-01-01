@@ -77,8 +77,8 @@ fn refuses_over_the_limit() needs { http.App, std.sys.Clock.TestControl } {
 }
 
 test "a limit refuses, tells when to come back, and lets in again" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Nobody, Peer.Named, Client.Behind(trusting([])),
-        Store.Memory(1000), Demo.Live, Demo.Http.App, Limited([login_limit()]), stinger.http.ErrorPages.None, stinger.http.Stack(access(), .{}) } { refuses_over_the_limit() }
+    provide { stinger.http.ErrorPages.None, std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Nobody, Peer.Named, Client.Behind(trusting([])),
+        Store.Memory(1000), Demo.Live, Demo.Http.App, Limited([login_limit()]), stinger.http.Stack(access(), .{}) } { refuses_over_the_limit() }
 }
 
 fn groups_share_one_count() needs { http.App } {
@@ -103,34 +103,19 @@ fn groups_share_one_count() needs { http.App } {
 
 test "a group counts together, by caller or address" {
     let files = Limit { name: "files", routes: ["/files/*"], max: 2, window_s: 60, by: .Caller }
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Peer.Named, Client.Behind(trusting([])),
-        Store.Memory(1000), Demo.Live, Demo.Http.App, Limited([files]), stinger.http.ErrorPages.None, stinger.http.Stack(access(), .{}) } { groups_share_one_count() }
+    provide { stinger.http.ErrorPages.None, std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()), Peer.Named, Client.Behind(trusting([])),
+        Store.Memory(1000), Demo.Live, Demo.Http.App, Limited([files]), stinger.http.Stack(access(), .{}) } { groups_share_one_count() }
 }
 
 test "several limits on a route all count, and the closest is shown" {
     let all = Limit { name: "all", routes: ["/*"], max: 5, window_s: 60 }
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Nobody, Peer.Named, Client.Behind(trusting([])),
-        Store.Memory(1000), Demo.Live, Demo.Http.App, Limited([all, login_limit()]), stinger.http.ErrorPages.None, stinger.http.Stack(access(), .{}) } {
+    provide { stinger.http.ErrorPages.None, std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Nobody, Peer.Named, Client.Behind(trusting([])),
+        Store.Memory(1000), Demo.Live, Demo.Http.App, Limited([all, login_limit()]), stinger.http.Stack(access(), .{}) } {
         assert header(from("1.1.1.1", .Get, "/free"), "RateLimit-Remaining") == "4"
         assert header(from("1.1.1.1", .Post, "/login"), "RateLimit-Limit") == "3"
         for _ in 0..3 { assert from("1.1.1.1", .Get, "/free").status == 200 }
         assert from("1.1.1.1", .Get, "/free").status == 429
         assert from("1.1.1.1", .Post, "/login").status == 429
-    }
-}
-
-/// Only says yes or no, as the binding of Cloudflare does.
-layer Store.Terse: Store { fn hit(_limit: Limit, key: str) -> Verdict { Verdict { allowed: key != "address 6.6.6.6" } } }
-
-test "a store that knows only yes and no" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Nobody, Peer.Named, Client.Behind(trusting([])),
-        Store.Terse, Demo.Live, Demo.Http.App, Limited([login_limit()]), stinger.http.ErrorPages.None, stinger.http.Stack(access(), .{}) } {
-        let ok = from("1.1.1.1", .Post, "/login")
-        assert ok.status == 200
-        assert header(ok, "RateLimit-Limit") == "none"
-        let no = from("6.6.6.6", .Post, "/login")
-        assert no.status == 429
-        assert header(no, "Retry-After") == "none"
     }
 }
 

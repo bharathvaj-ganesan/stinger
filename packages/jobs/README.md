@@ -95,13 +95,17 @@ provide {
   that it gives them back without using up a retry, and cancels them. A handler that waits (`std.tasks.sleep`, a channel, the
   network) is woken by this and by its timeout. One that computes is not, and the process ends when it does.
 - A handler that traps ends the process, as any trap does. Its job counts as timed out.
-- `stinger.jobs.run_tick(.{})` does one pass of everything and returns what it did, for tests and for a runtime that calls it on a
+- `stinger.jobs.run_tick(.{})` does one pass of everything and returns what it did, for tests and for a program that calls it on a
   timer.
 - Time is the clock of each process. Servers that share a queue need clocks that agree to within a small part of the shortest
   timeout.
 
-Completed and cancelled jobs are deleted with their logs after `keep_days`, seven by default. Failed ones stay until someone
-deletes them.
+Completed and cancelled jobs are deleted with their logs after `keep_days`, seven by default, and failed
+ones after `keep_failed_days`, 90 by default.
+
+Log lines and errors are stored without the secrets that `stinger.log.redact` knows. The **input and output of a job are
+stored as they are**, and administrators and everyone with a copy of the database can read them: pass the ID of a secret,
+not the secret.
 
 ## Schedules
 

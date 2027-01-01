@@ -11,9 +11,18 @@ set -euo pipefail
 db=${1:?usage: smoke.sh sqlite|postgres}
 home=$(cd "$(dirname "$0")/.." && pwd)
 port=${PORT:-18080}
-work=$(mktemp -d)
+work=$(cd "$(mktemp -d)" && pwd -P)
 server=
-trap '[ -z "$server" ] || kill "$server" 2>/dev/null || :; rm -rf "$work"' EXIT
+# Blood keeps up to a gigabyte for each project it built, also after the project is gone.
+clean() {
+  [ -z "$server" ] || kill "$server" 2>/dev/null || :
+  rm -rf "$work"
+  local store
+  for store in "${HOME:?}"/.cache/blood/v1/ws/*/; do
+    if grep -qsF "\"physical_path\":\"$work/" "$store/origin"; then chmod -R u+w "$store"; rm -rf "$store"; fi
+  done
+}
+trap clean EXIT
 trap 'echo "smoke: failed at line $LINENO" >&2' ERR
 
 say() { printf '\n== %s\n' "$*"; }
@@ -150,6 +159,7 @@ if [ "$db" = sqlite ]; then
   ./server 2>server.log & server=$!
   answers 20
   call 200 GET "/setup"
+  has '<p class="brand">Release</p>' <answer.txt
   for file in $(grep -o '/assets/[^"]*' answer.txt); do
     curl -sS -o /dev/null -w "$file %{http_code}, %{size_download} bytes\n" -H 'Accept-Encoding: br, gzip' "http://localhost:$port$file" | tee file.txt
     has " 200," <file.txt

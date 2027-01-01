@@ -75,7 +75,8 @@ answer as `{"approve": true}` with `POST` to the same address. It then goes to t
 - say that the name is unverified when `publisher` is null, and name the publisher otherwise;
 - show `return_host`, and warn that any program on this computer may be asking when `loopback` is true.
 
-`/connect?error=CODE&error_description=TEXT` shows an error that must not go to the client. The text is from the URL, so
+`/connect?error=CODE&error_description=TEXT` shows what is wrong with a request. It does not go to the client,
+which anybody can register with any address: the browser leaves the app only after a signed-in person has answered. The text is from the URL, so
 anybody can choose it: show it as plain text.
 
 ## What it does and refuses
@@ -95,6 +96,9 @@ anybody can choose it: show it as plain text.
 - Only SHA-256 hashes of secrets are stored. Each secret holds 32 random bytes.
 - A metadata document is fetched over HTTPS, without redirects, from public addresses as they are after resolving the
   name, and with at most 64 KB and 5 seconds.
+- At most two requests at a time fetch a document, and the others get an error at once, so that a slow address holds up
+  nobody else. A document is kept for 5 minutes, and an address that failed is asked again after 30 seconds. Looking up
+  its name has no time limit in the operating system, which is why the number is what is limited.
 - Changes by a signed-in person need `Sec-Fetch-Site: same-origin` or the app's own `Origin` when a cookie is sent.
 
 It follows the MCP support of Groot, and differs on purpose:

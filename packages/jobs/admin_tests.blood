@@ -175,12 +175,12 @@ layer Served = { NoWake, AllWork, stinger.http.Current.Live, Admin.Sql, Admin.Ht
 fn every_answer()
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.Log }
     fails { sql.Error, BadJobs, stinger.http.BadRoutes, std.json.Bad } {
-    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.ErrorPages.None, stinger.http.Stack(admin_rules(""), .{}) } { new_year(); only_for_administrators() } }
-    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.ErrorPages.None, stinger.http.Stack(admin_rules(""), .{}) } { new_year(); adds_and_shows()? } }
-    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.ErrorPages.None, stinger.http.Stack(admin_rules(""), .{}) } { new_year(); refuses_bad_orders()? } }
-    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.ErrorPages.None, stinger.http.Stack(admin_rules(""), .{}) } { new_year(); filters_and_pages()? } }
-    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.ErrorPages.None, stinger.http.Stack(admin_rules(""), .{}) } { new_year(); acts_on_jobs()? } }
-    provide { stinger.db.TestDb(migrations()) } { provide { Served, stinger.http.Auth.Tokens(callers()), stinger.http.ErrorPages.None, stinger.http.Stack(admin_rules(""), .{}) } { new_year(); edits_schedules()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { stinger.http.ErrorPages.None, Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); only_for_administrators() } }
+    provide { stinger.db.TestDb(migrations()) } { provide { stinger.http.ErrorPages.None, Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); adds_and_shows()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { stinger.http.ErrorPages.None, Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); refuses_bad_orders()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { stinger.http.ErrorPages.None, Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); filters_and_pages()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { stinger.http.ErrorPages.None, Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); acts_on_jobs()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { stinger.http.ErrorPages.None, Served, stinger.http.Auth.Tokens(callers()), stinger.http.Stack(admin_rules(""), .{}) } { new_year(); edits_schedules()? } }
 }
 
 test "the API on sqlite" {
