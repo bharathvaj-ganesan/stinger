@@ -126,7 +126,7 @@ try {
     await t.shot('commands')
     for (const name of ['ArrowDown', 'ArrowDown', 'ArrowUp']) await key(name, name)
     const active = `document.getElementById(document.activeElement.getAttribute('aria-activedescendant'))`
-    await t.until(`${active}.textContent.startsWith('Settings') && ${active}.ariaSelected === 'true'`)
+    await t.until(`${active}.textContent.startsWith('Files') && ${active}.ariaSelected === 'true'`)
     await t.type('drk')
     await t.until(`${active}.textContent === 'Dark theme'`)
     await t.shot('commands-found')
@@ -148,6 +148,7 @@ try {
   await step('the frame works with the keyboard alone, and every control has a name', async () => {
     assert.deepEqual(await complaints(t), [])
     await t.open('/'); await t.ready()
+    await t.run(`document.body.dataset.same = ''`)
     await key('Tab', 'Tab', 0, 9)
     await t.until(`document.activeElement.textContent === 'Skip to the content'`)
     await t.enter()
@@ -158,9 +159,10 @@ try {
     await t.until(`document.activeElement.innerText.trim() === 'Sign out' && !!document.activeElement.closest('#account')`)
     await t.shot('account-menu')
     await key('End', 'End', 0, 35)
-    await t.until(`document.activeElement.innerText.startsWith('Settings')`)
+    await t.until(`document.activeElement.innerText.startsWith('Admin')`)
     await key('Escape', 'Escape', 0, 27)
     await t.until(`document.activeElement.matches('.account')`)
+    assert.ok(await t.run(`'same' in document.body.dataset`), 'skipping to the content does not load the page again')
   })
 
   await step('on a phone the navigation is a drawer', async () => {

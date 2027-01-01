@@ -56,12 +56,16 @@ export async function start(base, shots) {
     }
     const click = async selector => {
       await until(`!!document.querySelector(${JSON.stringify(selector)})`, selector)
-      const { x, y } = await run(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 } })()`)
+      await clickOn(`document.querySelector(${JSON.stringify(selector)})`)
+    }
+    /** The same for the element that `code` finds. */
+    const clickOn = async code => {
+      const { x, y } = await run(`(() => { const e = ${code}; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 } })()`)
       for (const type of ['mousePressed', 'mouseReleased']) await cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 })
     }
     const press = async (key, code = key, windowsVirtualKeyCode = 0, text) => { for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode, ...(type === 'keyDown' && text && { text }) }) }
     return {
-      cdp, run, until, click, press,
+      cdp, run, until, click, clickOn, press,
       open: async path => { await cdp('Page.navigate', { url: base + path }); await until(`document.readyState === 'complete' && location.href !== 'about:blank'`) },
       ready: () => until(`'ready' in document.querySelector('[data-page]:not([data-later])').dataset`, 'the page to run in the browser'),
       type: text => cdp('Input.insertText', { text }),
