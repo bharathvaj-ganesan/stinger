@@ -3,19 +3,22 @@
 [![Written in Blood](https://awesome-blood.com/badges/written-in-blood.svg)](https://awesome-blood.com/)
 
 Stinger is a full-stack framework for building apps in [Blood](https://blood-lang.org/). Everything is Blood: the server, the
-tools and, later, the pages. There is no Node or npm in the framework or in the apps it makes.
+tools and the pages. There is no Node or npm in the framework or in the apps it makes.
 
 > [!WARNING]
 > **Pre-alpha. Not for production.** Everything will change. Blood itself is pre-alpha, and its cryptography and TLS are
 > unaudited. The server speaks plain HTTP: run it behind a proxy that terminates TLS.
 
 What exists today: a typed JSON API, pages written in Blood, accounts with sign-in, migrations, and a command that makes,
-develops and builds a project. Passkeys, jobs, files, AI, MCP, a full UI kit and an admin area come later.
+develops and builds a project. `packages/` also has passkeys, jobs, files, AI, MCP and more, which a new project does not use
+yet. A full UI kit and an admin area come later.
 
 ## Try it
 
 You need [Blood 0.0.29](https://blood-lang.org), on Linux x64 or macOS arm64, and an LLVM that can make WebAssembly:
 `brew install llvm lld` or `sudo apt install clang lld`.
+
+CI tests Linux x64. macOS arm64 is supported too, and tested by hand on a developer's Mac.
 
 ```sh
 git clone https://github.com/bharathvaj-ganesan/stinger && cd stinger

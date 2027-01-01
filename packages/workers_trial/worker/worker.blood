@@ -52,7 +52,7 @@ pub fn fetch(wire: [u8]) {
         try {
             provide {
                 stinger.workers.JobWake, AllJobs, stinger.workers.Fetch(true), stinger.workers.WebCrypto, stinger.workers.R2("BUCKET"), stinger.workers.RateLimits,
-                stinger.http.Current.Live, stinger.http.Auth.Tokens(callers), app.Notes.Sql, stinger.jobs.Admin.Sql, Probe.Live, Api.Live, Api.Http.App,
+                stinger.http.Current.Live, stinger.http.Auth.Tokens(callers), stinger.http.ErrorPages.None, app.Notes.Sql, stinger.jobs.Admin.Sql, Probe.Live, Api.Live, Api.Http.App,
                 stinger.http.Stack(rules(), .{}),
             } { stinger.workers.answer(wire) }
         } catch { stinger.http.BadRoutes { reason } | stinger.jobs.BadJobs { reason } => stinger.workers.refuse(reason) }
