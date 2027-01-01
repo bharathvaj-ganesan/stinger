@@ -1,12 +1,9 @@
-// The browser side of stinger.page. It starts the page's WebAssembly, turns events into messages,
-// shows what comes back, sends the calls a page asks for, and follows links without a full load.
-// Everything about the app itself is Blood.
+// The browser side of stinger.page. It starts the WebAssembly behind the parts of a page, turns
+// events into messages, shows what comes back, sends the calls a page asks for, and follows links
+// without a full load. Everything about the app itself is Blood.
 
 const text = new TextEncoder(), bytes = new TextDecoder()
 const TYPED = JSON.stringify('stinger:typed')
-
-/* The page that is open. `turn` is null until its WebAssembly is ready, and events wait in `early`. */
-let page = { name: '', live: '', turn: null, early: [], broken: false }
 
 async function load(url) {
   const { instance: { exports: wasm } } = await WebAssembly.instantiateStreaming(fetch(url))
@@ -31,46 +28,78 @@ async function load(url) {
   }
 }
 
-/* One WebAssembly instance serves every page of this build. */
+/* One WebAssembly instance serves every page that is in it. */
 const loaded = new Map()
-const program = url => loaded.get(url) ?? loaded.set(url, load(url)).get(url)
+function program(url) {
+  if (!loaded.has(url)) {
+    loaded.set(url, load(url))
+    // The next try may find the network again.
+    loaded.get(url).catch(() => loaded.delete(url))
+  }
+  return loaded.get(url)
+}
 
-async function start(kept) {
-  const mine = page = { name: document.body.dataset.page, live: '', turn: null, early: [], broken: false }
-  if (!mine.name) return
+/* The parts that are on screen, by their element. `turn` is null until the WebAssembly is ready, and
+   messages wait in `early`. The first part is the page itself. */
+const parts = new Map()
+const partOf = node => parts.get(node.closest('[data-page]'))
+const partNamed = name => [...parts.values()].find(part => part.name === name)
+const main = () => parts.values().next().value
+
+/** Finds the parts of a new document. Those for later start with their first message. */
+function begin(kept) {
+  parts.clear()
+  for (const element of document.querySelectorAll('[data-page]')) {
+    const part = { element, name: element.dataset.page, live: '', turn: null, early: [], started: false, broken: false }
+    parts.set(element, part)
+    if (!('later' in element.dataset)) start(part, part === main() && kept)
+  }
+  listen()
+}
+
+async function start(part, kept) {
+  part.started = true
   try {
-    const turn = await program(document.body.dataset.wasm)
-    if (page !== mine) return
-    const begin = data => JSON.parse(turn({ op: 'start', page: mine.name, data }))
+    const { wasm, state } = part.element.dataset
+    const turn = await program(wasm)
+    if (!part.element.isConnected) return
+    const first = data => JSON.parse(turn({ op: 'start', page: part.name, data }))
     // State kept over a rebuild counts only while its shape still matches.
-    let first = kept ? begin(kept) : { error: 'none' }
-    const resumed = !first.error
-    if (!resumed) first = begin(document.getElementById('state').textContent)
-    if (first.error) throw new Error(first.error)
-    mine.live = first.live
-    mine.turn = turn
-    if (resumed) show(mine, JSON.parse(turn({ op: 'draw', page: mine.name, live: mine.live })))
-    for (const message of mine.early.splice(0)) send(message)
-    document.body.dataset.ready = ''
+    let answer = kept ? first(kept) : { error: 'none' }
+    const resumed = !answer.error
+    if (!resumed) answer = first(state)
+    if (answer.error) throw new Error(answer.error)
+    part.live = answer.live
+    part.turn = turn
+    if (resumed) show(part, JSON.parse(turn({ op: 'draw', page: part.name, live: part.live })))
+    for (const message of part.early.splice(0)) send(part, message)
+    part.element.dataset.ready = ''
   } catch (error) {
     // The HTML from the server stays, and links and forms go back to what browsers do.
-    mine.broken = true
-    console.error('This page stays as the server sent it:', error)
+    part.broken = true
+    console.error('This part of the page stays as the server sent it:', error)
   }
 }
 
-function send(message) { page.turn ? ask({ op: 'send', data: message }) : page.early.push(message) }
-
-function ask(turn) {
-  const mine = page
-  const answer = JSON.parse(mine.turn({ page: mine.name, live: mine.live, ...turn }))
-  if (answer.error) return console.error('stinger.page:', answer.error)
-  show(mine, answer)
-  for (const call of answer.calls) request(mine, call)
-  if (answer.visit) visit(answer.visit, true)
+function send(part, message) {
+  if (!part || part.broken) return
+  if (part.turn) return ask(part, { op: 'send', data: message })
+  part.early.push(message)
+  if (!part.started) start(part)
 }
 
-async function request(mine, { ticket, method, url, body }) {
+function ask(part, turn) {
+  const answer = JSON.parse(part.turn({ page: part.name, live: part.live, ...turn }))
+  if (answer.error) return console.error('stinger.page:', answer.error)
+  show(part, answer)
+  for (const call of answer.calls) request(part, call)
+  for (const news of answer.news) tell(news)
+  if (answer.address) history.replaceState(history.state, '', answer.address)
+  if (answer.leave) location.assign(answer.leave)
+  else if (answer.visit) visit(answer.visit, true)
+}
+
+async function request(part, { ticket, method, url, body }) {
   let status = 0, reply = ''
   try {
     const headers = { Accept: 'application/json', ...(body && { 'Content-Type': 'application/json' }) }
@@ -78,21 +107,35 @@ async function request(mine, { ticket, method, url, body }) {
     reply = await response.text()
     status = response.status
   } catch { /* Status 0 tells the page that no answer arrived. */ }
-  if (page !== mine) return
+  if (!part.element.isConnected) return
   // The session ended. The server sends a new load of this page to the sign-in and back.
   if (status === 401) return location.reload()
-  ask({ op: 'reply', ticket, status, body: reply })
+  ask(part, { op: 'reply', ticket, status, body: reply })
+}
+
+/** Shows news with the template of the frame, if it has one. */
+function tell({ title, text, failed }) {
+  const template = document.querySelector(`template[data-news="${failed ? 'failed' : 'done'}"]`)
+  if (!template) return
+  const news = template.content.cloneNode(true).firstElementChild
+  news.querySelector('[data-title]').textContent = title
+  const more = news.querySelector('[data-text]')
+  text ? more.textContent = text : more.remove()
+  const place = document.querySelector('[data-news-here]')
+  while (place.childElementCount > 3) place.firstElementChild.remove()
+  place.append(news)
 }
 
 /* Showing */
 
-function show(mine, { title, html }) {
-  if (page !== mine) return
-  document.title = title
+function show(part, { title, html }) {
+  if (!part.element.isConnected) return
+  if (part === main()) document.title = title + (part.element.dataset.after ?? '')
   const next = new DOMParser().parseFromString(html, 'text/html').body
   const active = document.activeElement
   const range = active && 'selectionStart' in active && active.selectionStart !== null ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null
-  children(document.body, next)
+  children(part.element, next)
+  listen()
   if (!active || active === document.body || document.activeElement === active) return
   if (active.isConnected) {
     // Moving an element takes the focus away from it.
@@ -141,7 +184,7 @@ function children(parent, source) {
 
 let composing = null
 const closest = (event, attribute) => event.target.closest?.(`[${attribute}]`)
-const typed = field => { if (!page.broken) send(field.dataset.input.replaceAll(TYPED, JSON.stringify(field.value))) }
+const typed = field => send(partOf(field), field.dataset.input.replaceAll(TYPED, JSON.stringify(field.value)))
 
 addEventListener('input', event => { if (closest(event, 'data-input') === event.target && !event.isComposing) typed(event.target) })
 addEventListener('compositionstart', event => { composing = event.target })
@@ -149,14 +192,16 @@ addEventListener('compositionend', event => { composing = null; if (event.target
 
 addEventListener('submit', event => {
   const form = closest(event, 'data-submit')
-  if (!form || page.broken) return
+  if (!form || partOf(form)?.broken) return
   event.preventDefault()
-  send(form.dataset.submit)
+  send(partOf(form), form.dataset.submit)
 })
 
 addEventListener('click', event => {
   const control = closest(event, 'data-click')
-  if (control && !page.broken) { event.preventDefault(); return send(control.dataset.click) }
+  const part = control && ('to' in control.dataset ? partNamed(control.dataset.to) : partOf(control))
+  if (part && !part.broken) { event.preventDefault(); return send(part, control.dataset.click) }
+  if (closest(event, 'data-gone')) return closest(event, 'data-gone').closest('[data-news-here] > *')?.remove()
   const link = closest(event, 'href')
   if (!link || event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
   if (link.target || link.hasAttribute('download') || link.origin !== location.origin) return
@@ -165,6 +210,63 @@ addEventListener('click', event => {
   event.preventDefault()
   visit(link.href, true)
 })
+
+/* Keys */
+
+const mac = /Mac|iP(hone|ad|od)/.test(navigator.platform)
+document.documentElement.toggleAttribute('data-mac', mac)
+
+/** Whether `event` is the keys of `shortcut`, such as "mod+k" or "/". */
+function pressed(event, shortcut) {
+  const keys = shortcut.toLowerCase().split('+'), key = keys.at(-1) || '+'
+  const mod = keys.includes('mod')
+  return event.key.toLowerCase() === key && (mac ? event.metaKey : event.ctrlKey) === mod && (mac ? event.ctrlKey : event.metaKey) === false
+    && event.altKey === keys.includes('alt') && (event.shiftKey === keys.includes('shift') || key.length === 1 && !mod)
+}
+
+addEventListener('keydown', event => {
+  if (event.defaultPrevented || event.isComposing) return
+  const press = closest(event, 'data-press')
+  const message = press ? JSON.parse(press.dataset.press)[event.key] : undefined
+  if (message !== undefined && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); return send(partOf(press), JSON.stringify(message)) }
+  const enter = event.key === 'Enter' && closest(event, 'data-enter')
+  if (enter) { event.preventDefault(); return document.getElementById(enter.dataset.enter)?.click() }
+  const typing = event.target.matches?.('input, textarea, select, [contenteditable]'), dialog = document.querySelector('dialog:modal')
+  for (const control of document.querySelectorAll('[data-shortcut]')) {
+    const shortcut = control.dataset.shortcut
+    if (!pressed(event, shortcut) || (typing && !shortcut.includes('mod')) || (dialog && !dialog.contains(control) && !control.hasAttribute('data-always'))) continue
+    event.preventDefault()
+    return control.matches('input, textarea') ? control.focus() : control.click()
+  }
+})
+
+/* Coming back, and events of other scripts */
+
+const AWAY_MS = 15_000
+let left = 0
+function back() {
+  if (document.hidden) return left ||= Date.now()
+  if (left && Date.now() - left > AWAY_MS) for (const element of document.querySelectorAll('[data-return]')) send(partOf(element), element.dataset.return)
+  left = 0
+}
+addEventListener('blur', () => { left ||= Date.now() })
+addEventListener('focus', back)
+document.addEventListener('visibilitychange', back)
+
+const heard = new Set()
+/** Listens to what the parts on screen want to hear. */
+function listen() {
+  for (const { dataset: { hear } } of document.querySelectorAll('[data-hear]')) {
+    if (heard.has(hear)) continue
+    heard.add(hear)
+    document.addEventListener(hear, event => {
+      const element = document.querySelector(`[data-hear="${CSS.escape(hear)}"]`)
+      if (!element || partOf(element)?.broken) return
+      event.preventDefault()
+      send(partOf(element), element.dataset.heard.replaceAll(TYPED, JSON.stringify(JSON.stringify(event.detail ?? null))))
+    })
+  }
+}
 
 /* Going to another page */
 
@@ -183,18 +285,20 @@ async function visit(url, forward) {
   // Another build has other files, and those need a full load.
   const files = doc => [...doc.querySelectorAll('link[rel=stylesheet], script[src]')].map(e => e.getAttribute('href') ?? e.getAttribute('src')).join()
   if (files(next) !== files(document)) return location.assign(url)
-  if (page.turn) page.turn({ op: 'stop', page: page.name, live: page.live })
+  for (const part of parts.values()) part.turn?.({ op: 'stop', page: part.name, live: part.live })
   if (forward) {
     history.replaceState({ scroll: scrollY }, '')
     history.pushState(null, '', response.url + new URL(url, location).hash)
   }
   document.title = next.title
-  document.getElementById('state').replaceWith(next.getElementById('state'))
   document.body.replaceWith(next.body)
   scrollTo(0, forward ? 0 : history.state?.scroll ?? 0)
   document.querySelector('[autofocus], main')?.focus({ preventScroll: true })
-  start()
+  begin()
 }
+
+// A part for later is likely wanted soon when somebody points at what opens it.
+for (const type of ['pointerover', 'focusin']) addEventListener(type, event => { const to = closest(event, 'data-to'); if (to) program(partNamed(to.dataset.to)?.element.dataset.wasm) })
 
 addEventListener('popstate', () => visit(location.href, false))
 
@@ -210,7 +314,8 @@ async function watch() {
     if (!news) continue
     build ??= news.build
     if (news.build !== build) {
-      if (page.turn) sessionStorage.setItem(KEPT, JSON.stringify([location.href, page.turn({ op: 'state', page: page.name, live: page.live })]))
+      const part = main()
+      if (part?.turn) sessionStorage.setItem(KEPT, JSON.stringify([location.href, part.turn({ op: 'state', page: part.name, live: part.live })]))
       return location.reload()
     }
     let shown = document.querySelector('.build-error')
@@ -229,4 +334,4 @@ if ('dev' in document.body.dataset) {
   if (address === location.href) kept = state
   watch()
 }
-start(kept)
+begin(kept)
