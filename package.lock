@@ -60,6 +60,14 @@ Lock {
       allow_ffi: true
     }
     LockedDep {
+      name: "decimal"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:3b9d9435d397bcdbe2425ae16ad78a5918c50a1708a5103c3392372409a357f6"
+      path: "pkg/decimal"
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -140,6 +148,17 @@ Lock {
       test_only: true
     }
     LockedDep {
+      name: "otel"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:051875d5ac613aa624d1377a23ea761c69f0a6e891f249999c94c48ff7101de8"
+      path: "pkg/otel"
+      deps: ["decimal", "proto"]
+      caps: [.Clock, .Env, .Random]
+    }
+    LockedDep {
       name: "pg"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -156,6 +175,14 @@ Lock {
       commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
       hash: "blake3:8c04eb64354f2fe03f2dd55626daf3c5b47b79387dcb5b050960ee4e327e999c"
       path: "pkg/pool"
+    }
+    LockedDep {
+      name: "proto"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:67f43365fab57ade6b299b227febc6d7e7e2b46dcf515e442e8980c88d8162cd"
+      path: "pkg/proto"
     }
     LockedDep {
       name: "ratelimit"

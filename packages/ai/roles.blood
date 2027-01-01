@@ -1,0 +1,234 @@
+/// The accounts and models an app's owner set up, and which model does which job.
+/// Adapted from Groot's `packages/ai` by Ashik Nesin (MIT).
+namespace stinger.ai
+
+/// What the last look at an account found.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AccountStatus { Ok, Unchecked, KeyRejected, Unreachable, Locked }
+
+/// An account as the app stores it. Its key is stored elsewhere, encrypted.
+@derive(Eq, Show, std.Json)
+pub struct AccountRow {
+    pub id: str,
+    pub name: str,
+    /// `anthropic`, `openai-chat` and so on, or one of the app's own kinds.
+    pub kind: str,
+    pub base_url: str = "",
+    pub has_key: bool = true,
+    /// The id of a Cloudflare AI Gateway account to go through, with its key. `settings.upstream` and
+    /// `settings.base_path` then say which provider it reaches.
+    pub via: str = "",
+    pub settings: Settings = Settings {},
+    pub enabled: bool = true,
+    pub status: AccountStatus = .Unchecked,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ModelKind { Chat, Classifier }
+
+/// A model as the app stores it, filled in from `list_models`.
+@derive(Eq, Show, std.Json)
+pub struct ModelRow {
+    pub id: str,
+    /// The account's id.
+    pub account: str,
+    /// Its name at the provider.
+    pub upstream_id: str,
+    pub name: str,
+    pub kind: ModelKind = .Chat,
+    pub enabled: bool = true,
+    pub context: u64 = 0,
+    pub max_output: u64 = 0,
+    pub images: bool = false,
+    pub reasoning: bool = false,
+    pub api: Option<Api> = .None,
+    /// The provider lists it no more.
+    pub missing: bool = false,
+}
+
+/// What an app stores of its models.
+@derive(Eq, Show, std.Json)
+pub struct ModelConfig {
+    pub accounts: Vec<AccountRow> = [],
+    pub models: Vec<ModelRow> = [],
+    /// The model's id chosen for each role.
+    pub roles: Map<str, str> = Map.new<str, str>(),
+}
+
+/// What a role can ask of a model.
+@derive(Copy, Eq, Show)
+pub enum Need { Chat, Vision, Classifier }
+
+/// Where a role looks when no model it can use is chosen for it.
+@derive(Eq, Show)
+pub enum RoleFallback {
+    /// The first model that is enabled, available and good enough, by account and then by name.
+    First { need: Need },
+    /// The model whose id is passed to `for_role` under this name.
+    Context { name: str },
+    /// The one chosen for another role, without that role's own fallbacks.
+    Setting { role: str },
+    /// Whatever another role comes to.
+    Role { role: str },
+}
+
+/// A job in the app that a model does, such as writing titles.
+@derive(Eq, Show)
+pub struct RoleSpec {
+    pub name: str,
+    /// What a model chosen for it may be: one of these is enough.
+    pub accepts: Vec<Need> = [.Chat],
+    /// In order; the first that finds a model wins.
+    pub fallback: Vec<RoleFallback> = [],
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Unavailable { Disabled, Locked, Missing, AccountFailing }
+
+@derive(Eq, Show, std.Json)
+pub struct CatalogModel {
+    pub model: ModelRow,
+    pub account_name: str,
+    /// Why it cannot be used now.
+    pub unavailable: Option<Unavailable>,
+}
+
+/// The models of a configuration, sorted by account and then by name.
+pub struct ModelCatalog { priv config: ModelConfig, priv roles: Vec<RoleSpec>, priv kinds: Vec<KindSpec>, priv all: Vec<CatalogModel> }
+
+pub fn ModelCatalog.new(config: ModelConfig, roles: [RoleSpec], kinds: [KindSpec] = []) -> ModelCatalog {
+    let all: Vec<CatalogModel> = []
+    for row in config.models {
+        let account = find_account(config, row.account)
+        let name = match account { .Some(a) => a.name.clone(), .None => row.account.clone() }
+        all.push(CatalogModel { model: row.clone(), account_name: name, unavailable: why_not(account, row) })
+    }
+    all.sort_by { (a: CatalogModel, b: CatalogModel) -> Ordering => sort_key(a).cmp(sort_key(b)) }
+    ModelCatalog { config: config.clone(), roles: roles.to_vec(), kinds: kinds.to_vec(), all }
+}
+
+/// Case does not matter, and the id settles a tie.
+priv fn sort_key(m: CatalogModel) -> str {
+    "${std.text.lower(m.account_name)}\u{0}${m.model.account}\u{0}${std.text.lower(m.model.name)}\u{0}${m.model.id}"
+}
+
+priv fn find_account(config: ModelConfig, id: str) -> Option<AccountRow> {
+    for a in config.accounts { if a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+priv fn why_not(account: Option<AccountRow>, row: ModelRow) -> Option<Unavailable> {
+    let .Some(a) = account else { return .Some(.Disabled) }
+    if !a.enabled { return .Some(.Disabled) }
+    match a.status {
+        .Locked => .Some(.Locked),
+        .KeyRejected | .Unreachable => .Some(.AccountFailing),
+        .Ok | .Unchecked => if row.missing { .Some(.Missing) } else { .None },
+    }
+}
+
+pub fn ModelCatalog.list(c: ModelCatalog) -> Vec<CatalogModel> { c.all.clone() }
+
+pub fn ModelCatalog.get(c: ModelCatalog, id: str) -> Option<CatalogModel> {
+    for m in c.all { if m.model.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn meets(m: CatalogModel, need: Need) -> bool {
+    match need {
+        .Chat => m.model.kind is .Chat,
+        .Vision => m.model.kind is .Chat && m.model.images,
+        .Classifier => m.model.kind is .Classifier,
+    }
+}
+
+priv fn first_of(c: ModelCatalog, need: Need) -> Option<CatalogModel> {
+    for m in c.all { if m.model.enabled && m.unavailable is .None && meets(m, need) { return .Some(m.clone()) } }
+    .None
+}
+
+/// A model somebody chose, even one that is not enabled: it is only left out of what is offered.
+priv fn usable(c: ModelCatalog, id: str, accepts: Vec<Need>) -> Option<CatalogModel> {
+    let m = c.get(id)?
+    if !(m.unavailable is .None) { return .None }
+    for need in accepts { if meets(m, need) { return .Some(m) } }
+    .None
+}
+
+priv fn spec_of(c: ModelCatalog, role: str) -> Option<RoleSpec> {
+    for r in c.roles { if r.name == role { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn chosen(c: ModelCatalog, role: str) -> Option<CatalogModel> {
+    let spec = spec_of(c, role)?
+    usable(c, c.config.roles.lookup(role)?, spec.accepts)
+}
+
+/// The model that does a job: the one chosen for it, else what its fallbacks find. `context` has the
+/// ids its `Context` fallbacks name.
+pub fn ModelCatalog.for_role(c: ModelCatalog, role: str, context: [(str, str)] = []) -> Option<CatalogModel> { resolve(c, role, context, []) }
+
+priv fn resolve(c: ModelCatalog, role: str, context: [(str, str)], before: Vec<str>) -> Option<CatalogModel> {
+    // Two roles may fall back on each other.
+    if before.contains(role) { return .None }
+    let spec = spec_of(c, role)?
+    let own = chosen(c, role)
+    if own is .Some(_) { return own }
+    let seen = before.clone()
+    seen.push(role.clone())
+    for step in spec.fallback {
+        let found = match step {
+            .First { need } => first_of(c, need),
+            .Context { name } => from_context(c, name, context),
+            .Setting { role: other } => chosen(c, other),
+            .Role { role: other } => resolve(c, other, context, seen),
+        }
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+priv fn from_context(c: ModelCatalog, name: str, context: [(str, str)]) -> Option<CatalogModel> {
+    for pair in context { if pair.0 == name { return usable(c, pair.1, [.Chat]) } }
+    .None
+}
+
+/// Whether a model that can be used is chosen for the role itself.
+pub fn ModelCatalog.role_is_set(c: ModelCatalog, role: str) -> bool { chosen(c, role) is .Some(_) }
+
+/// Whether any model can hold a conversation.
+pub fn ModelCatalog.can_answer(c: ModelCatalog) -> bool { first_of(c, .Chat) is .Some(_) }
+
+/// The model to ask, or None when it cannot be used. `key_of` looks up the key of the account with
+/// this id; for an account behind a gateway that is the gateway's.
+pub fn ModelCatalog.model(c: ModelCatalog, id: str, key_of: |str| -> Option<std.Redacted<str>>) -> Option<Model> {
+    let found = c.get(id)?
+    if !(found.unavailable is .None) { return .None }
+    let row = find_account(c.config, found.model.account)?
+    let signer = row.clone()
+    let account = if row.via == "" { account_of_kind(row.kind, c.kinds, row.base_url)? } else {
+        signer = find_account(c.config, row.via)?
+        if !signer.enabled || row.settings.upstream == "" { return .None }
+        account_of_kind(signer.kind, [], signer.base_url)?
+    }
+    account.id = row.id.clone()
+    account.settings = signer.settings.clone()
+    if row.via != "" {
+        if !(account.kind is .CloudflareAiGateway) { return .None }
+        account.settings.upstream = row.settings.upstream.clone()
+        account.settings.base_path = row.settings.base_path.clone()
+    }
+    if signer.has_key {
+        account.key = key_of(signer.id)
+        if account.key is .None { return .None }
+    }
+    let m = found.model
+    .Some(Model {
+        account, id: m.upstream_id.clone(), images: .Some(m.images), reasoning: .Some(m.reasoning), api: m.api,
+        context: if m.context > 0 { .Some(m.context) } else { .None }, max_output: if m.max_output > 0 { .Some(m.max_output) } else { .None },
+    })
+}

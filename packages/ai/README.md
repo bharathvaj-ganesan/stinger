@@ -131,6 +131,55 @@ diff. A model that is not there gets careful guesses, and no thinking unless it 
 `list_models` asks an account for its models, `detect` finds out what answers at an address, `templates` starts a form
 for a new account, and `check` asks a model for one word. They need `http.Client` themselves, except `check`.
 
+## Accounts and models that an owner sets up
+
+An app whose owner manages several accounts stores `AccountRow`, `ModelRow` and the model chosen for each role, all in one
+`ModelConfig`, which is plain JSON. Keys are stored elsewhere. `ModelCatalog` answers which model does which job:
+
+```blood
+let roles = [
+    stinger.ai.RoleSpec { name: "assistant", fallback: [.First { need: .Chat }] },
+    stinger.ai.RoleSpec { name: "title", fallback: [.Context { name: "bot" }, .Role { role: "assistant" }] },
+    stinger.ai.RoleSpec { name: "vision", accepts: [.Vision], fallback: [.First { need: .Vision }] },
+]
+let catalog = stinger.ai.ModelCatalog.new(config, roles)
+if catalog.for_role("title", [("bot", bot_model)]) is .Some(found) {
+    let model = catalog.model(found.model.id, |account| key_of(account))
+}
+```
+
+A model chosen for a role wins when it can be used. Otherwise its fallbacks are tried in order: the `First` model that is
+good enough, one the caller names (`Context`), the `Setting` of another role, or whatever another `Role` comes to. An account
+with `via` goes through a Cloudflare AI Gateway account and uses its key.
+
+An app adds a kind of its own as a `KindSpec`, with an address and limits, and passes it to `ModelCatalog.new`.
+
+A prompt with a type going in and another coming out is a function that calls `object`:
+
+```blood
+fn extract_person(model: stinger.ai.Model, about: str) -> Person needs { stinger.ai.Models } fails { stinger.ai.Failure } {
+    stinger.ai.object<Person>(model, stinger.ai.Request { system: "Extract the person.", ..stinger.ai.Request.ask(about) })?
+}
+```
+
+## Classifiers
+
+`classify` puts questions to a classifier on Workers AI (`CLASSIFIERS`) and gets probabilities back. It needs a
+`CloudflareAiGateway` account whose token may also run Workers AI:
+
+```blood
+let verdict = stinger.ai.classify(model, stinger.ai.Case {
+    state: message, questions: [("spam", .YesNo { instructions: "Is it spam?", yes: "It sells.", no: "It does not." })],
+})?
+```
+
+## A gateway on the tailnet
+
+`gateway_account_or_tailnet(env)` looks for a tiny-ai-gateway on the machine's own tailnet when the environment names no
+gateway, and uses one that wants no key. It asks the Tailscale CLI, and trusts only names of this tailnet at Tailscale
+addresses. It needs `std.sys.Process`, `http.HostLookup` and an `http.Client` that allows plain HTTP and private addresses.
+Use such a client only when no user can type an address. Between that check and a request the name is looked up again.
+
 ## Tests of an app
 
 `Models.Scripted` answers without HTTP and remembers what it was asked:
@@ -154,12 +203,8 @@ real key:
 - `cache_read` above 0 on the second request;
 - `object` with a type that has optional fields and enums, on each API: providers take different parts of JSON Schema;
 - Cloudflare's three routes, and tiny-ai-gateway with and without a key;
-- an unknown model and an empty account on each.
-
-## Left out of Groot's package
-
-Roles for the models an owner chose (`createModelCatalog`), Workers AI classifiers, searching the tailnet for a gateway,
-and provider kinds added by an app: an account with an address does that.
+- an unknown model and an empty account on each;
+- a classifier of each family, and a gateway found on a real tailnet.
 
 ## Credits
 

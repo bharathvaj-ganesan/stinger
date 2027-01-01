@@ -9,6 +9,8 @@ pub enum Answered {
     Failure { failure: Failure },
     /// For `embed`.
     Vectors { vectors: Vec<Vec<f32>> },
+    /// For `classify`.
+    Verdict { verdict: Verdict },
 }
 
 /// The answer `object` turns into `value`.
@@ -64,6 +66,14 @@ pub layer Models.Scripted(move answers: Vec<Answered>): Models, Script {
             _ => fail script_error("The script has an answer where vectors were asked for."),
         }
     }
+    fn classify(model: Model, case: Case) -> Verdict fails { Failure } {
+        let _ = images_of(model, case)?
+        match move next_answer(state, .None)? {
+            .Verdict { verdict } => verdict,
+            .Failure { failure } => fail Failure { model: model.id.clone(), ..failure },
+            _ => fail script_error("The script has another answer where a verdict was asked for."),
+        }
+    }
     fn add(answer: Answered) { state.with { mut s => s.answers.push_back(answer.clone()) } }
     fn sent() -> Vec<Sent> { state.with { mut s => s.sent.clone() } }
 }
@@ -94,7 +104,7 @@ priv fn reply_of(model: Model, answer: Answered) -> Reply fails { Failure } {
         .Call { name, arguments } => (.Call { call: ToolCall { id: "call_1", name: name.clone(), arguments: arguments.clone() } }, .Tools),
         .Reply { reply } => return reply.clone(),
         .Failure { failure } => fail Failure { model: model.id.clone(), ..failure.clone() },
-        .Vectors { .. } => fail script_error("The script has vectors where an answer was asked for."),
+        .Vectors { .. } | .Verdict { .. } => fail script_error("The script has another kind of answer where text was asked for."),
     }
     Reply { blocks: [block], stop, usage: Usage {}, api: api_of(model), model: model.id.clone() }
 }

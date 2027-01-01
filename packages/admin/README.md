@@ -18,7 +18,7 @@ the system and numbers for a front page. It has nothing to do with users or busi
 4. Run the server inside `capturing`, in a function of its own:
 
    ```blood
-   fn serve() needs { http.App, stinger.http.Guarded, stinger.admin.Inbox, sql.Db, std.sys.Host, std.Log, std.tasks.Tasks }
+   fn serve() needs { http.App, stinger.http.Guarded, stinger.http.Streams, stinger.admin.Inbox, sql.Db, std.sys.Host, std.Log, std.tasks.Tasks }
        fails { std.sys.IoError, stinger.http.BadRoutes } {
        stinger.admin.capturing(.{}) { stinger.http.serve(8080, .{})? }?
    }
