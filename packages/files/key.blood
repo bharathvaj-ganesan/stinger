@@ -1,0 +1,55 @@
+/// The names of objects. Every operation on storage takes a `Key`, and only `Key.parse` makes one,
+/// so no storage layer ever sees a name that could leave its root.
+namespace stinger.files
+
+pub const MAX_KEY_BYTES: u64 = 1024
+/// The longest name between two slashes.
+pub const MAX_NAME_BYTES: u64 = 255
+
+/// A path such as `docs/2026/report.pdf`: names joined by `/`, none of them empty, `.` or `..`, and
+/// without backslashes or control characters. It is never decoded: `%2e%2e` is a name of six
+/// characters.
+@derive(Eq, Ord, Hash)
+pub struct Key { priv text: str }
+
+@derive(Eq, Show)
+pub struct BadKey { pub reason: str }
+
+impl Show for Key { fn show(k: Self, mut out: str) { out.push(k.text) } }
+
+pub fn Key.parse(text: str) -> Key fails { BadKey } {
+    if text == "" { fail BadKey { reason: "must not be empty" } }
+    if text.len() > MAX_KEY_BYTES { fail BadKey { reason: "must have at most $MAX_KEY_BYTES bytes" } }
+    if !std.bytes.is_valid_utf8_range(text, 0, text.len()) { fail BadKey { reason: "must be UTF-8" } }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 || b == '\\' { fail BadKey { reason: "must not contain backslashes or control characters" } }
+    }
+    for name in std.text.split_views(text, "/") {
+        if name == "" || name == "." || name == ".." { fail BadKey { reason: "must not contain empty, \".\" or \"..\" names" } }
+        if name.len() > MAX_NAME_BYTES { fail BadKey { reason: "must not contain a name over $MAX_NAME_BYTES bytes" } }
+    }
+    Key { text: text.clone() }
+}
+
+pub fn Key.as_str(k: Key) -> view str { k.text }
+
+/// What follows the last slash.
+pub fn Key.name(k: Key) -> str { k.text[folder_end(k.text)..].clone() }
+
+/// A folder as a prefix of keys: "" for the root, else `a/b/`. Slashes around the text are optional.
+pub fn folder_prefix(text: str) -> str fails { BadKey } {
+    let from = 0u64
+    let to = text.len()
+    while from < to && text.byte(from) == '/' { from += 1 }
+    while to > from && text.byte(to - 1) == '/' { to -= 1 }
+    if from == to { return "" }
+    "${Key.parse(text[from..to].clone())?}/"
+}
+
+/// Just after the last slash, or 0.
+priv fn folder_end(text: str) -> u64 {
+    let at = text.len()
+    while at > 0 && text.byte(at - 1) != '/' { at -= 1 }
+    at
+}

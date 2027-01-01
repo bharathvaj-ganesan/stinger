@@ -102,7 +102,7 @@ test "probes from outside see 503 before the server is gone" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide {
         std.Log.Null, log.Ring(lines), sql.sqlite.Memory, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup,
         http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
-        stinger.http.Current.Live, stinger.http.Auth.Nobody, Shutdown.Live, Shutdown.OnSignal, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}),
+        stinger.http.Streams.None, stinger.http.Current.Live, stinger.http.Auth.Nobody, Shutdown.Live, Shutdown.OnSignal, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}),
     } {
         scope {
             let client = fork { probe_until_stopping(lines) }

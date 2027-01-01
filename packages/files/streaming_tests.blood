@@ -1,0 +1,187 @@
+/// Downloads through a server that knows `Streams`, and the archives it sends.
+namespace stinger.files
+
+/// What `stinger.http.serve` has to do for `Streams`, without its workers.
+layer Streamed: http.Exchange needs { http.App, stinger.http.Streams } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { stinger.http.outcome(http.App.handle(mut req), meta.request_id) }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { stinger.http.Streams.pull(flight.raw(), mut out) }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { stinger.http.Streams.close(meta.request_id) }
+}
+
+fn get(server: http.TestServer, path: str, headers: [(str, str)] = []) -> http.TestRes needs { http.Exchange } {
+    let req = http.TestReq.get(path).bearer("member")
+    for (name, value) in headers { req = req.header(name, value) }
+    server.call(req)
+}
+
+/// 200,000 bytes that differ from one place to the next.
+fn numbers() -> str { let out = ""; for i in 0..40_000 { out.push("${10_000 + i}") }; out }
+
+test "a stream gives the same bytes and headers" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Streaming(.{}), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}), Streamed } {
+        let server = http.TestServer.new()?
+        let object = Files.put(key("big é")?, numbers(), "text/plain")?
+        let res = get(server, "/files/download?path=big%20%C3%A9")
+        assert res.status == 200
+        assert res.body_text()? == numbers()
+        assert res.header("Content-Type") == .Some("text/plain; charset=utf-8")
+        assert res.header("Content-Disposition") == .Some("attachment; filename=\"big _\"; filename*=UTF-8''big%20%C3%A9")
+        assert res.headers_all("X-Content-Type-Options") == ["nosniff"]
+        assert (res.header("ETag") ?? "") == "\"${object.version}\""
+        assert res.has_header("X-Request-Id")
+
+        let part = get(server, "/files/download?path=big%20%C3%A9", [("Range", "bytes=65530-196620")])
+        assert part.status == 206
+        assert part.body_text()? == numbers()[65530..196621]
+        assert part.header("Content-Range") == .Some("bytes 65530-196620/200000")
+
+        // Answers that are not streams still pass.
+        assert get(server, "/files").status == 200
+        assert get(server, "/files/download?path=none").status == 404
+        let head = server.call(http.TestReq.head("/files/download?path=big%20%C3%A9").bearer("member"))
+        assert head.status == 200
+        assert head.header("Content-Length") == .Some("200000")
+        assert head.body.len() == 0
+        assert !stinger.http.Streams.claim(1)
+    }
+}
+
+/// Starts a download as a handler does, and claims it for request 1.
+fn start_one(object: Object) -> bool needs { Sender, stinger.http.Streams } {
+    let res = http.Response { status: 200, content_type: "", headers: "", body: .Empty }
+    (try Sender.send(res, .File { object: object.clone(), r#from: 0, to: object.size })).is_ok() && stinger.http.Streams.claim(1)
+}
+
+test "a file that is replaced while it is sent ends the download" {
+    provide { stinger.http.TestHost, Files.Memory, Sender.Streaming(.{}) } {
+        let object = Files.put(key("a")?, numbers())?
+        assert start_one(object)
+        let out = std.bytes.Bytes.new()
+        assert stinger.http.Streams.pull(1, mut out) is .More
+        assert out.len() == CHUNK
+        let _ = Files.put(key("a")?, "new".repeat(100_000))?
+        assert stinger.http.Streams.pull(1, mut out) is .Abort
+        assert out.len() == CHUNK
+        // It is forgotten, and so is one that the client left.
+        assert stinger.http.Streams.pull(1, mut out) is .Abort
+        assert start_one(Files.put(key("a")?, numbers())?)
+        stinger.http.Streams.close(1)
+        assert stinger.http.Streams.pull(1, mut out) is .Abort
+    }
+}
+
+/// A clock that the test moves.
+service Hand { fn forward(seconds: u64) }
+layer Clock.ByHand: std.sys.Clock, Hand {
+    let at: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn now() -> u64 { at.load(.Acquire) }
+    fn wall() -> std.time.Timestamp { .{ ns: at.load(.Acquire).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+    fn forward(seconds: u64) { let _ = at.fetch_add(seconds * 1_000_000_000, .AcqRel) }
+}
+
+fn folder_of(object: Object) -> Source { .Folder { objects: [object.clone()], strip: 0 } }
+
+test "downloads are limited, and abandoned ones make room" {
+    provide { Clock.ByHand, std.sys.Random.Live, std.Log.Null, Files.Memory, Sender.Streaming(.{ downloads: 3, archives: 1, idle_seconds: 60 }) } {
+        let object = Files.put(key("a")?, numbers())?
+        let res = http.Response { status: 200, content_type: "", headers: "", body: .Empty }
+        assert start_one(object)
+        let _ = Sender.send(res, folder_of(object))?
+        assert stinger.http.Streams.claim(2)
+        // A second archive is one too many, a second file is not.
+        assert (try Sender.send(res, folder_of(object))) is .Err(_)
+        let _ = Sender.send(res, .File { object: object.clone(), r#from: 0, to: 5 })?
+        assert stinger.http.Streams.claim(3)
+        assert (try Sender.send(res, .File { object: object.clone(), r#from: 0, to: 5 })) is .Err(_)
+        assert !stinger.http.Streams.claim(4)
+
+        // The client of 1 goes on reading, those of 2 and 3 are gone.
+        Hand.forward(50)
+        let out = std.bytes.Bytes.new()
+        assert stinger.http.Streams.pull(1, mut out) is .More
+        Hand.forward(50)
+        let _ = Sender.send(res, folder_of(object))?
+        assert stinger.http.Streams.claim(5)
+        assert stinger.http.Streams.pull(2, mut out) is .Abort
+        assert stinger.http.Streams.pull(1, mut out) is .More
+    }
+}
+
+test "a download that starts at the same moment on another thread" {
+    let all = Flights { started: Map.new<u64, Flight>(), claimed: Map.new<u64, Flight>() }
+    let object = Object { key: key("a")?, size: 1, content_type: "", modified: .{ ns: 0 }, version: "" }
+    all.started.insert(1, Flight { sending: .File { object, at: 0, to: 1 }, used: 5 })
+    assert make_room(mut all, .{}, 4, false)
+    assert all.started.len() == 1
+}
+
+// ── Archives ────────────────────────────────────────────────────────────────────────────────────
+
+test "a folder as an archive" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Streaming(.{}), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}), Streamed } {
+        let server = http.TestServer.new()?
+        let _ = Files.put(key("x/docs/big")?, numbers())?
+        let _ = Files.put(key("x/docs/sub/é.txt")?, "small")?
+        let _ = Files.put(key("x/docs/none")?, "")?
+        let _ = Files.put(key("x/docs/empty/.keep")?, "ignored")?
+        let _ = Files.put(key("other")?, "other")?
+
+        let res = get(server, "/folders/download?path=x/docs")
+        assert res.status == 200
+        assert res.header("Content-Type") == .Some("application/zip")
+        assert res.header("Content-Disposition") == .Some("attachment; filename=\"docs.zip\"")
+        let archive = zip.Archive.from_bytes(res.body)?
+        assert [e.path.clone() for e in archive.entries()] == ["docs/big", "docs/empty/", "docs/none", "docs/sub/é.txt"]
+        for (path, text) in [("docs/big", numbers()), ("docs/empty/", ""), ("docs/none", ""), ("docs/sub/é.txt", "small")] {
+            assert std.bytes.to_str(archive.bytes(path, .{})?)? == text
+        }
+        assert archive_size(new_archive(Files.list(.{ prefix: "x/docs/" })?.objects, 2)) == .Some(res.body.len())
+
+        let all = zip.Archive.from_bytes(get(server, "/folders/download").body)?
+        assert [e.path.clone() for e in all.entries()] == ["other", "x/docs/big", "x/docs/empty/", "x/docs/none", "x/docs/sub/é.txt"]
+        assert get(server, "/folders/download?path=missing").status == 404
+    }
+}
+
+test "many files stay within one chunk at a time" {
+    provide { stinger.http.TestHost, Files.Memory, Sender.Streaming(.{}) } {
+        for i in 0..3000 { let _ = Files.put(key("many/${"n".repeat(60)}$i")?, "$i")? }
+        let objects: Vec<Object> = []
+        let cursor: Option<str> = .Some("")
+        while cursor is .Some(after) { let page = Files.list(.{ cursor: after.clone() })?; cursor = page.cursor; objects.append_move(page.objects) }
+        let res = Sender.send(http.Response { status: 200, content_type: "", headers: "", body: .Empty }, .Folder { objects, strip: 0 })?
+        assert stinger.http.Streams.claim(1)
+        let (whole, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        while true {
+            out.clear()
+            let step = stinger.http.Streams.pull(1, mut out)
+            assert out.len() <= 2 * CHUNK + 1024
+            whole.push_bytes(out.view_of())
+            if !(step is .More) { assert step is .Done; break }
+        }
+        assert res.body.len() == whole.len()
+        assert zip.Archive.from_bytes(whole.view_of())?.entries().len() == 3000
+    }
+}
+
+fn sized(size: u64) -> Option<u64> {
+    let object = Object { key: Key { text: "a" }, size, content_type: "", modified: .{ ns: 0 }, version: "" }
+    archive_size(new_archive([object], 0))
+}
+
+test "what the format cannot hold is refused before anything is sent" {
+    let object = Object { key: key("a")?, size: 0, content_type: "", modified: .{ ns: 0 }, version: "" }
+    assert sized(0xffff_fffe - 22 - 30 - 16 - 46 - 2) == .Some(0xffff_fffe)
+    assert sized(0xffff_fffe - 22 - 30 - 16 - 46 - 1) is .None
+    assert sized(std.u64.MAX) is .None
+    assert archive_size(new_archive([object.clone() for _ in 0..65_534], 0)) is .Some(_)
+    assert archive_size(new_archive([object.clone() for _ in 0..65_535], 0)) is .None
+}
+
+test "times in an archive" {
+    assert dos_time(std.time.parse_rfc3339("2026-10-07T13:45:59Z")?) == (13 * 2048 + 45 * 32 + 29, 46 * 512 + 10 * 32 + 7)
+    assert dos_time(std.time.parse_rfc3339("1979-12-31T23:59:59Z")?) == (0, 33)
+}
