@@ -1,0 +1,287 @@
+/// How records leave: never in the way of the app, never without bound, and not for ever.
+namespace stinger.report
+
+fn info(msg: str) -> Item { record(.Info, msg, []) }
+fn reply(status: u16, body: str = "", name: str = "", value: str = "") -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    if name != "" { headers.set(name, value) ?? () }
+    .Ok { status, headers, body: std.bytes.of_str(body) }
+}
+
+/// Gives the nth request the nth answer, and the last one from then on.
+layer Turns(last: u64): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.Client.open(http.ClientRequest { url: "https://turns.test/${std.num.min(http.ClientStubCtrl.request_count(), last)}", ..req.clone() })?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], n: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, n) }
+}
+
+fn turns(replies: Vec<http.StubReply>) -> http.ClientStubConfig {
+    let routes: Vec<http.StubRoute> = []
+    for r in replies { routes.push(http.StubRoute.any(.Exact { path: "/${routes.len()}" }, r.clone())) }
+    http.ClientStubConfig { routes }
+}
+
+/// Sends so many batches, whose bodies are JSON.
+fn send(lane: Lane, pace: Pace, batches: u64) -> bool needs { http.Client, std.sys.Clock, std.sys.Random, std.Log } {
+    let failures: u64 = 0
+    let more = true
+    for _ in 0..batches { more = more && send_batch(lane, .Logs { to: Otlp { url: "https://x.test", protocol: .Json } }, pace, mut failures) }
+    more
+}
+
+/// The messages in each request.
+fn bodies() -> Vec<str> needs { http.ClientStubCtrl } {
+    let out: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() {
+        let words = ""
+        for part in text_body(r).split("\"body\":{\"stringValue\":\"")[1..] { words.push(part.split("\"")[0]) }
+        out.push(words)
+    }
+    out
+}
+
+test "a request that fails is kept, and the waits grow" {
+    let lane = open_lane("logs", 8)
+    defer close_lane(move lane)
+    let lines = log.Ring.Buffer.new(8)
+    defer lines.close()
+    for msg in ["a", "b", "c"] { offer(lane, info(msg)) }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, log.Ring(lines), http.Client.Stub(turns([reply(503), .Err { kind: .Connect { detail: "https://user:hunter2@x" } }, reply(429, "", "Retry-After", "7"), reply(200)])), Turns(3) } {
+        assert send(lane, Pace { batch: 2 }, 2)
+        assert bodies() == ["ab", "ab", "ab", "ab", "c"]
+        assert std.sys.Clock.Test.reading() == 10_000_000_000
+    }
+    assert stats_of(lane) == LaneStats { queued: 0, sent: 3, dropped: 0 } && counts_of(lane).bytes == 0
+    // One line for the trouble and one for its end.
+    let said = lines.snapshot()
+    assert said.len() == 2 && "$said".contains("logs: not reached") && "$said".contains("HTTP 503") && "$said".contains("sending again") && !"$said".contains("hunter2")
+}
+
+test "waits stop at a minute, and a request that is wrong is not repeated" {
+    let lane = open_lane("logs", 8)
+    defer close_lane(move lane)
+    offer(lane, info("bad"))
+    offer(lane, info("good"))
+    let replies: Vec<http.StubReply> = [reply(400)]
+    for _ in 0..8 { replies.push(reply(500, "", "Retry-After", if replies.len() == 1 { "86400" } else { "x" })) }
+    replies.push(reply(200))
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, http.Client.Stub(turns(replies)), Turns(9) } {
+        assert send(lane, Pace {}, 2)
+        // 60 s for a day, then 4, 8, 16, 32 and 60 from there on: the refusal before counts too.
+        assert std.sys.Clock.Test.reading() == 300_000_000_000
+        assert http.ClientStubCtrl.request_count() == 10
+    }
+    assert stats_of(lane) == LaneStats { queued: 0, sent: 1, dropped: 1 }
+}
+
+test "a note is given up after three attempts" {
+    let lane = open_lane("notes", 8)
+    defer close_lane(move lane)
+    offer(lane, info("old"))
+    offer(lane, info("new"))
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, http.Client.Stub(turns([reply(500), reply(500), reply(500), reply(200)])), Turns(3) } {
+        assert send(lane, Pace { attempts: 3 }, 2)
+        assert bodies() == ["old", "old", "old", "new"]
+    }
+    assert stats_of(lane) == LaneStats { queued: 0, sent: 1, dropped: 1 }
+}
+
+test "the queue holds so many records and so much text, and says what it dropped" {
+    let lane = open_lane("logs", 3)
+    defer close_lane(move lane)
+    for i in 0..5u64 { offer(lane, info("$i")) }
+    assert stats_of(lane) == LaneStats { queued: 3, sent: 0, dropped: 2 }
+    let wide = open_lane("logs", 1000)
+    defer close_lane(move wide)
+    let big = "x".repeat(5_000_000)
+    for _ in 0..5 { offer(wide, info(big)) }
+    offer(wide, info("small"))
+    assert stats_of(wide) == LaneStats { queued: 4, sent: 0, dropped: 2 } && counts_of(wide).bytes <= MAX_BYTES
+}
+
+test "at the end, the first failure is the last, and nothing is lost uncounted" {
+    let lane = open_lane("logs", 8)
+    defer close_lane(move lane)
+    for msg in ["a", "b", "c"] { offer(lane, info(msg)) }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(reply(503)) }) } {
+        stop(lane, 5_000_000_000)
+        assert !send(lane, Pace {}, 9)
+        assert http.ClientStubCtrl.request_count() == 1 && std.sys.Clock.Test.reading() == 0
+        assert http.ClientStubCtrl.requests()[0].timeout.total_ms == 5_000
+    }
+    assert stats_of(lane) == LaneStats { queued: 0, sent: 0, dropped: 3 }
+    offer(lane, info("late"))
+    assert counts_of(lane).dropped == 4
+    // With no time left, nothing is even tried.
+    let late = open_lane("logs", 8)
+    defer close_lane(move late)
+    offer(late, info("a"))
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(reply(200)) }) } {
+        std.sys.Clock.Test.advance(std.time.seconds(9))
+        stop(late, 5_000_000_000)
+        assert !send(late, Pace {}, 9)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+    assert stats_of(late).dropped == 1
+}
+
+test "what the other side says with a success" {
+    let as_response = [http.ClientResponse { status: 200, body: std.bytes.of_str(body) } for body in ["", "{}", "{\"partialSuccess\":{\"rejectedLogRecords\":\"3\"}}", "{\"partialSuccess\":{\"rejectedLogRecords\":2}}", "{\"partialSuccess\":{\"rejectedLogRecords\":-1}}", "junk"]]
+    let refused = [match logs_outcome(.Json, r) { .Sent { refused: n, .. } => n, _ => 99 } for r in as_response]
+    assert refused == [0, 0, 3, 2, 0, 0]
+    // Field 1, a message with field 1 as the number 3.
+    assert logs_outcome(.Protobuf, http.ClientResponse { status: 200, body: [0x0a, 0x02, 0x08, 0x03] }) == .Sent { refused: 3, pause_ms: 0 }
+    for (limits, ms) in [("", 0u64), ("60:error;transaction:organization:x, 2700:transaction:key", 60_000), ("5::organization", 5_000), ("10:attachment", 0), ("junk", 0), ("99999999:error", 3_600_000)] {
+        let headers = http.ClientHeaders.new()
+        headers.set("X-Sentry-Rate-Limits", limits)?
+        assert sentry_outcome(http.ClientResponse { status: 200, headers }) == .Sent { refused: 0, pause_ms: ms }
+    }
+}
+
+// From here on over real sockets and with real workers.
+
+enum Act { Answer { status: u16, body: str }, Hang, Slam }
+
+fn local_reports(port: u16, flush_ms: u64 = 5_000) -> Settings {
+    Settings {
+        logs: .Some(Otlp { url: "http://127.0.0.1:$port/v1/logs", protocol: .Json }), errors: Sentry.new("http://abc@127.0.0.1:$port/7", "test", ""),
+        notes: .Some(Pushover { user: std.Redacted.new("u"), token: std.Redacted.new("t"), url: "http://127.0.0.1:$port/note" }), note_start: true, environment: "test", flush_ms,
+    }
+}
+
+fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let words = std.text.from_utf8_lossy(got)
+        if (try words.find("\r\n\r\n")) is .Ok(end) {
+            let head = std.text.ascii_lower_str(words[0..end].clone())
+            let at = head.find("content-length: ") ?? 0
+            let digits = head[at + 16..head.len()].clone().split("\r\n")[0].clone()
+            if got.len() >= end + 4 + (std.num.parse_u64(digits) ?? 0) { return words }
+        }
+        if std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { return "" }
+    }
+}
+
+/// Answers every connection the same way until the listener is told to stop by a request for `/stop`.
+fn play(listener: std.os.Fd, act: Act) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    let held: Vec<str> = []
+    loop {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        defer { std.sys.Net.close(move fd) ?? () }
+        let request = if act is .Slam { "" } else { read_request(fd) ?? "" }
+        if request.starts_with("GET /stop") { break }
+        seen.push(request)
+        match act {
+            .Answer { status, body } => std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status X\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")) ?? (),
+            // Until the client is gone.
+            .Hang => { let rest = std.bytes.Bytes.new(); while (std.sys.Net.recv_upto(fd, mut rest, 1024) ?? 0) > 0 { rest.clear() } },
+            .Slam => (),
+        }
+        if act is .Slam { held.push("x"); if held.len() > 2 { break } }
+    }
+    seen
+}
+
+/// An app that logs, and what it took. `n` lines of information, one error and the start.
+fn app(reports: Reports, n: u64) -> u64 needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Signals, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_reports(reports) { =>
+        provide { Collect(reports, .Info), stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact } {
+            let started = std.sys.Clock.now()
+            std.Log.log(.Info, "stinger.http", "listening", [.Uint("port", 8080)])
+            for i in 0..n { std.Log.info("line $i", [.Str("password", "hunter2")]) }
+            std.Log.debug("quiet")
+            std.Log.error("request", [.Str("request_id", "r1"), .Str("cause", "token=hunter2 was refused")])
+            (std.sys.Clock.now() - started) / 1_000_000
+        }
+    }?
+}
+
+fn stop_server(port: u16) needs { http.Client } { let _ = (try http.Client.get("http://127.0.0.1:$port/stop")).is_ok() }
+
+fn local_client() -> http.ClientReactorConfig { local_reports(1).client() }
+
+@timeout(ms: 30000)
+test "an app's log reaches every place, without its secrets" {
+    let reports_port: u16 = 0
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Log.Null, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, http.Client.Reactor(local_client()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        reports_port = std.sys.Net.local_port(listener)?
+        let reports = Reports.new(local_reports(reports_port))
+        defer reports.close()
+        scope {
+            let server = fork { play(listener, .Answer { status: 200, body: "{}" }) }
+            assert (try app(reports, 3)) is .Ok(_)
+            stop_server(reports_port)
+            let seen = server.join_ok()
+            let all = "$seen"
+            assert seen.len() == 3 && !all.contains("hunter2") && !all.contains("quiet")
+            for request in seen {
+                if request.starts_with("POST /v1/logs ") { for part in ["line 0", "line 2", "listening", "\"request_id\"", "[REDACTED]"] { assert request.contains(part) } }
+                else if request.starts_with("POST /api/7/envelope/ ") { assert request.contains("token=[REDACTED] was refused") && request.contains("\"environment\":\"test\"") && !request.contains("line 0") }
+                else { assert request.starts_with("POST /note ") && request.contains("port+8080+in+test+mode") }
+            }
+        }
+        assert reports.stats() == Stats { logs: LaneStats { queued: 0, sent: 5, dropped: 0 }, errors: LaneStats { queued: 0, sent: 1, dropped: 0 }, notes: LaneStats { queued: 0, sent: 1, dropped: 0 } }
+    } }
+}
+
+/// How long the whole app took with a server that does `act`, and what was counted.
+fn against(act: Act) -> (u64, Stats, str) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let reports = Reports.new(local_reports(port, 300))
+    defer reports.close()
+    let started = std.sys.Clock.now()
+    let logging: u64 = 0
+    let took: u64 = 0
+    scope {
+        let server = fork { play(listener, act) }
+        logging = app(reports, 5_000) ?? 99_999
+        took = (std.sys.Clock.now() - started) / 1_000_000
+        stop_server(port)
+        let _ = server.join_ok()
+    }
+    assert logging < 2_000
+    (took, reports.stats(), "")
+}
+
+@timeout(ms: 60000)
+test "a place that hangs, refuses or fails holds up nobody, and the loss is counted" {
+    let lines = log.Ring.Buffer.new(64)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.Log.Null, log.Ring(lines), std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, http.Client.Reactor(local_client()) } {
+        for act in [Act.Hang, .Slam, .Answer { status: 503, body: "" }, .Answer { status: 400, body: "no" }] {
+            let (took, stats, _) = against(act)?
+            // The wait at the end is 300 ms, and a broken off request a little more.
+            assert took < 5_000
+            assert stats.logs.sent == 0 && stats.logs.queued == 0 && stats.logs.dropped == 5_002
+            assert stats.errors == LaneStats { queued: 0, sent: 0, dropped: 1 } && stats.notes.dropped == 1
+        }
+        // Nobody listens there at all.
+        let reports = Reports.new(local_reports(1, 300))
+        defer reports.close()
+        assert app(reports, 10)? < 2_000 && reports.stats().logs.dropped == 12
+    } }
+    // The workers' own words went to the log around them and not into the reports.
+    let said = "${lines.snapshot()}"
+    assert said.contains("logs: not reached") && said.contains("not everything was sent") && !said.contains("hunter2")
+}
+
+test "what is not configured costs nothing" {
+    let reports = Reports.new(Settings { note_start: true })
+    defer reports.close()
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, Collect(reports, .Info) } {
+        assert !std.Log.enabled(.Error, "x")
+        std.Log.error("x")
+        std.Log.log(.Info, "stinger.http", "listening")
+        reports.note(Note { title: "a", message: "b" })
+    }
+    assert reports.stats() == Stats { logs: LaneStats { queued: 0, sent: 0, dropped: 0 }, errors: LaneStats { queued: 0, sent: 0, dropped: 0 }, notes: LaneStats { queued: 0, sent: 0, dropped: 0 } }
+}
