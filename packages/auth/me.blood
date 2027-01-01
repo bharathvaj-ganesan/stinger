@@ -113,7 +113,11 @@ priv fn public_id(token_hash: str) -> str { token_hash[..PUBLIC_ID].clone() }
 
 priv fn as_text(ms: i64) -> str { std.time.format_rfc3339(.{ ns: ms * 1_000_000 }) }
 
-priv fn short(text: str) -> str { std.text.from_utf8_lossy(text[..std.num.min(text.len(), 300)]) }
+/// Cuts bytes and not text, because a cut inside a character ends the program.
+priv fn short(text: str) -> str {
+    let bytes: [u8] = text
+    std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 300)])
+}
 
 /// The new password and the end of the other sessions come together or not at all.
 priv fn set_password(account_id: str, hash: str, keep: str) needs { sql.Db } fails { sql.Error } {
