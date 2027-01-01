@@ -154,6 +154,8 @@ function patch(old, next) {
   // A field shows the page's state only if the page hears what is typed. An input method that is
   // in the middle of a word must not be disturbed.
   if (next.hasAttribute('data-input')) {
+    // What a select can have depends on its options, so those come first.
+    if (old.nodeName === 'SELECT') children(old, next)
     const value = old.nodeName === 'TEXTAREA' ? next.textContent : next.getAttribute('value') ?? ''
     if (old !== composing && old.value !== value) old.value = value
     return
@@ -194,7 +196,7 @@ function localize() {
 
 let composing = null
 const closest = (event, attribute) => event.target.closest?.(`[${attribute}]`)
-const typed = field => send(partOf(field), field.dataset.input.replaceAll(TYPED, JSON.stringify(field.value)))
+const typed = field => send(partOf(field), field.dataset.input.replaceAll(TYPED, () => JSON.stringify(field.value)))
 
 addEventListener('input', event => { if (closest(event, 'data-input') === event.target && !event.isComposing) typed(event.target) })
 addEventListener('compositionstart', event => { composing = event.target })
@@ -287,7 +289,7 @@ function listen() {
       const element = document.querySelector(`[data-hear="${CSS.escape(hear)}"]`)
       if (!element || partOf(element)?.broken) return
       event.preventDefault()
-      send(partOf(element), element.dataset.heard.replaceAll(TYPED, JSON.stringify(JSON.stringify(event.detail ?? null))))
+      send(partOf(element), element.dataset.heard.replaceAll(TYPED, () => JSON.stringify(JSON.stringify(event.detail ?? null))))
     })
   }
 }
