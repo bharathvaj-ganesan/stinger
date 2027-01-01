@@ -2,6 +2,7 @@
 Package {
     name: "stinger.cli"
     entry: "stinger.cli.main"
-    caps: [.Env, .Fs, .Process, .Random, .Stdio]
-    test_caps: [.Clock]
+    caps: [.Env, .Fs, .Process, .Stdio]
+    test_caps: [.Clock, .Random]
+    deps: [Dep { name: "brotli", source: .Blood }]
 }

@@ -1,7 +1,7 @@
 /// Pins the Blood compiler and says what the packages of packages may reach.
 Workspace {
     toolchain: "0.0.29"
-    members: ["app", "vendor/stinger/*"]
+    members: ["app", "server", "vendor/stinger/*"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }

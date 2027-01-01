@@ -1,0 +1,62 @@
+/// The page without a browser: messages in, state and requests out.
+namespace app
+
+fn todo(id: str, title: str) -> Todo { Todo { id: id.clone(), title: title.clone(), done: false, created_at: "" } }
+
+fn opened() -> TodosPage { TodosPage { email: "ada@example.com", todos: [todo("1", "Milk"), todo("2", "<b>Bread</b>")] } }
+
+fn html_of(s: TodosPage) -> str { stinger.page.Page.draw(s).into_str() }
+
+fn offline() -> stinger.http.Problem { stinger.http.Problem { status: 0, code: "no_answer", title: "" } }
+
+test "adding sends the draft and shows the todo that comes back" {
+    let s = opened()
+    let cmds = stinger.page.Commands.none<TodosPage.Msg>()
+    TodosPage.on(mut s, .Draft { text: "Eggs" }, mut cmds)
+    TodosPage.on(mut s, .Add, mut cmds)
+    TodosPage.on(mut s, .Add, mut cmds)
+    assert cmds.sent() == ["POST /api/todos {\"title\":\"Eggs\",\"done\":false}"]
+    assert html_of(s).contains("Adding…")
+    TodosPage.on(mut s, .Added { reply: stinger.page.Reply.ok(todo("3", "Eggs")) }, mut cmds)
+    assert s.draft == ""
+    assert s.todos[0].title == "Eggs"
+}
+
+test "a draft that breaks a limit is not sent" {
+    let s = opened()
+    let cmds = stinger.page.Commands.none<TodosPage.Msg>()
+    TodosPage.on(mut s, .Draft { text: "  " }, mut cmds)
+    TodosPage.on(mut s, .Add, mut cmds)
+    assert cmds.sent().is_empty()
+    assert html_of(s).contains("Must not be empty.")
+}
+
+test "a change shows at once and is taken back when it fails" {
+    let s = opened()
+    let cmds = stinger.page.Commands.none<TodosPage.Msg>()
+    TodosPage.on(mut s, .Toggle { id: "1" }, mut cmds)
+    assert s.todos[0].done
+    assert cmds.sent() == ["PUT /api/todos/1 {\"title\":\"Milk\",\"done\":true}"]
+    TodosPage.on(mut s, .Changed { id: "1", reply: stinger.page.Reply.failed(offline()) }, mut cmds)
+    assert !s.todos[0].done
+    assert html_of(s).contains("The server could not be reached.")
+}
+
+test "deleting takes the todo away once the server has" {
+    let s = opened()
+    let cmds = stinger.page.Commands.none<TodosPage.Msg>()
+    TodosPage.on(mut s, .Delete { id: "2" }, mut cmds)
+    assert s.todos.len() == 2
+    TodosPage.on(mut s, .Deleted { id: "2", reply: stinger.page.Reply.ok(stinger.page.Done {}) }, mut cmds)
+    assert s.todos.len() == 1
+}
+
+test "the page shows titles as text, and says when there is nothing" {
+    let s = opened()
+    assert html_of(s).contains("&lt;b&gt;Bread&lt;/b&gt;")
+    assert html_of(s).contains("maxlength=\"200\"")
+    s.todos = []
+    assert html_of(s).contains("Nothing to do")
+    s.loading = true
+    assert html_of(s).contains("aria-busy")
+}

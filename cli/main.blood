@@ -4,6 +4,8 @@ namespace stinger.cli
 const USAGE: str = """
     Usage:
       stinger new <name> [--db sqlite|postgres]   make a project
+      stinger dev                                 build, migrate and serve, again after each change
+      stinger build [--json]                      make one program for a server: bin/server
       stinger check [--json]                      check and lint the project
       stinger test [arguments of blood test]      run its tests
       stinger db status [--json]                  compare the database with the migrations
@@ -34,11 +36,13 @@ pub fn main() -> u8 {
 }
 
 fn run(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
     fails { Failure, std.sys.IoError } {
     let rest = args.slice(std.num.min(1, args.len()), args.len())
     match if args.is_empty() { "help" } else { args[0] } {
         "new" => new_project(rest)?,
+        "dev" => dev_project(rest)?,
+        "build" => build_project(rest)?,
         "check" => check_project(rest)?,
         "test" => test_project(rest)?,
         "db" => run_db(rest)?,

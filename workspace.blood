@@ -1,6 +1,6 @@
 Workspace {
     toolchain: "0.0.29"
-    members: ["packages/*", "cli", "examples/*"]
+    members: ["packages/*", "cli", "examples/todos/*"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }

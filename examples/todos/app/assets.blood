@@ -1,0 +1,5 @@
+namespace app
+
+/// The browser files inside the program. `stinger build` fills this in for a release. While it is
+/// empty, they are read from `.stinger/web`, where `stinger dev` puts them.
+pub fn built_assets() -> Vec<stinger.page.Asset> { [] }

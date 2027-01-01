@@ -1,0 +1,22 @@
+namespace app
+
+/// The schema, oldest first. Never edit a migration that was applied anywhere: add another one.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "accounts", up: stinger.auth.schema_1() },
+        sql.Migration {
+            version: 2,
+            name: "todos",
+            up: """
+                CREATE TABLE todos (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    done BOOLEAN NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX todos_account ON todos (account_id);
+                """,
+        },
+    ]
+}
