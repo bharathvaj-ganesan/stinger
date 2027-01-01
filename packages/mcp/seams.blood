@@ -1,0 +1,50 @@
+/// What the public OAuth endpoints ask of the app's surroundings.
+namespace stinger.mcp
+
+/// Slows down whoever calls the OAuth endpoints too often. They are open to everyone and store what
+/// they are sent, so an app on the internet needs a real layer.
+pub service Limits {
+    /// `None` lets the request pass. Otherwise, the seconds after which to try again.
+    fn wait(req: http.Request) -> Option<u64>
+}
+
+/// No limit.
+pub layer Limits.None: Limits { fn wait(_req: http.Request) -> Option<u64> { .None } }
+
+/// The document was not fetched, whatever the reason.
+@derive(Copy, Eq, Show)
+pub struct NoDocument {}
+
+/// Fetches the metadata document of a client, from a URL that a stranger supplied. A layer must use
+/// HTTPS, follow no redirect, refuse addresses that are not public after resolving the name and
+/// connect to the address it checked, and stop at [[DOCUMENT_BYTES]] and [[DOCUMENT_MS]].
+pub service Documents {
+    fn fetch(url: str) -> str fails { NoDocument }
+}
+
+pub const DOCUMENT_BYTES: u64 = 65_536
+pub const DOCUMENT_MS: u64 = 5_000
+
+/// For an app that does not accept metadata documents.
+pub layer Documents.None: Documents { fn fetch(_url: str) -> str fails { NoDocument } { fail NoDocument {} } }
+
+/// Fetches over Blood's HTTP client. It makes a client of its own, because another one in the app
+/// may be allowed to reach private addresses or follow redirects.
+pub layer Documents.Web: Documents
+    needs { http.HostLookup, tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    fn fetch(url: str) -> str fails { NoDocument } {
+        // By default it speaks only HTTPS, and only to public addresses.
+        provide { http.ClientFetch(http.ClientFetchConfig.default()) } { read_document(url, DOCUMENT_MS)? }
+    }
+}
+
+priv fn read_document(url: str, within_ms: u64) -> str needs { http.Client } fails { NoDocument } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: within_ms })
+        .with_max_response_bytes(DOCUMENT_BYTES)
+    // A redirect is an answer like any other here, and not a 200.
+    match try http.Client.execute(req) {
+        .Ok(res) if res.status == 200 => res.text() catch { _ => fail NoDocument {} },
+        _ => fail NoDocument {},
+    }
+}

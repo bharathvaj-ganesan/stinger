@@ -1,0 +1,358 @@
+/// Every behavior of the queue runs on SQLite and on PostgreSQL, with a clock that only the test moves.
+namespace stinger.jobs
+
+layer Plain = { NoWake, AllWork }
+
+fn new_year() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.reset(); pass(NEW_YEAR) }
+
+/// Starts each behavior in an empty database on New Year 2026.
+fn every_behavior()
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.Log }
+    fails { sql.Error, BadJobs } {
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); completes_and_stores()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); retries_with_backoff()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); invalid_input_fails_at_once()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); runs_in_order()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); a_dead_process_does_not_lose_the_job()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); one_at_a_time()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); enqueue_follows_the_transaction()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); actions_follow_the_rules()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); released_attempts_cost_nothing()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); cleans_up()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); logs_in_order()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); extreme_options()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); schedules_fire_once()? } }
+    provide { stinger.db.TestDb(migrations()) } { provide { Plain } { new_year(); declared_schedules_are_kept_up()? } }
+}
+
+test "the queue on sqlite" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory } { every_behavior()? }
+    }
+}
+
+@tag("postgres")
+test "the queue on postgres" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(server_url())?
+        defer pool.close()
+        provide { std.sys.Clock.Test, sql.pg.Pooled(pool) } { every_behavior()? }
+    }
+}
+
+fn completes_and_stores() needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { sql.Error } {
+    let id = Work.Jobs.send(Letter { to: "ada", copies: 2 }, .{})?
+    assert see(id)?.state == .Created
+    assert run_tick()? == Tick { claimed: 1, completed: 1 }
+    let done = see(id)?
+    assert done.state == .Completed
+    assert done.output == .Some("{\"count\":2}")
+    assert Bench.notes() == ["ada 1"]
+    assert run_tick()? == Tick {}
+}
+
+fn retries_with_backoff()
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { sql.Error } {
+    let id = Work.Jobs.send(letter("lost"), .{})?
+    assert run_tick()?.retried == 1
+    let first = see(id)?
+    assert first.state == .Created
+    // PostgreSQL has no NUL, so it is left out of what the handler said.
+    assert first.error == .Some("Trouble.Lost { why: fog }")
+    assert first.run_at == now_ms() + 10_000
+    assert run_tick()? == Tick {}
+    pass(10)
+    assert run_tick()?.retried == 1
+    assert see(id)?.run_at == now_ms() + 20_000
+    pass(20)
+    assert run_tick()?.failed == 1
+    let last = see(id)?
+    assert (last.state, last.retries_used, last.attempts) == (.Failed, 2, 3)
+
+    assert [backoff_ms(60, used) for used in 0..5] == [60_000, 120_000, 240_000, 480_000, 960_000]
+    assert backoff_ms(60, 20) == 86_400_000
+    assert backoff_ms(std.u64.MAX, std.u64.MAX) == 86_400_000
+    assert backoff_ms(0, 70) == 0
+}
+
+fn invalid_input_fails_at_once()
+    needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { sql.Error } {
+    let old = insert(Work.Jobs.send_kind(), "{\"to\":\"ada\",\"copies\":\"two\"}", .{})?
+    let gone = insert(Kind { name: "send", ..Work.Jobs.send_kind() }, "{}", .{})?
+    assert run_tick()? == Tick { claimed: 2, failed: 2 }
+    let seen = see(old)?
+    assert (seen.state, seen.retries_used) == (.Failed, 0)
+    assert seen.error == .Some("Invalid input for job \"send\". input.copies: expected u64, found Str.")
+    assert see(gone)?.error == .Some("Invalid input for job \"send\". input.to: expected str, found nothing.")
+    assert Bench.notes().is_empty()
+    // A job that only another program has is left for that program.
+    let foreign = insert(Kind { name: "elsewhere" }, "{}", .{})?
+    assert run_tick()? == Tick {}
+    assert see(foreign)?.state == .Created
+}
+
+fn runs_in_order()
+    needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { sql.Error } {
+    let _ = Work.Jobs.send(letter("late"), delay_seconds: .Some(90))?
+    let _ = Work.Jobs.sweep(.{})?
+    let _ = Work.Jobs.send(letter("first"), .{})?
+    pass(1)
+    let _ = Work.Jobs.send(letter("second"), .{})?
+    let _ = Work.Jobs.send(letter("urgent"), priority: .Some(9))?
+    let at = std.time.Timestamp { ns: now_ms() * 1_000_000 + 120_000_000_000 }
+    let _ = Work.Jobs.send(letter("planned"), run_at: .Some(at))?
+    assert run_tick(.{ limit: 2 })?.claimed == 2
+    assert Bench.notes() == ["urgent 1", "first 1"]
+    assert run_tick()?.claimed == 1
+    pass(58)
+    assert run_tick()?.claimed == 0
+    pass(1)
+    assert run_tick()?.claimed == 1
+    pass(61)
+    assert run_tick()?.claimed == 2
+    assert Bench.notes() == ["urgent 1", "first 1", "second 1", "sweep", "late 1", "planned 1"]
+}
+
+/// A claimed job whose process does nothing more is what a crash leaves behind.
+fn a_dead_process_does_not_lose_the_job()
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { sql.Error } {
+    let id = Work.Jobs.send(letter("ada"), .{})?
+    let lost = claim(["send"], 5)?
+    assert lost.len() == 1
+    assert claim(["send"], 5)?.is_empty()
+    pass(29)
+    assert run_tick()? == Tick {}
+    pass(1)
+    assert run_tick()? == Tick { recovered: 1 }
+    assert see(id)?.error == .Some("Timed out after 30 seconds.")
+    pass(10)
+    let next = claim(["send"], 5)?
+    assert next.len() == 1
+    // The first attempt was not dead but slow. It may not speak for the second one.
+    assert settle(lost[0], .Done { output: "1" })? is .None
+    assert settle(lost[0], .Failed { error: "late" })? is .None
+    assert !release(lost[0])?
+    assert see(id)?.state == .Active
+    assert settle(next[0], .Done { output: "2" })? == .Some(.Completed)
+    assert see(id)?.output == .Some("2")
+    assert settle(next[0], .Done { output: "3" })? is .None
+
+    // A job that kills its process every time ends as failed.
+    let deadly = Work.Jobs.send(letter("bob"), .{})?
+    for _ in 0..3 { let _ = claim(["send"], 1)?; pass(30); let _ = recover()?; pass(60) }
+    assert see(deadly)?.state == .Failed
+    assert claim(["send"], 1)?.is_empty()
+}
+
+fn one_at_a_time()
+    needs { Registry, sql.Db, std.sys.Clock, std.sys.Random, std.Log, Wake } fails { sql.Error } {
+    let key: Option<str> = .Some("user:1")
+    let first = Work.Jobs.send(letter("ada"), singleton_key: key.clone())?
+    assert Work.Jobs.send(letter("bob"), singleton_key: key.clone())? == first
+    let running = claim(["send"], 1)?
+    assert Work.Jobs.send(letter("bob"), singleton_key: key.clone())? == first
+    // The key is per job, and without one nothing is held back.
+    assert Work.Jobs.sweep(singleton_key: key.clone())? != first
+    assert Work.Jobs.send(letter("bob"), .{})? != first
+    let _ = settle(running[0], .Failed { error: "no" })?
+    assert Work.Jobs.send(letter("bob"), singleton_key: key.clone())? == first
+    let _ = act_ok(first, .Cancel)
+    let second = Work.Jobs.send(letter("bob"), singleton_key: key.clone())?
+    assert second != first
+    assert (try act(first, .Resume)) == .Err(Refused.KeyTaken)
+    assert act_ok(second, .Cancel)
+    assert act_ok(first, .Resume)
+}
+
+fn act_ok(id: str, action: Action) -> bool needs { Registry, sql.Db, std.sys.Clock, std.sys.Random, Wake } { (try act(id, action)).is_ok() }
+
+/// Enqueues beside another change. `fails` undoes both.
+fn change_and_enqueue(fails: bool) needs { sql.Db, std.sys.Clock, std.sys.Random, Wake } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"UPDATE jobs_schedules SET last_at = 5 WHERE name = 'nightly'".exec()?
+            let _ = Work.Jobs.send(letter("ada"), .{})?
+            assert count()? == 1
+        }
+        if fails { fail sql.Error.Usage }
+    })?
+}
+
+fn enqueue_follows_the_transaction()
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { sql.Error } {
+    sync_schedules()?
+    assert (try change_and_enqueue(true)) == .Err(.Usage)
+    assert count()? == 0
+    assert run_tick()? == Tick {}
+    change_and_enqueue(false)?
+    assert count()? == 1
+    assert run_tick()?.completed == 1
+}
+
+fn actions_follow_the_rules()
+    needs { Registry, sql.Db, std.sys.Clock, std.sys.Random, std.Log, Wake } fails { sql.Error } {
+    for state in STATES {
+        for action in ACTIONS {
+            let id = Work.Jobs.send(letter("ada"), .{})?
+            let _ = sql"UPDATE jobs_queue SET state = ${state.text()}, retries_used = 2, error = 'x' WHERE id = $id".exec()?
+            let before = count()?
+            let answer = try act(id, action)
+            if !action.is_allowed(state) {
+                assert answer == .Err(Refused.NotAllowed { action, state })
+                assert see(id)?.state == state
+                assert count()? == before
+                continue
+            }
+            assert answer == .Ok(())
+            match action {
+                .Retry => { assert (see(id)?.state, see(id)?.error, see(id)?.retries_used) == (.Created, .None, 2) },
+                .Resume => { assert (see(id)?.state, see(id)?.error) == (.Created, .Some("x")) },
+                .Cancel => { assert see(id)?.state == .Cancelled },
+                .Rerun => { assert (see(id)?.state, count()?) == (state, before + 1) },
+                .Delete => { assert count()? == before - 1 },
+            }
+        }
+    }
+    assert (try act("nobody", .Cancel)) == .Err(Refused.NotFound)
+    assert (try act("nobody", .Retry)) == .Err(Refused.NotFound)
+    assert (try rerun("nobody")) == .Err(Refused.NotFound)
+
+    // A cancelled attempt cannot end its job, even when it was resumed and runs again.
+    let _ = sql.exec("DELETE FROM jobs_queue", [])?
+    let id = Work.Jobs.send(letter("ada"), .{})?
+    let old = claim(["send"], 1)?
+    assert act_ok(id, .Cancel)
+    assert settle(old[0], .Done { output: "1" })? is .None
+    assert act_ok(id, .Resume)
+    let _ = claim(["send"], 1)?
+    assert settle(old[0], .Done { output: "1" })? is .None
+    assert see(id)?.state == .Active
+
+    // What could only fail is not queued again.
+    let bad = insert(Work.Jobs.send_kind(), "{}", .{})?
+    let foreign = insert(Kind { name: "elsewhere" }, "{}", .{})?
+    let _ = sql"UPDATE jobs_queue SET state = 'failed' WHERE id IN ${sql.list([bad.clone(), foreign.clone()])}".exec()?
+    assert (try act(bad, .Retry)) is .Err(.Unfit { field, .. }) && field == "to"
+    assert (try rerun(foreign)) == .Err(Refused.NotRegistered { name: "elsewhere" })
+}
+
+fn released_attempts_cost_nothing()
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { sql.Error } {
+    let id = Work.Jobs.send(letter("ada"), .{})?
+    let held = claim(["send"], 1)?
+    assert release(held[0])?
+    assert (see(id)?.state, see(id)?.retries_used) == (.Created, 0)
+    assert settle(held[0], .Done { output: "1" })? is .None
+    assert run_tick()?.completed == 1
+}
+
+fn cleans_up()
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { sql.Error } {
+    let ada = Work.Jobs.send(letter("ada"), .{})?
+    let full = Work.Jobs.send(letter("full"), retries: .Some(0))?
+    let off = Work.Jobs.send(letter("off"), delay_seconds: .Some(5))?
+    assert act_ok(off, .Cancel)
+    let waiting = Work.Jobs.send(letter("waiting"), delay_seconds: .Some(30 * 86_400))?
+    assert run_tick()? == Tick { claimed: 2, completed: 1, failed: 1 }
+    pass(7 * 86_400)
+    // Schedules fire meanwhile and are not the subject here.
+    assert clean_up(7)? == 0
+    pass(1)
+    assert clean_up(7)? == 2
+    assert count()? == 2
+    assert (see(full)?.state, see(waiting)?.state) == (.Failed, .Created)
+    assert sql"SELECT count(*) FROM jobs_logs WHERE job_id = $ada".scalar<i64>()? == 0
+    assert sql"SELECT count(*) FROM jobs_logs WHERE job_id = $full".scalar<i64>()? == 2
+
+    // More than one statement deletes at once.
+    let _ = sql.exec("DELETE FROM jobs_queue", [])?
+    for _ in 0..501 { let _ = Work.Jobs.sweep(.{})? }
+    assert delete_where(sql"state = 'created'")? == 501
+}
+
+fn lines_of(id: str) -> Vec<Line> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, level, message, data, logged_at FROM jobs_logs WHERE job_id = $id ORDER BY id".query_as<Line>()?
+}
+fn said(l: Line) -> str { "${l.level}: ${l.message}" }
+
+fn logs_in_order()
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { sql.Error } {
+    let id = Work.Jobs.send(letter("talk"), .{})?
+    let other = Work.Jobs.send(letter("lost"), .{})?
+    let _ = run_tick()?
+    let lines = lines_of(id)?
+    assert [l.id for l in lines] == [1, 2, 3]
+    assert said(lines[0]) == "info: Attempt 1 started"
+    assert said(lines[1]) == "warn: low \"ink\""
+    assert lines[1].data == .Some("{\"left\":3,\"colour\":\"blue\",\"ok\":false,\"t\":-2,\"f\":0.5}")
+    assert said(lines[2]) == "info: Attempt 1 completed"
+    assert said(lines_of(other)?[1]) == "warn: Attempt 1 failed and will be retried: Trouble.Lost { why: fog }"
+    // A handler that outlives its job leaves nothing behind.
+    assert act_ok(id, .Delete)
+    Run { job_id: id, name: "send", attempt: 1 }.log(.Info, "anyone?")
+    assert sql.scalar<i64>("SELECT count(*) FROM jobs_logs", [])? == 2
+    assert clean("é".repeat(MAX_TEXT)).len() == MAX_TEXT + 3
+}
+
+fn extreme_options() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log, Wake } fails { sql.Error } {
+    let most: Option<u64> = .Some(std.u64.MAX)
+    let id = Work.Jobs.send(letter("ada"), .{ delay_seconds: most, retries: most, retry_delay_seconds: most, timeout_seconds: most, priority: .Some(std.i64.MIN) })?
+    assert see(id)?.run_at == now_ms() + 31_536_000_000
+    let past = Work.Jobs.send(letter("ada"), .{ run_at: .Some(std.time.Timestamp { ns: std.i64.MIN }), timeout_seconds: .Some(0) })?
+    let c = claim(["send"], 9)?
+    assert [x.id.clone() for x in c] == [past]
+    assert c[0].timeout_seconds == 1
+    assert settle(c[0], .Failed { error: "x" })? == .Some(.Created)
+}
+
+fn schedule_of(name: str) -> Schedule needs { sql.Db } fails { sql.Error } {
+    sql"SELECT $SCHEDULED FROM jobs_schedules WHERE name = $name".query_one<Schedule>()?
+}
+
+fn schedules_fire_once()
+    needs { Registry, Zones, Bench, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.Log, Wake } fails { sql.Error } {
+    assert run_tick()? == Tick {}
+    // 03:00 in Kolkata is 21:30 UTC of the day before.
+    let first = (NEW_YEAR + 21 * 3600 + 1800) * 1000
+    assert schedule_of("nightly")?.next_at == .Some(first)
+    pass(21 * 3600 + 1799)
+    assert run_tick()? == Tick {}
+    pass(1)
+    assert run_tick()? == Tick { scheduled: 1, claimed: 1, completed: 1 }
+    assert run_tick()? == Tick {}
+    assert schedule_of("nightly")?.next_at == .Some(first + 86_400_000)
+    // Ten missed nights are one job. The one from ten days ago is old enough to go.
+    pass(10 * 86_400 + 60)
+    assert run_tick()? == Tick { scheduled: 1, claimed: 1, completed: 1, deleted: 1 }
+    assert schedule_of("nightly")?.next_at == .Some(first + 11 * 86_400_000)
+    assert Bench.notes() == ["nightly 30", "nightly 30"]
+
+    // Whoever read the same fire and comes second gets nothing.
+    pass(86_400)
+    let now = now_ms()
+    let due = sql"SELECT name, cron, time_zone, input, next_at FROM jobs_schedules WHERE next_at <= $now".query_as<Due>()?
+    assert fire(due[0], .Some(now + 1), now)?
+    assert !fire(due[0], .Some(now + 1), now)?
+    assert count()? == 2
+}
+
+fn declared_schedules_are_kept_up()
+    needs { Registry, Zones, sql.Db, std.sys.Clock } fails { sql.Error } {
+    sync_schedules()?
+    assert schedule_of("nightly")?.cron == "0 3 * * *"
+    // An edit stays, and so does a removal.
+    let _ = sql.exec("UPDATE jobs_schedules SET cron = '5 5 * * *', removed = TRUE", [])?
+    sync_schedules()?
+    assert schedule_of("nightly")?.cron == "5 5 * * *"
+    // Another declaration wins over both.
+    let _ = sql.exec("UPDATE jobs_schedules SET declared = '1 1 * * * UTC'", [])?
+    sync_schedules()?
+    assert schedule_of("nightly")?.cron == "0 3 * * *"
+    assert sql.scalar<i64>("SELECT count(*) FROM jobs_schedules WHERE NOT removed", [])? == 1
+    // A job that no longer declares a schedule loses it, unless a person made it.
+    for (name, declared) in [("send", "1 1 * * * UTC"), ("work.sweep", "")] {
+        let _ = sql"INSERT INTO jobs_schedules (name, cron, time_zone, input, declared, removed, created_at, updated_at) VALUES ($name, '1 1 * * *', 'UTC', '{}', $declared, ${false}, 1, 1)".exec()?
+    }
+    sync_schedules()?
+    assert std.text.join(sql.column<str>(sql"SELECT name FROM jobs_schedules ORDER BY name")?, " ") == "nightly work.sweep"
+}

@@ -1,0 +1,93 @@
+/// The jobs, layers and databases that the tests of this package share.
+namespace stinger.jobs
+
+@derive(std.Json, Eq, Show)
+struct Letter { to: str, copies: u64 = 1 }
+@derive(std.Json, Copy, Eq, Show)
+struct Sent { count: u64 }
+@derive(std.Json, Copy, Eq, Show)
+struct Nightly { keep: u64 = 30 }
+@derive(Eq, Show)
+enum Trouble { Full, Lost { why: str } }
+@derive(Copy, Eq, Show)
+struct Oops { code: u64 }
+
+@derive(Jobs)
+service Work {
+    @job(retries: 2, retry_delay_seconds: 10, timeout_seconds: 30)
+    fn send(input: Letter, run: Run) -> Sent fails { Trouble, Oops }
+    @job(name: "work.sweep", retries: 0, priority: -5, delay_seconds: 60)
+    fn sweep()
+    @job(cron: "0 3 * * *", time_zone: "Asia/Kolkata")
+    fn nightly(run: Run, input: Nightly) -> str
+}
+
+/// Remembers what ran, and lets a test hold a handler back.
+shareable service Bench {
+    fn note(text: str)
+    fn notes() -> Vec<str>
+    /// Waits for a note, at most half a minute.
+    fn next() -> str
+    /// Holds the handler until `open`, or until its attempt is cancelled.
+    fn wait()
+    fn open()
+}
+
+layer Bench.Live: Bench {
+    let all: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer close_notes(move all)
+    let fresh: std.sync.Channel<str> = std.sync.Channel.new<str>(0)
+    defer close_channel(move fresh)
+    let gate: std.sync.Channel<str> = std.sync.Channel.new<str>(0)
+    defer close_channel(move gate)
+    fn note(text: str) { all.with { mut a => a.push(text.clone()) }; let _ = fresh.try_send(text.clone()) }
+    fn notes() -> Vec<str> { all.with { mut a => a.clone() } }
+    fn next() -> str { match fresh.recv_timeout(30_000_000_000) { .Ok(text) => text, .Err(_) => "nothing" } }
+    fn wait() { let _ = try gate.recv() }
+    fn open() { gate.close() }
+}
+fn close_notes(move notes: std.sync.Mutex<Vec<str>>) { let _ = std.sync.Mutex.into_inner(move notes) }
+fn close_channel(move channel: std.sync.Channel<str>) { std.sync.Channel.release(move channel) }
+
+layer Work.Live: Work needs { Bench, sql.Db, std.sys.Clock, std.Log } {
+    fn send(input: Letter, run: Run) -> Sent fails { Trouble, Oops } {
+        Bench.note("${input.to} ${run.attempt}")
+        match input.to {
+            "full" => fail Trouble.Full,
+            "lost" => fail Trouble.Lost { why: "fog\0" },
+            "oops" => fail Oops { code: 7 },
+            "flaky" => if run.attempt == 1 { fail Oops { code: 1 } },
+            "held" => Bench.wait(),
+            "talk" => {
+                run.log(.Debug, "not stored")
+                run.log(.Warn, "low \"ink\"", [.Uint("left", 3), .Str("colour", "blue"), .Bool("ok", false), .Int("t", -2), .Float("f", 0.5)])
+            },
+            _ => (),
+        }
+        Sent { count: input.copies * run.attempt }
+    }
+    fn sweep() { Bench.note("sweep") }
+    fn nightly(run: Run, input: Nightly) -> str { Bench.note("nightly ${input.keep}"); run.name.clone() }
+}
+
+layer AllWork = { SystemZones, Bench.Live, NoHandlers, Work.Live, Work.Jobs.Handlers, Registered }
+
+fn migrations() -> Vec<sql.Migration> { [sql.Migration { version: 1, name: "create_jobs", up: schema_1() }] }
+
+/// The URL of a PostgreSQL server these tests may create databases on.
+fn server_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
+}
+
+@derive(sql.Row, Eq, Show)
+struct Seen { name: str, state: State, retries_used: i64, attempts: i64, run_at: i64, error: Option<str>, output: Option<str> }
+
+fn see(id: str) -> Seen needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, state, retries_used, attempts, run_at, error, output FROM jobs_queue WHERE id = $id".query_one<Seen>()?
+}
+fn count() -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>("SELECT count(*) FROM jobs_queue", [])? }
+
+fn letter(to: str) -> Letter { Letter { to: to.clone() } }
+fn pass(seconds: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(seconds)) }
+/// 2026-01-01T00:00:00Z
+const NEW_YEAR: i64 = 1_767_225_600

@@ -1,0 +1,37 @@
+namespace stinger.passkeys
+
+/// The tables of this package, for a migration of the app. This text never changes, because apps
+/// have applied it: a later version of Stinger adds another function.
+///
+/// Ids and keys are base64url and times are milliseconds since 1970, in types that SQLite and
+/// PostgreSQL share. A challenge without an account is for a login.
+pub fn schema_1() -> str {
+    """
+        CREATE TABLE passkeys_credentials (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            credential_id TEXT NOT NULL UNIQUE,
+            public_key TEXT NOT NULL,
+            counter BIGINT NOT NULL,
+            backup_eligible BOOLEAN NOT NULL,
+            backed_up BOOLEAN NOT NULL,
+            transports TEXT NOT NULL,
+            name TEXT NOT NULL,
+            created_at BIGINT NOT NULL,
+            last_used_at BIGINT
+        );
+        CREATE INDEX passkeys_credentials_account ON passkeys_credentials (account_id);
+        CREATE TABLE passkeys_challenges (
+            challenge TEXT PRIMARY KEY,
+            account_id TEXT,
+            expires_at BIGINT NOT NULL
+        );
+        CREATE INDEX passkeys_challenges_expiry ON passkeys_challenges (expires_at);
+        """
+}
+
+/// Removes everything that belongs to an account. Call it where the app deletes one.
+pub fn remove_account(account_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM passkeys_challenges WHERE account_id = $account_id".exec()?
+    let _ = sql"DELETE FROM passkeys_credentials WHERE account_id = $account_id".exec()?
+}

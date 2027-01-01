@@ -1,0 +1,127 @@
+/// The passkeys of the person who is signed in.
+namespace stinger.passkeys
+
+/// A passkey as pages see it: no key and no credential id.
+@derive(std.Json, Eq, Show)
+pub struct Passkey {
+    pub id: str,
+    pub name: str,
+    pub kind: Kind,
+    /// Where the passkey lives, in words, such as "Security key (USB)".
+    pub label: str,
+    pub backed_up: bool,
+    /// False for the last passkey of an account, which stays.
+    pub can_delete: bool,
+    pub created_at: str,
+    pub last_used_at: Option<str>,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Kind { SecurityKey, Synced, Device }
+
+@derive(std.Json)
+pub struct Passkey.Input { pub name: str }
+
+/// Mount it where pages can call it, such as `/api/passkeys`.
+@derive(http.Api, stinger.http.Declared)
+pub service Passkeys {
+    /// The caller's passkeys, newest first.
+    @http.get(path: "/") @stinger.http.session
+    fn list() -> Vec<Passkey> fails { http.Answered }
+
+    @http.patch(path: "/{id}") @stinger.http.session
+    @http.body(input)
+    fn rename(id: str, input: Passkey.Input) -> Passkey fails { http.Answered }
+
+    @http.delete(path: "/{id}", status: 204) @stinger.http.session
+    fn delete(id: str) fails { http.Answered }
+}
+
+pub layer Passkeys.Sql: Passkeys needs { sql.Db, stinger.http.Current } {
+    fn list() -> Vec<Passkey> fails { http.Answered } {
+        let rows = passkeys_of(caller_id()?)?
+        [shown(row, rows.len()) for row in rows]
+    }
+
+    fn rename(id: str, input: Passkey.Input) -> Passkey fails { http.Answered } {
+        let account = caller_id()?
+        let name = valid_name(input.name)?
+        let row = stinger.http.db(try sql"UPDATE passkeys_credentials SET name = $name WHERE id = $id AND account_id = $account RETURNING *".returning_one<Row>())?
+        shown(row, count_of(account)?)
+    }
+
+    fn delete(id: str) fails { http.Answered } {
+        match stinger.http.db(try delete_unless_last(caller_id()?, id))? {
+            .Deleted => (),
+            .Missing => fail stinger.http.problem(404, "not_found", ""),
+            .Last => fail stinger.http.problem(409, "last_passkey", "This is your only passkey. Add another one before you delete it."),
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct Row {
+    id: str, account_id: str, credential_id: str, public_key: str, counter: i64,
+    backup_eligible: bool, backed_up: bool, transports: str, name: str, created_at: i64, last_used_at: Option<i64>,
+}
+
+priv fn caller_id() -> str needs { stinger.http.Current } fails { http.Answered } {
+    match stinger.http.Current.caller() { .Some(c) => c.id, .None => fail stinger.http.problem(401, "unauthenticated", "This needs a signed-in caller.") }
+}
+
+priv fn passkeys_of(account: str) -> Vec<Row> needs { sql.Db, stinger.http.Current } fails { http.Answered } {
+    stinger.http.db(try sql"SELECT * FROM passkeys_credentials WHERE account_id = $account ORDER BY created_at DESC, id DESC".query_as<Row>())?
+}
+
+priv fn count_of(account: str) -> u64 needs { sql.Db, stinger.http.Current } fails { http.Answered } {
+    stinger.http.db(try sql"SELECT count(*) FROM passkeys_credentials WHERE account_id = $account".scalar<i64>())?.to_u64()
+}
+
+priv fn valid_name(name: str) -> str fails { http.Answered } {
+    let text = name.trim()
+    let length: u64 = 0
+    for _ in text.chars() { length += 1 }
+    if length == 0 { fail stinger.http.invalid([.{ field: "name", message: "must not be empty" }]) }
+    if length > 100 { fail stinger.http.invalid([.{ field: "name", message: "must have at most 100 characters" }]) }
+    text
+}
+
+@derive(Copy)
+priv enum Deletion { Deleted, Missing, Last }
+
+@derive(sql.Row)
+priv struct RowId { id: str }
+
+/// Two deletions at once must not take the last two passkeys. SQLite has one writer at a time, and
+/// PostgreSQL locks the account's rows, so the second one counts again after the first is done.
+priv fn delete_unless_last(account: str, id: str) -> Deletion needs { sql.Db } fails { sql.Error } {
+    let lock = sql.unsafe_raw(if sql.Db.dialect() is .Postgres { "FOR UPDATE" } else { "" })
+    sql.tx_write(|mut tx: sql.Tx| -> Deletion {
+        let rows = tx.query_as<RowId>(sql"SELECT id FROM passkeys_credentials WHERE account_id = $account ORDER BY id $lock")?
+        if !rows.any({ r => r.id == id }) { Deletion.Missing }
+        else if rows.len() == 1 { Deletion.Last }
+        else {
+            let _ = tx.exec(sql"DELETE FROM passkeys_credentials WHERE id = $id")?
+            Deletion.Deleted
+        }
+    })?
+}
+
+priv fn shown(row: Row, total: u64) -> Passkey {
+    let (kind, label) = described(row)
+    Passkey {
+        id: row.id.clone(), name: row.name.clone(), kind, label, backed_up: row.backed_up, can_delete: total > 1,
+        created_at: as_text(row.created_at), last_used_at: match row.last_used_at { .Some(at) => .Some(as_text(at)), .None => .None },
+    }
+}
+
+/// A transport that plugs or taps means a key of its own. Of the rest, those that may be copied are
+/// synced by a password manager and the others stay on the device that made them.
+priv fn described(row: Row) -> (Kind, str) {
+    let transports = row.transports.split(",")
+    let ways = [name.clone() for (transport, name) in [("usb", "USB"), ("nfc", "NFC"), ("ble", "Bluetooth")] if transports.contains(transport)]
+    if !ways.is_empty() && !transports.contains("internal") { return (.SecurityKey, "Security key (${std.text.join(ways, ", ")})") }
+    if row.backup_eligible { (.Synced, "Synced passkey") } else { (.Device, "Device-bound passkey") }
+}
+
+priv fn as_text(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }

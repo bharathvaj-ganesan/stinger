@@ -1,0 +1,168 @@
+/// OpenAI's Responses API.
+/// What it wants to see of earlier turns is adapted from pi-ai by Earendil Inc. (MIT).
+namespace stinger.ai
+
+priv fn responses_body(ask: Ask, req: Request) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [
+        ("model", text(ask.route.id)), ("stream", yes()), ("store", .Bool { value: false }), ("input", responses_input(ask, req)),
+    ]
+    if req.system != "" { out.push(("instructions", text(req.system))) }
+    if req.tools.len() > 0 {
+        out.push(("tools", list_of([object_of([
+            ("type", text("function")), ("name", text(tool.name)), ("description", text(tool.description)),
+            ("parameters", tool.schema.clone()), ("strict", .Bool { value: false }),
+        ]) for tool in req.tools])))
+        out.push(("tool_choice", match req.choice {
+            .Auto => text("auto"),
+            .None => text("none"),
+            .Required => text("required"),
+            .Named { name } => object_of([("type", text("function")), ("name", text(name))]),
+        }))
+    }
+    if req.max_tokens is .Some(n) { out.push(("max_output_tokens", number(n))) }
+    if req.temperature is .Some(t) && ask.facts.temperature { out.push(("temperature", std.json.Value.from_f64(t))) }
+    if req.cache_key != "" && !(req.cache is .Off) {
+        out.push(("prompt_cache_key", text(req.cache_key)))
+        if req.cache is .Long { out.push(("prompt_cache_retention", text("24h"))) }
+    }
+    if ask.facts.reasoning {
+        // Nothing is stored there, so the thoughts come back to us to be sent again.
+        out.push(("include", list_of([text("reasoning.encrypted_content")])))
+        if req.effort is .Some(wanted) && fit_effort(ask.facts, wanted) is .Some(effort) {
+            out.push(("reasoning", object_of([("effort", text(word_of(effort))), ("summary", text("auto"))])))
+        }
+    }
+    object_of(out)
+}
+
+priv fn responses_input(ask: Ask, req: Request) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for message in req.messages {
+        match message {
+            .User { parts } => out.push(object_of([("role", text("user")), ("content", list_of(responses_parts(parts)))])),
+            .Assistant { blocks, api, model } => responses_answer(blocks, ask.wrote(api, model) && !ask.no_thoughts, mut out),
+            .Tools { results } => for r in results {
+                let words = text_of(r.parts)
+                let output = if has_files(r.parts) { list_of(responses_parts(r.parts)) } else { text(if words == "" { NO_OUTPUT } else { words }) }
+                out.push(object_of([("type", text("function_call_output")), ("call_id", text(safe_id(r.call_id))), ("output", output)]))
+            },
+        }
+    }
+    list_of(out)
+}
+
+priv fn responses_parts(parts: Vec<Part>) -> Vec<std.json.Value> {
+    [match part {
+        .Text { text: words } => object_of([("type", text("input_text")), ("text", text(words))]),
+        .File { media_type, data } => if is_image(media_type) {
+            object_of([("type", text("input_image")), ("detail", text("auto")), ("image_url", data_url(media_type, data))])
+        } else {
+            object_of([("type", text("input_file")), ("filename", text("document.pdf")), ("file_data", data_url(media_type, data))])
+        },
+    } for part in parts]
+}
+
+/// A thought has to be followed by what came after it, under the names it had.
+priv fn responses_answer(blocks: Vec<Block>, same: bool, mut out: Vec<std.json.Value>) {
+    for block in blocks {
+        match block {
+            .Thinking { signature, .. } => if same && signature != "" { out.push(arguments_of(signature)) },
+            .Text { text: words, signature } => if words != "" {
+                if !same || signature == "" { out.push(object_of([("role", text("assistant")), ("content", text(words))])); continue }
+                let names = signature.split("|")
+                let fields: Vec<(str, std.json.Value)> = [
+                    ("type", text("message")), ("role", text("assistant")), ("id", text(names[0])), ("status", text("completed")),
+                    ("content", list_of([object_of([("type", text("output_text")), ("text", text(words)), ("annotations", list_of([]))])])),
+                ]
+                if names.len() == 2 { fields.push(("phase", text(names[1]))) }
+                out.push(object_of(fields))
+            },
+            .Call { call } => {
+                let fields: Vec<(str, std.json.Value)> = [
+                    ("type", text("function_call")), ("call_id", text(safe_id(call.id))), ("name", text(call.name)),
+                    ("arguments", text(arguments_of(call.arguments).encode())), ("status", text("completed")),
+                ]
+                if same && call.signature != "" { fields.push(("id", text(call.signature))) }
+                out.push(object_of(fields))
+            },
+        }
+    }
+}
+
+priv fn take_responses(mut d: Draft, v: std.json.Value) fails { Miss } {
+    let slot = count_at(v, "output_index")
+    match str_at(v, "type") {
+        "response.created" => if v.get_view("response") is .Some(r) { d.id = str_at(r, "id"); d.answered_by = str_at(r, "model") },
+        "response.output_item.added" => if v.get_view("item") is .Some(item) { let _ = open_item(mut d, slot, item)? },
+        "response.output_text.delta" => if d.at(.Text, slot) is .Some(i) { d.grow(i, str_at(v, "delta")) },
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => if d.at(.Thinking, slot) is .Some(i) { d.grow(i, str_at(v, "delta")) },
+        "response.reasoning_summary_part.done" => if d.at(.Thinking, slot) is .Some(i) { d.grow(i, "\n\n") },
+        "response.refusal.delta" => d.refused = .Some("${d.refused ?? ""}${str_at(v, "delta")}"),
+        "response.function_call_arguments.delta" => if d.at(.Call, slot) is .Some(i) { d.grow(i, str_at(v, "delta")) },
+        "response.output_item.done" => if v.get_view("item") is .Some(item) { close_item(mut d, slot, item)? },
+        "response.completed" | "response.incomplete" => {
+            d.ended = true
+            d.stop = .Some(.End)
+            let .Some(r) = v.get_view("response") else { return }
+            if r.get_view("usage") is .Some(u) { d.usage = responses_usage(u) }
+            if r.get_view("incomplete_details") is .Some(details) {
+                match str_at(details, "reason") {
+                    "" => (),
+                    "max_output_tokens" => d.stop = .Some(.Length),
+                    "content_filter" => d.refused = .Some("The provider's filter stopped the answer."),
+                    other => fail miss(.InvalidOutput, "The model stopped with $other."),
+                }
+            }
+        },
+        "response.failed" => fail if v.get_view("response") is .Some(r) { miss_of_event(r) } else { miss_of_event(v) },
+        "error" => fail miss_of_event(v),
+        _ => (),
+    }
+}
+
+priv fn open_item(mut d: Draft, slot: u64, item: std.json.Value) -> Option<u64> fails { Miss } {
+    match str_at(item, "type") {
+        "message" => .Some(d.open(Piece { kind: .Text, slot })?),
+        "reasoning" => .Some(d.open(Piece { kind: .Thinking, slot })?),
+        "function_call" => .Some(d.open(Piece { kind: .Call, slot, id: str_at(item, "call_id"), name: str_at(item, "name"), signature: str_at(item, "id") })?),
+        _ => .None,
+    }
+}
+
+/// The finished item. It repeats what came in pieces, and some hosts send it alone.
+priv fn close_item(mut d: Draft, slot: u64, item: std.json.Value) fails { Miss } {
+    let kind: PieceKind = match str_at(item, "type") { "message" => .Text, "reasoning" => .Thinking, "function_call" => .Call, _ => return }
+    let found = d.at(kind, slot)
+    if found is .None { found = open_item(mut d, slot, item)? }
+    let .Some(i) = found else { return }
+    match kind {
+        .Text => {
+            if d.pieces[i].text == "" { d.grow(i, joined(item, "content", "text")) }
+            let phase = str_at(item, "phase")
+            d.pieces[i].signature = if phase == "" { str_at(item, "id") } else { "${str_at(item, "id")}|$phase" }
+        },
+        .Thinking => {
+            if d.pieces[i].text == "" { d.grow(i, joined(item, "summary", "text")) }
+            d.pieces[i].signature = item.encode()
+        },
+        .Call => { let whole = str_at(item, "arguments"); if whole != "" { d.pieces[i].text = whole } },
+    }
+    d.close(i)
+}
+
+priv fn joined(item: std.json.Value, list: str, field: str) -> str {
+    let out = ""
+    if item.get_view(list) is .Some(parts) { for i in 0..parts.len() { if parts.at_view(i) is .Some(part) { out.push(str_at(part, field)) } } }
+    out
+}
+
+priv fn responses_usage(u: std.json.Value) -> Usage {
+    let read: u64 = 0
+    let write: u64 = 0
+    if u.get_view("input_tokens_details") is .Some(details) { read = count_at(details, "cached_tokens"); write = count_at(details, "cache_write_tokens") }
+    let reasoning = if u.get_view("output_tokens_details") is .Some(details) { count_at(details, "reasoning_tokens") } else { 0 }
+    Usage {
+        input: count_at(u, "input_tokens").saturating_sub(read).saturating_sub(write),
+        output: count_at(u, "output_tokens"), cache_read: read, cache_write: write, reasoning,
+    }
+}

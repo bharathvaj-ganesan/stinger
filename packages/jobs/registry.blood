@@ -1,0 +1,41 @@
+namespace stinger.jobs
+
+/// The jobs cannot run as they are declared, so the program must not start.
+@derive(Eq, Show)
+pub struct BadJobs { pub reason: str }
+
+/// The jobs of this program after they were checked. Only [[Registered]] provides it, and the worker
+/// and the API ask for it, so neither runs with jobs that cannot work.
+pub service Registry {
+    fn kinds() -> Vec<Kind>
+    fn find(name: str) -> Option<Kind>
+    fn check(name: str, input: str) -> Check
+    fn run(run: Run, input: str) -> Outcome
+}
+
+/// Takes the handlers to its left in `provide`. It fails to open when two jobs share a name, or when
+/// a declared schedule cannot be read or its job does not take the empty input a schedule gives it.
+pub layer Registered: Registry needs { Handlers, Zones } fails { BadJobs } {
+    let all: Vec<Kind> = checked_kinds()?
+    fn kinds() -> Vec<Kind> { all.clone() }
+    fn find(name: str) -> Option<Kind> {
+        for k in all { if k.name == name { return .Some(k.clone()) } }
+        .None
+    }
+    fn check(name: str, input: str) -> Check { Handlers.check(name, input) }
+    fn run(run: Run, input: str) -> Outcome { Handlers.run(run, input) }
+}
+
+priv fn checked_kinds() -> Vec<Kind> needs { Handlers, Zones } fails { BadJobs } {
+    let all = Handlers.kinds()
+    let seen: Set<str> = Set.new()
+    for k in all {
+        if !seen.insert(k.name.clone()) { fail BadJobs { reason: "Two jobs are named \"${k.name}\". Give one of them another name with @stinger.jobs.job(name: \"...\")." } }
+        if k.cron == "" { continue }
+        let _ = next_fire(k.cron, k.time_zone, 0) catch { BadSchedule { reason, .. } => fail BadJobs { reason: "The schedule of the job \"${k.name}\" cannot be used. $reason" } }
+        if Handlers.check(k.name, "{}") is .Invalid { error, .. } {
+            fail BadJobs { reason: "The job \"${k.name}\" has a schedule, which gives it the input {}. Give every field of its input a default. $error" }
+        }
+    }
+    all
+}

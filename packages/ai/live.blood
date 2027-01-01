@@ -1,0 +1,203 @@
+/// One call to a provider: the attempts, the waits between them, and the stream of each.
+/// The repairs of a request and the rules for files are adapted from Groot's `packages/ai` by Ashik
+/// Nesin (MIT).
+namespace stinger.ai
+
+/// The most an answer may weigh on the wire. It keeps a broken provider from filling the memory.
+priv const MAX_ANSWER: u64 = 67_108_864
+/// The most of an error that is read.
+priv const MAX_ERROR: u64 = 65_536
+priv const CHUNK: u64 = 16_384
+
+priv fn ask_live(model: Model, asked: Request, live: bool, on: |Event| -> bool) -> Reply needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let account = model.account
+    let request = asked.clone()
+    let setup = setup_of(model) catch { failure => fail told(failure, account, model.id) }
+    check_files(setup, request) catch { failure => fail told(failure, account, model.id) }
+    let tries = tries_of(request.limits)
+    let mended: u64 = 0
+    loop {
+        // Whether somebody has seen a part of this attempt's answer: then there is no going back.
+        let given = false
+        match move (try stream_once(account, setup, request, tries, |event| { given = live; on(event) })) {
+            .Ok(reply) => return reply,
+            .Err(missed) => {
+                if given { fail told(missed.failure, account, model.id) }
+                if mended < 3 && mend(mut setup, mut request, missed.failure) { mended += 1; continue }
+                wait_after(mut tries, missed) catch { failure => fail told(failure, account, model.id) }
+            },
+        }
+    }
+}
+
+priv fn setup_of(model: Model) -> Ask fails { Failure } {
+    let route = route_of(model)?
+    let host = host_of(route.url)
+    // Chat Completions has no place for a PDF. OpenAI added one, Gemini reads it as an image, and
+    // the app may know of another.
+    let documents = !(route.api is .OpenaiChat) || host == "api.openai.com" || route.id.contains("gemini") || model.pdfs is .Some(true)
+    Ask { route, facts: model.facts(), host, documents }
+}
+
+/// Fails before anything is sent when the model would not read a file: a provider answers a plain
+/// 400, or leaves the file out and lets the model make something up.
+priv fn check_files(setup: Ask, request: Request) fails { Failure } {
+    for message in request.messages {
+        match message {
+            .User { parts } => for part in parts { check_file(setup, part)? },
+            .Tools { results } => for r in results { for part in r.parts { check_file(setup, part)? } },
+            .Assistant { .. } => (),
+        }
+    }
+}
+
+priv fn check_file(setup: Ask, part: Part) fails { Failure } {
+    let .File { media_type, .. } = part else { return }
+    if is_image(media_type) {
+        if !setup.facts.images { fail Failure.new(.Unreadable, "The model does not read images.") }
+    } else if media_type != "application/pdf" {
+        fail Failure.new(.Unreadable, "No model reads $media_type. Send its text.")
+    } else if !setup.facts.pdfs || !setup.documents {
+        fail Failure.new(.Unreadable, "The model does not read PDFs here. Send its text, or its pages as images.")
+    }
+}
+
+/// The attempts of one call.
+@derive(Copy)
+priv struct Tries { limits: Limits, deadline: u64, made: u64 = 0 }
+
+priv fn tries_of(limits: Limits) -> Tries needs { std.sys.Clock } {
+    Tries { limits, deadline: std.sys.Clock.now().saturating_add(limits.timeout_ms.saturating_mul(1_000_000)) }
+}
+
+/// Milliseconds left, at least 1: to `http.Client` a 0 means for ever.
+priv fn left_of(tries: Tries) -> u64 needs { std.sys.Clock } fails { Miss } {
+    if std.tasks.scope_cancelled() { fail miss(.Cancelled, "The task was cancelled.") }
+    let left = tries.deadline.saturating_sub(std.sys.Clock.now())
+    if left == 0 { fail miss(.TimedOut, "The limit is ${tries.limits.timeout_ms} ms.") }
+    std.num.max(left / 1_000_000, 1)
+}
+
+/// Waits before the next attempt, or fails when there is none: for lack of attempts or of time, or
+/// because the same request would fail again.
+priv fn wait_after(mut tries: Tries, missed: Miss) needs { std.sys.Clock, std.sys.Random } fails { Failure } {
+    tries.made += 1
+    if missed.failure.kind is .Network && std.sys.Clock.now() >= tries.deadline { fail Failure { kind: .TimedOut, ..missed.failure.clone() } }
+    if !missed.again || tries.made >= tries.limits.attempts { fail missed.failure.clone() }
+    let wait = match missed.failure.retry_after_ms {
+        .Some(ms) => { if ms > tries.limits.max_retry_after_ms { fail missed.failure.clone() }; ms },
+        // Half a second, doubled up to eight, and up to a quarter less so that callers spread out.
+        .None => { let full = 500u64 << std.num.min(tries.made - 1, 4); full - full * (std.rand.below(251) ?? 0) / 1000 },
+    }
+    let end = std.sys.Clock.now().saturating_add(wait.saturating_mul(1_000_000))
+    if end >= tries.deadline { fail missed.failure.clone() }
+    while std.sys.Clock.now() < end {
+        if std.tasks.scope_cancelled() { fail Failure.new(.Cancelled, "The task was cancelled.") }
+        // In short steps: the clock does not wake up for a cancellation.
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(end - std.sys.Clock.now(), 200_000_000)))
+    }
+}
+
+priv fn timeout_of(tries: Tries) -> http.ClientTimeout needs { std.sys.Clock } fails { Miss } {
+    let left = left_of(tries)?
+    let idle = std.num.min(left, std.num.max(tries.limits.idle_ms, 1))
+    http.ClientTimeout { connect_ms: std.num.min(left, 10_000), headers_ms: idle, idle_ms: idle, total_ms: left }
+}
+
+priv fn stream_once(account: Account, setup: Ask, request: Request, tries: Tries, on: |Event| -> bool) -> Reply needs { http.Client, std.sys.Clock } fails { Miss } {
+    let req = http.ClientRequest.post(setup.route.url).with_json_body(body_of(setup, request).encode()).with_timeout(timeout_of(tries)?)
+    req = signed(move req, account, setup.route.api)?
+    req = req.with_header("Accept", "text/event-stream") ?? fail miss(.Rejected, "")
+    let opened = http.Client.open(req) catch { error => fail miss_of_client(error) }
+    let (status, headers, body) = opened.into_parts()
+    defer http.Client.close_body_quiet(move body)
+    let kind = std.text.ascii_lower_str(headers.get("content-type") ?? "")
+    if status < 200 || status >= 300 || kind.contains("application/json") {
+        let text = read_up_to(mut body, MAX_ERROR)?
+        if status >= 200 && status < 300 { fail miss_of_plain(text) }
+        fail miss_of_status(status, headers, text, std.sys.Clock.wall())
+    }
+    let parser = http.SseParser.new()
+    let draft = Draft { route: setup.route.clone() }
+    let seen: u64 = 0
+    while !draft.ended {
+        let _ = left_of(tries)?
+        let chunk = http.Client.read_body(mut body, CHUNK) catch { error => fail miss_of_client(error) }
+        seen += chunk.data.len()
+        if seen > MAX_ANSWER { fail lasting(.Network, "The answer is too large.") }
+        // Some servers leave out the empty line that ends the last event.
+        if chunk.done { chunk.data.push_bytes("\n\n") }
+        let at: u64 = 0
+        while !draft.ended {
+            let event = parser.step(chunk.data, mut at) catch { _ => fail lasting(.Network, "The stream is not one of events, or an event is too long.") }
+            let .Some(found) = event else { break }
+            draft.take(found)?
+            for news in std.mem.take(mut draft.news) {
+                if !on(news) { draft.stop = .Some(.Cancelled); return draft.finish()? }
+            }
+        }
+        if chunk.done { break }
+    }
+    draft.finish()?
+}
+
+/// A JSON answer where a stream was asked for: an error with a friendly status, or an endpoint that
+/// cannot stream.
+priv fn miss_of_plain(body: [u8]) -> Miss {
+    if (try std.json.Value.parse_bytes(body)) is .Ok(value) && value.get_view("error") is .Some(_) { return miss_of_event(value) }
+    lasting(.Network, "The endpoint did not stream its answer.")
+}
+
+priv fn read_up_to(mut body: http.BodyHandle, max: u64) -> Vec<u8> needs { http.Client } fails { Miss } {
+    let out: Vec<u8> = []
+    while out.len() < max {
+        let chunk = http.Client.read_body(mut body, std.num.min(max - out.len(), CHUNK)) catch { error => fail miss_of_client(error) }
+        out.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    out
+}
+
+/// The JSON of a request that is not streamed, with the same attempts.
+priv fn fetch(account: Account, api: Api, req: http.ClientRequest, limits: Limits, about: str) -> std.json.Value needs { http.Client, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let tries = tries_of(limits)
+    loop {
+        match move (try fetch_once(account, api, req, tries)) {
+            .Ok(value) => return value,
+            .Err(missed) => wait_after(mut tries, missed) catch { failure => fail told(failure, account, about) },
+        }
+    }
+}
+
+priv fn fetch_once(account: Account, api: Api, req: http.ClientRequest, tries: Tries) -> std.json.Value needs { http.Client, std.sys.Clock } fails { Miss } {
+    let ready = signed(req.clone().with_timeout(timeout_of(tries)?).with_max_response_bytes(MAX_ANSWER), account, api)?
+    let res = http.Client.execute(ready) catch { error => fail miss_of_client(error) }
+    if !res.is_ok() { fail miss_of_status(res.status, res.headers, res.bytes(), std.sys.Clock.wall()) }
+    std.json.Value.parse_bytes(res.bytes()) catch { _ => fail lasting(.Network, "The endpoint did not answer with JSON.") }
+}
+
+/// Changes a request that a compatible endpoint refused for something the caller cannot know, and
+/// says whether it did.
+priv fn mend(mut setup: Ask, mut request: Request, failure: Failure) -> bool {
+    if !(setup.route.api is .OpenaiChat) || !(failure.kind is .Rejected) { return false }
+    let words = std.text.ascii_lower_str(failure.reason)
+    if !setup.no_thoughts && words.contains("reasoning") && any_in(words, ["is unsupported", "unknown field", "unknown property", "extra inputs are not permitted"]) {
+        setup.no_thoughts = true
+        return true
+    }
+    // The model called a tool it was not given, and the host refuses its answer.
+    if !words.contains("not in request.tools") { return false }
+    let names = std.text.join([tool.name.clone() for tool in request.tools], ", ")
+    let correction = if names == "" { "No tools are declared. Answer without calling any." } else { "Only these tools exist: $names. Call one of them, or answer without a tool." }
+    let note: Part = .Text { text: "Tool call validation failed. $correction" }
+    let last = request.messages.len()
+    if last > 0 { if request.messages[last - 1] is .User { parts } {
+        let more = parts.clone()
+        more.push(note)
+        request.messages.truncate(last - 1)
+        request.messages.push(.User { parts: more })
+        return true
+    } }
+    request.messages.push(.User { parts: [note] })
+    true
+}

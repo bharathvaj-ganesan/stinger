@@ -1,0 +1,87 @@
+namespace stinger.jobs_trial
+
+@derive(stinger.jobs.Jobs)
+service Trial {
+    /// Writes down who ran it.
+    @stinger.jobs.job(retries: 0)
+    fn mark(run: stinger.jobs.Run) fails { sql.Error }
+    /// Hangs on its first attempt, so that the process can be killed meanwhile.
+    @stinger.jobs.job(retries: 1, retry_delay_seconds: 0, timeout_seconds: 2)
+    fn hang(run: stinger.jobs.Run) fails { sql.Error }
+}
+
+layer Trial.Live: Trial needs { sql.Db, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    fn mark(run: stinger.jobs.Run) fails { sql.Error } {
+        write_down(run)?
+        // Long enough that one process alone cannot take every job.
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    fn hang(run: stinger.jobs.Run) fails { sql.Error } {
+        write_down(run)?
+        if run.attempt == 1 { std.tasks.sleep(std.time.seconds(600)) ?? () }
+    }
+}
+
+fn write_down(run: stinger.jobs.Run) needs { sql.Db, std.sys.Process } fails { sql.Error } {
+    let _ = sql"INSERT INTO trial_runs (job_id, attempt, pid) VALUES (${run.job_id}, ${run.attempt}, ${std.sys.Process.pid().to_i64()})".exec()?
+}
+
+fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "create_jobs", up: stinger.jobs.schema_1() },
+        // No key: a job that ran twice shows up twice.
+        sql.Migration { version: 2, name: "create_trial_runs", up: "CREATE TABLE trial_runs (job_id TEXT NOT NULL, attempt BIGINT NOT NULL, pid BIGINT NOT NULL);" },
+    ]
+}
+
+/// `migrate`, `mark N`, `hang`, `report` or `work PORT`, on `DATABASE_URL`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{ format: .Json }), crypto.Unaudited, tls.Disabled } {
+        let url = std.sys.Env.var("DATABASE_URL") ?? ""
+        try {
+            if url.starts_with("postgres") {
+                let pool = sql.pg.Pool.open_url(url)?
+                defer pool.close()
+                provide { sql.pg.Pooled(pool) } { run(std.os.args())? }
+            } else { provide { sql.sqlite.Open(url, .{ readers: 2 }) } { run(std.os.args())? } }
+            0
+        } catch {
+            stinger.jobs.BadJobs { reason } | stinger.http.BadRoutes { reason } => { std.sys.Stdio.eprintln(reason); 1 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 1 },
+            _ => { std.sys.Stdio.eprintln("the database failed"); 1 },
+        }
+    }
+}
+
+@derive(http.Api)
+service Api {
+    @http.mount(path: "/jobs")
+    fn jobs(mut r: http.At<stinger.jobs.Admin.Http.Routes>) -> http.Response
+}
+layer Api.Live: Api needs { stinger.jobs.Admin } {
+    fn jobs(mut r: http.At<stinger.jobs.Admin.Http.Routes>) -> http.Response { stinger.jobs.Admin.Http.handle(mut r) }
+}
+
+fn run(args: Vec<str>) needs { std.sys.Host, std.Log, std.tasks.Tasks, sql.Db }
+    fails { sql.Error, std.sys.IoError, stinger.jobs.BadJobs, stinger.http.BadRoutes } {
+    let what = if args.is_empty() { "" } else { args[0].clone() }
+    let n = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+    if what == "migrate" { let _ = sql.migrate(migrations())?; return }
+    if what == "mark" { provide { stinger.jobs.NoWake } { for _ in 0..n { let _ = Trial.Jobs.mark(.{})? } }; return }
+    if what == "hang" { provide { stinger.jobs.NoWake } { std.sys.Stdio.write_out("${Trial.Jobs.hang(.{})?}\n")? }; return }
+    if what == "report" {
+        let runs = sql.scalar<i64>("SELECT count(*) FROM trial_runs", [])?
+        let jobs = sql.scalar<i64>("SELECT count(DISTINCT job_id) FROM trial_runs", [])?
+        let pids = sql.scalar<i64>("SELECT count(DISTINCT pid) FROM trial_runs", [])?
+        std.sys.Stdio.write_out("runs=$runs jobs=$jobs processes=$pids\n")?
+        return
+    }
+    let callers: Vec<(std.Redacted<str>, stinger.http.Caller)> = [(std.Redacted.new("trial"), stinger.http.Caller { id: "trial", admin: true })]
+    provide {
+        stinger.jobs.LocalWake, stinger.jobs.SystemZones, stinger.jobs.NoHandlers, Trial.Live, Trial.Jobs.Handlers, stinger.jobs.Registered,
+        stinger.http.Current.Live, stinger.http.Auth.Tokens(callers), stinger.jobs.Admin.Sql, Api.Live, Api.Http.App,
+        stinger.http.Stack(stinger.jobs.admin_rules("/jobs"), .{}),
+    } {
+        stinger.jobs.with_worker(.{ poll_ms: 200 }) { stinger.http.serve(n.to_u16())? }?
+    }
+}

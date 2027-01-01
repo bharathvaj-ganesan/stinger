@@ -1,0 +1,100 @@
+/// Declaring jobs, and checking them when a program starts.
+namespace stinger.jobs
+
+@derive(Jobs)
+service Extra {
+    @job(retries: 0)
+    fn double(n: u64) -> u64
+    fn upload(run: Run) -> str fails { std.sys.IoError, sql.Error }
+}
+layer Extra.Live: Extra {
+    fn double(n: u64) -> u64 { n * 2 }
+    fn upload(_run: Run) -> str fails { std.sys.IoError, sql.Error } { fail std.sys.io(.NotFound, "/tmp/x") }
+}
+
+fn told(name: str, input: str) -> Outcome needs { Registry } { Registry.run(Run { job_id: "1", name: name.clone(), attempt: 1 }, input) }
+
+test "a service declares its jobs with their settings" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory } { provide { AllWork } {
+        let kinds = Registry.kinds()
+        assert kinds.len() == 3
+        assert kinds[0] == Kind { name: "send", retries: 2, retry_delay_seconds: 10, timeout_seconds: 30 }
+        assert kinds[1] == Kind { name: "work.sweep", retries: 0, priority: -5, delay_seconds: 60 }
+        assert kinds[2] == Kind { name: "nightly", cron: "0 3 * * *", time_zone: "Asia/Kolkata" }
+        assert Work.Jobs.send_kind() == kinds[0]
+    } }
+}
+
+test "jobs of several services run by name, with typed input, output and errors" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory } {
+        provide { SystemZones, Bench.Live, NoHandlers, Work.Live, Work.Jobs.Handlers, Extra.Live, Extra.Jobs.Handlers, Registered } {
+            assert told("double", "21") == .Done { output: "42" }
+            assert told("double", "\"21\"") is .Invalid { error } && error == "Invalid input for job \"double\". input: expected u64, found Str."
+            assert told("work.sweep", "{}") == .Done { output: "null" }
+            assert told("nightly", "{\"keep\":3}") == .Done { output: "\"nightly\"" }
+            assert told("send", "{\"to\":\"full\"}") == .Failed { error: "Trouble.Full" }
+            assert told("send", "{\"to\":\"oops\"}") == .Failed { error: "Oops { code: 7 }" }
+            assert told("upload", "{}") is .Failed { error } && error.contains("/tmp/x")
+            assert told("sweep", "{}") == .Unknown
+            assert Registry.check("send", "{}") is .Invalid { field, .. } && field == "to"
+            assert Registry.check("send", "{\"to\":\"a\"}") == .Fits
+            assert Registry.check("work.sweep", "[]") == .Fits
+            assert Registry.check("sweep", "{}") == .Unknown
+        }
+    }
+}
+
+layer Twice: Handlers needs { Handlers } {
+    fn kinds() -> Vec<Kind> { stinger.jobs.internal.add(Handlers.kinds(), Kind { name: "double" }) }
+    ..
+}
+layer Only(kind: Kind): Handlers needs { Handlers } {
+    fn kinds() -> Vec<Kind> { [kind.clone()] }
+    ..
+}
+
+fn complaint_about(kind: Kind) -> str needs { Handlers, std.sys.Fs } {
+    try { provide { SystemZones, Only(kind), Registered } { "opened ${Registry.kinds().len()}" } } catch { BadJobs { reason } => reason }
+}
+
+test "a program with jobs that cannot work does not start" {
+    provide { std.sys.Host, NoHandlers, Extra.Live, Extra.Jobs.Handlers } {
+        let twice = try { provide { SystemZones, Twice, Registered } { "opened" } } catch { BadJobs { reason } => reason }
+        assert twice.starts_with("Two jobs are named \"double\".")
+        assert complaint_about(Kind { name: "upload", cron: "@daily" }) == "opened 1"
+        assert complaint_about(Kind { name: "upload", cron: "0 25 * * *" }).contains("\"0 25 * * *\" is not a cron expression: OutOfRange in Hour.")
+        assert complaint_about(Kind { name: "upload", cron: "@daily", time_zone: "Mars/Base" }).contains("There is no time zone \"Mars/Base\"")
+        assert complaint_about(Kind { name: "upload", cron: "@daily", time_zone: "../../etc/passwd" }).contains("There is no time zone")
+        assert complaint_about(Kind { name: "double", cron: "@daily" }).contains("Give every field of its input a default.")
+    }
+}
+
+/// The fires after a time, as UTC text.
+fn fires(cron: str, zone: str, after: str, n: u64) -> Vec<str> needs { Zones } fails { BadSchedule, std.Malformed } {
+    let at = std.time.parse_rfc3339(after)?.ns / 1_000_000
+    let out: Vec<str> = []
+    for _ in 0..n {
+        let .Some(next) = next_fire(cron, zone, at)? else { break }
+        out.push(text_of(next).replace(":00Z", ""))
+        at = next
+    }
+    out
+}
+
+test "schedules follow the clock on the wall" {
+    provide { std.sys.Host, SystemZones } {
+        // Berlin is set forward from 02:00 to 03:00 on 29 March 2026, and back from 03:00 to 02:00 on 25 October.
+        assert fires("0 9 * * *", "Europe/Berlin", "2026-03-27T12:00:00Z", 3)? == ["2026-03-28T08:00", "2026-03-29T07:00", "2026-03-30T07:00"]
+        // 02:30 does not exist on the 29th, so the job runs at the change.
+        assert fires("30 2 * * *", "Europe/Berlin", "2026-03-27T12:00:00Z", 3)? == ["2026-03-28T01:30", "2026-03-29T01:00", "2026-03-30T00:30"]
+        // 02:30 happens twice on the 25th, and the job runs once.
+        assert fires("30 2 * * *", "Europe/Berlin", "2026-10-24T12:00:00Z", 2)? == ["2026-10-25T00:30", "2026-10-26T01:30"]
+        // A job for every half hour does not pause for an hour.
+        for cron in ["*/30 * * * *", "*/30\t*\t* * *"] {
+            assert fires(cron, "Europe/Berlin", "2026-10-25T00:00:00Z", 4)? == ["2026-10-25T00:30", "2026-10-25T01:00", "2026-10-25T01:30", "2026-10-25T02:00"]
+        }
+        assert fires("@hourly", "Europe/Berlin", "2026-10-24T23:59:00Z", 3)? == ["2026-10-25T00:00", "2026-10-25T01:00", "2026-10-25T02:00"]
+        assert fires("0 3 * * *", "Asia/Kolkata", "2026-01-01T00:00:00Z", 1)? == ["2026-01-01T21:30"]
+        assert fires("0 0 29 2 *", "UTC", "2026-01-01T00:00:00Z", 1)? == ["2028-02-29T00:00"]
+    }
+}

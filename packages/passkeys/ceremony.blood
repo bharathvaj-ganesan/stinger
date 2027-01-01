@@ -1,0 +1,177 @@
+/// The two ceremonies of WebAuthn Level 3 as a relying party checks them, sections 7.1 and 7.2.
+/// Nothing here reads a clock, a database or the network, and every answer is taken for hostile.
+namespace stinger.passkeys
+
+// Far above what authenticators send.
+priv const MAX_CLIENT_DATA: u64 = 4096
+priv const MAX_ATTESTATION: u64 = 16_384
+priv const MAX_AUTHENTICATOR_DATA: u64 = 4096
+priv const MAX_SIGNATURE: u64 = 1024
+priv const MAX_USER_HANDLE: u64 = 64
+
+/// `RegistrationResponseJSON` of the standard. Binary fields are base64url, and what a browser adds
+/// is skipped.
+@derive(std.Json)
+pub struct RegistrationResponse {
+    pub id: str,
+    @std.Json(rename: "rawId") pub raw_id: str,
+    @std.Json(rename: "type") pub kind: str,
+    @std.Json(rename: "authenticatorAttachment") pub attachment: Option<str> = .None,
+    pub response: RegistrationResponse.Parts,
+}
+
+@derive(std.Json)
+pub struct RegistrationResponse.Parts {
+    @std.Json(rename: "clientDataJSON") pub client_data: str,
+    @std.Json(rename: "attestationObject") pub attestation: str,
+    pub transports: Vec<str> = [],
+}
+
+/// `AuthenticationResponseJSON` of the standard.
+@derive(std.Json)
+pub struct LoginResponse {
+    pub id: str,
+    @std.Json(rename: "rawId") pub raw_id: str,
+    @std.Json(rename: "type") pub kind: str,
+    pub response: LoginResponse.Parts,
+}
+
+@derive(std.Json)
+pub struct LoginResponse.Parts {
+    @std.Json(rename: "clientDataJSON") pub client_data: str,
+    @std.Json(rename: "authenticatorData") pub authenticator_data: str,
+    pub signature: str,
+    @std.Json(rename: "userHandle") pub user_handle: Option<str> = .None,
+}
+
+/// What an answer must match.
+pub struct Expected {
+    /// As it was sent, in base64url.
+    pub challenge: str,
+    pub origin: str,
+    pub relying_party: str,
+    /// Whether the authenticator must have checked who is there, by a finger or a PIN.
+    pub verified: bool = true,
+}
+
+/// A credential to store.
+@derive(Eq, Show)
+pub struct Registered {
+    /// In base64url, like everywhere outside this file.
+    pub credential_id: str,
+    /// The COSE key in base64url.
+    pub public_key: str,
+    pub counter: u32,
+    /// The credential may be copied to other devices, which makes it a synced passkey.
+    pub backup_eligible: bool,
+    pub backed_up: bool,
+}
+
+/// A stored credential to check a login against.
+pub struct Credential {
+    pub credential_id: str,
+    pub public_key: str,
+    pub counter: u32,
+    pub backup_eligible: bool,
+    /// The user handle the credential was made for, in base64url.
+    pub user_handle: str,
+}
+
+/// What to store after a login.
+@derive(Copy, Eq, Show)
+pub struct Used { pub counter: u32, pub backed_up: bool }
+
+@derive(std.Json)
+priv struct ClientData {
+    @std.Json(rename: "type") kind: str,
+    challenge: str,
+    origin: str,
+    @std.Json(rename: "crossOrigin") cross_origin: Option<bool> = .None,
+    @std.Json(rename: "topOrigin") top_origin: Option<str> = .None,
+}
+
+priv fn ClientData.parse(bytes: [u8]) -> ClientData fails { Fault } {
+    match try std.json.decode_bytes<ClientData>(bytes) { .Ok(data) => data, .Err(_) => fail .Malformed }
+}
+
+/// The challenge that a response says it answers. Nothing about it is checked yet: it only tells
+/// which stored challenge to take.
+pub fn challenge_of(client_data: str) -> str fails { Fault } { ClientData.parse(decoded(client_data, MAX_CLIENT_DATA)?)?.challenge }
+
+/// Checks the answer to a registration.
+pub fn verify_registration(answer: RegistrationResponse, expected: Expected) -> Registered needs { crypto.Crypto } fails { Fault } {
+    let client_data = decoded(answer.response.client_data, MAX_CLIENT_DATA)?
+    let object = decoded(answer.response.attestation, MAX_ATTESTATION)?
+    check_client(ClientData.parse(client_data)?, "webauthn.create", expected)?
+    let attestation = read_attestation(object)?
+    let data = read_authenticator_data(attestation.data)?
+    check_authenticator(data, expected)?
+
+    let .Some(made) = data.credential else { fail .WrongCredential }
+    let id = encoded(made.id)
+    if answer.kind != "public-key" { fail .WrongType }
+    if answer.id != id || answer.raw_id != id { fail .WrongCredential }
+    let key = PublicKey.from_cose(made.public_key)?
+    match attestation.statement {
+        .None => check_key(key)?,
+        .Own { algorithm, signature } => {
+            if algorithm != key.algorithm() { fail .Attestation }
+            key.verify(signed_bytes(attestation.data, client_data), signature)?
+        },
+    }
+    Registered {
+        credential_id: id, public_key: encoded(made.public_key), counter: data.counter,
+        backup_eligible: has_flag(data, BACKUP_ELIGIBLE), backed_up: has_flag(data, BACKED_UP),
+    }
+}
+
+/// Checks the answer to a login that did not say who is signing in, so the user handle is required.
+pub fn verify_login(answer: LoginResponse, expected: Expected, credential: Credential) -> Used needs { crypto.Crypto } fails { Fault } {
+    let client_data = decoded(answer.response.client_data, MAX_CLIENT_DATA)?
+    let raw_data = decoded(answer.response.authenticator_data, MAX_AUTHENTICATOR_DATA)?
+    let signature = decoded(answer.response.signature, MAX_SIGNATURE)?
+    if answer.kind != "public-key" { fail .WrongType }
+    if answer.id != credential.credential_id || answer.raw_id != answer.id { fail .WrongCredential }
+    if answer.response.user_handle != .Some(credential.user_handle.clone()) { fail .WrongUser }
+    check_client(ClientData.parse(client_data)?, "webauthn.get", expected)?
+    let data = read_authenticator_data(raw_data)?
+    check_authenticator(data, expected)?
+    if has_flag(data, BACKUP_ELIGIBLE) != credential.backup_eligible { fail .BackupFlags }
+
+    let key = PublicKey.from_cose(decoded(credential.public_key, MAX_ATTESTATION)?)?
+    key.verify(signed_bytes(raw_data, client_data), signature)?
+    // An authenticator without a counter always says 0.
+    if (data.counter != 0 || credential.counter != 0) && data.counter <= credential.counter { fail .Counter }
+    Used { counter: data.counter, backed_up: has_flag(data, BACKED_UP) }
+}
+
+priv fn check_client(data: ClientData, kind: str, expected: Expected) fails { Fault } {
+    if data.kind != kind { fail .WrongType }
+    if expected.challenge == "" || data.challenge != expected.challenge { fail .WrongChallenge }
+    if data.origin != expected.origin { fail .WrongOrigin }
+    if data.cross_origin == .Some(true) || data.top_origin.is_some() { fail .CrossOrigin }
+}
+
+priv fn check_authenticator(data: AuthenticatorData, expected: Expected) fails { Fault } {
+    if data.relying_party_hash.view_of() != std.crypto.sha256(expected.relying_party) { fail .WrongRelyingParty }
+    if !has_flag(data, USER_PRESENT) { fail .NotPresent }
+    if expected.verified && !has_flag(data, USER_VERIFIED) { fail .NotVerified }
+    if has_flag(data, BACKED_UP) && !has_flag(data, BACKUP_ELIGIBLE) { fail .BackupFlags }
+}
+
+/// What an authenticator signs.
+priv fn signed_bytes(authenticator_data: [u8], client_data: [u8]) -> Vec<u8> {
+    let out = authenticator_data.to_vec()
+    out.push_bytes(std.crypto.sha256(client_data))
+    out
+}
+
+/// Bytes from base64url without padding. Only one spelling of them is taken.
+priv fn decoded(text: str, most: u64) -> Vec<u8> fails { Fault } {
+    if text.len() > most / 3 * 4 + 4 { fail .Malformed }
+    let bytes = match try std.enc.base64_decode_vec_with(text, .UrlNoPad, .Strict) { .Ok(bytes) => bytes, .Err(_) => fail .Malformed }
+    if bytes.len() > most { fail .Malformed }
+    bytes
+}
+
+priv fn encoded(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
