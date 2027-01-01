@@ -1,0 +1,299 @@
+/// The storage API. An app mounts it, for example at `/storage`.
+///
+/// All files are in one space: whoever is signed in can read, replace and delete every one of them,
+/// as in Groot. An app whose users must not see each other's files needs routes of its own that put
+/// each user below a folder.
+namespace stinger.files
+
+pub const MAX_UPLOAD_BYTES: u64 = 104_857_600
+pub const MAX_UPLOAD_FILES: u64 = 50
+
+@derive(std.Json, Eq, Show)
+pub struct FileInfo {
+    pub path: str,
+    pub name: str,
+    pub size: u64,
+    pub content_type: str,
+    pub modified: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FolderInfo { pub path: str, pub name: str }
+
+/// One level of folders and files, each by name. With more than fits, `cursor` asks for the rest.
+@derive(std.Json, Eq, Show)
+pub struct Listing { pub folder: str, pub folders: Vec<FolderInfo>, pub files: Vec<FileInfo>, pub cursor: Option<str> = .None }
+
+@derive(std.Json, Eq, Show)
+pub struct FailedUpload { pub path: str, pub message: str }
+
+/// One file that could not be stored does not stop the others.
+@derive(std.Json, Eq, Show)
+pub struct Uploaded { pub files: Vec<FileInfo>, pub failed: Vec<FailedUpload> }
+
+@derive(std.Json, Eq, Show)
+pub struct Paths { pub paths: Vec<str> }
+
+@derive(std.Json, Eq, Show)
+pub struct Rename { pub r#from: str, pub to: str }
+
+@derive(std.Json, Eq, Show)
+pub struct NewFolder { pub path: str }
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Deleted { pub count: u64 }
+
+@derive(http.Api, stinger.http.Declared)
+pub service Api {
+    /// What is directly in `folder`, or in the root.
+    @http.get(path: "/files") @stinger.http.session
+    @http.query_params(folder, cursor, limit)
+    fn list(folder: Option<str>, cursor: Option<str>, limit: Option<u64>) -> Listing fails { http.Answered }
+
+    /// A form with up to 50 files named `file`, and `folder`, where they go. Replaces files of the same name.
+    @http.post(path: "/files/upload", max_body: 104_857_600) @stinger.http.session
+    @http.headers(content_type: "Content-Type")
+    @http.raw_body(form)
+    fn upload(content_type: str, form: [u8]) -> Uploaded fails { http.Answered }
+
+    /// The bytes of a file. `inline` lets a browser show pictures, sound, film and plain text itself.
+    @http.get(path: "/files/download") @stinger.http.session
+    @http.query_params(path, inline)
+    @http.request(req)
+    fn download(path: str, inline: Option<bool>, req: http.Request) -> http.Response fails { http.Answered }
+
+    /// Paths that do not exist are ignored.
+    @http.delete(path: "/files", status: 204) @stinger.http.session
+    @http.body(files)
+    fn delete(files: Paths) fails { http.Answered }
+
+    /// Replaces a file that is already at `to`.
+    @http.put(path: "/files/rename") @stinger.http.session
+    @http.body(rename)
+    fn rename(rename: Rename) -> FileInfo fails { http.Answered }
+
+    @http.post(path: "/folders", status: 201) @stinger.http.session
+    @http.body(folder)
+    fn create_folder(folder: NewFolder) -> FolderInfo fails { http.Answered }
+
+    /// A ZIP archive of a folder, or of everything.
+    @http.get(path: "/folders/download") @stinger.http.session
+    @http.query_params(path)
+    @http.request(req)
+    fn download_folder(path: Option<str>, req: http.Request) -> http.Response fails { http.Answered }
+
+    /// Deletes everything in the folder.
+    @http.delete(path: "/folders") @stinger.http.session
+    @http.query_params(path)
+    fn delete_folder(path: str) -> Deleted fails { http.Answered }
+}
+
+pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
+    fn list(folder: Option<str>, cursor: Option<str>, limit: Option<u64>) -> Listing fails { http.Answered } {
+        let most = limit ?? MAX_PAGE
+        if most == 0 || most > MAX_PAGE { fail bad_field("limit", "must be from 1 to $MAX_PAGE") }
+        let prefix = folder_at("folder", folder ?? "")?
+        let page = stored(try Files.list(.{ prefix: prefix.clone(), by_folder: true, cursor: (cursor ?? "").clone(), limit: most }))?
+        Listing {
+            folder: prefix,
+            folders: [folder_info(f) for f in page.folders],
+            files: [file_info(o) for o in page.objects if o.key.name() != FOLDER_MARK],
+            cursor: page.cursor,
+        }
+    }
+
+    fn upload(content_type: str, form: [u8]) -> Uploaded fails { http.Answered } {
+        let parts = parse_form(content_type, form) catch { e => fail stinger.http.problem(400, "bad_form", "The form ${e.reason}.") }
+        let folder = ""
+        for part in parts {
+            if part.name == "folder" {
+                let text = std.bytes.to_str(form[part.r#from..part.to]) catch { _ => fail bad_field("folder", "must be UTF-8") }
+                folder = folder_at("folder", text)?
+            }
+        }
+        // Every name is checked before the first file is stored.
+        let files: Vec<(Key, Part)> = []
+        for part in parts {
+            if part.name != "file" { continue }
+            let name = part.file_name ?? ""
+            if name == "" { fail bad_field("file", "must have a file name") }
+            if name.contains("/") { fail bad_field("file", "must not have a slash in its name") }
+            files.push((key_at("file", "$folder$name")?, part.clone()))
+        }
+        if files.is_empty() { fail bad_field("file", "must have at least one file") }
+        if files.len() > MAX_UPLOAD_FILES { fail bad_field("file", "must have at most $MAX_UPLOAD_FILES files") }
+
+        let done = Uploaded { files: [], failed: [] }
+        for (key, part) in files {
+            match try Files.put(key, form[part.r#from..part.to], part.content_type) {
+                .Ok(object) => done.files.push(file_info(object)),
+                .Err(e) => {
+                    stinger.http.Current.explain("$e")
+                    done.failed.push(FailedUpload { path: key.text.clone(), message: if e is .TooLong { "The name is too long." } else { "The file could not be stored." } })
+                },
+            }
+        }
+        done
+    }
+
+    fn download(path: str, inline: Option<bool>, req: http.Request) -> http.Response fails { http.Answered } {
+        let .Some(object) = stored(try Files.head(key_at("path", path)?))? else { fail stinger.http.problem(404, "not_found", "There is no such file.") }
+        let etag = "\"${object.version}\""
+        // `If-None-Match` and the like.
+        let wire = http.WireRequest { head: req.head, body: req.body_span, trailers: req.trailers }
+        let res = http.Response { status: 200, content_type: "", headers: "", body: .Empty }
+            .with_header("ETag", etag).with_header("Last-Modified", http.format_date(object.modified))
+            // A browser may keep it, but asks each time whether it may still show it.
+            .with_header("Cache-Control", "private, no-cache")
+        match http.check_conditions(wire, req.rx.view_of(), .Some(object.modified), .Some(etag.clone())) {
+            .Proceed => (),
+            .NotModified => return http.Response { status: 304, ..res },
+            .PreconditionFailed => fail stinger.http.problem(412, "precondition_failed", "The file has changed."),
+        }
+        let shown = is_harmless(object.content_type)
+        res.content_type = if shown { with_charset(object.content_type) } else { DEFAULT_TYPE }
+        res = protect(move res, if shown && inline == .Some(true) { "inline" } else { "attachment" }, object.key.name()).with_header("Accept-Ranges", "bytes")
+        if req.method() is .Head { return http.Response { body: .SizedEmpty(object.size), ..res } }
+
+        let (start, end) = (0u64, object.size)
+        let condition = req.header("If-Range")
+        if condition is .None || http.if_range_matches(condition ?? "", .None, .Some(etag)) {
+            match http.parse_byte_range(req.header("Range") ?? "", object.size) {
+                .Satisfied(range) => {
+                    start = range.start
+                    end = range.end
+                    res.status = 206
+                    res = res.with_header("Content-Range", "bytes $start-${end - 1}/${object.size}")
+                },
+                .Unsatisfiable => {
+                    let refused = stinger.http.problem(416, "range_not_satisfiable", "")
+                    refused.answer = refused.answer.with_header("Content-Range", "bytes */${object.size}")
+                    fail refused
+                },
+                .None | .Ignore => (),
+            }
+        }
+        Sender.send(res, .File { object, r#from: start, to: end })?
+    }
+
+    fn delete(files: Paths) fails { http.Answered } {
+        if files.paths.is_empty() || files.paths.len() > MAX_PAGE { fail bad_field("paths", "must have from 1 to $MAX_PAGE paths") }
+        let keys: Vec<Key> = []
+        for path in files.paths { keys.push(key_at("paths", path)?) }
+        stored(try Files.delete(keys))?
+    }
+
+    fn rename(rename: Rename) -> FileInfo fails { http.Answered } {
+        let to = key_at("to", rename.to)?
+        stored(try Files.rename(key_at("from", rename.r#from)?, to))?
+        let .Some(object) = stored(try Files.head(to))? else { fail answer(.Changed) }
+        file_info(object)
+    }
+
+    fn create_folder(folder: NewFolder) -> FolderInfo fails { http.Answered } {
+        let prefix = named_folder(folder.path)?
+        let _ = stored(try Files.put(key_at("path", "$prefix$FOLDER_MARK")?, "", "text/plain"))?
+        folder_info(prefix)
+    }
+
+    fn download_folder(path: Option<str>, req: http.Request) -> http.Response fails { http.Answered } {
+        let prefix = folder_at("path", path ?? "")?
+        let objects: Vec<Object> = []
+        let cursor: Option<str> = .Some("")
+        while cursor is .Some(after) {
+            let page = stored(try Files.list(.{ prefix: prefix.clone(), cursor: after.clone() }))?
+            cursor = page.cursor
+            objects.append_move(page.objects)
+            if objects.len() > MAX_MEMBERS + MAX_PAGE { break }
+        }
+        if objects.is_empty() { fail stinger.http.problem(404, "not_found", "There is no such folder, or nothing in it.") }
+        // Names start with the folder itself, so that unpacking makes one folder.
+        let strip = if prefix == "" { 0 } else { folder_end(prefix[..prefix.len() - 1].clone()) }
+        let name = if prefix == "" { "files" } else { prefix[strip..prefix.len() - 1].clone() }
+        let res = protect(http.Response { status: 200, content_type: "application/zip", headers: "", body: .Empty }, "attachment", "$name.zip")
+        if req.method() is .Head { return res }
+        Sender.send(res, .Folder { objects, strip })?
+    }
+
+    fn delete_folder(path: str) -> Deleted fails { http.Answered } {
+        let prefix = named_folder(path)?
+        let count = 0u64
+        let cursor: Option<str> = .Some("")
+        while cursor is .Some(after) {
+            let page = stored(try Files.list(.{ prefix: prefix.clone(), cursor: after.clone() }))?
+            stored(try Files.delete([o.key.clone() for o in page.objects]))?
+            count += page.objects.len()
+            cursor = page.cursor
+        }
+        Deleted { count }
+    }
+}
+
+// ── Input and errors ────────────────────────────────────────────────────────────────────────────
+
+priv fn bad_field(field: str, message: str) -> http.Answered { stinger.http.invalid([.{ field: field.clone(), message: message.clone() }]) }
+
+priv fn key_at(field: str, text: str) -> Key fails { http.Answered } { Key.parse(text) catch { e => fail bad_field(field, e.reason) } }
+
+priv fn folder_at(field: str, text: str) -> str fails { http.Answered } { folder_prefix(text) catch { e => fail bad_field(field, e.reason) } }
+
+/// A folder other than the root.
+priv fn named_folder(path: str) -> str fails { http.Answered } {
+    let prefix = folder_at("path", path)?
+    if prefix == "" { fail bad_field("path", "must name a folder") }
+    prefix
+}
+
+priv fn stored<T>(move result: Result<T, Fault>) -> T needs { stinger.http.Current } fails { http.Answered } {
+    match move result { .Ok(value) => value, .Err(e) => fail answer(e) }
+}
+
+priv fn file_info(o: Object) -> FileInfo {
+    FileInfo { path: o.key.text.clone(), name: o.key.name(), size: o.size, content_type: o.content_type.clone(), modified: std.time.format_rfc3339(o.modified) }
+}
+
+priv fn folder_info(prefix: str) -> FolderInfo {
+    let path = prefix[..prefix.len() - 1].clone()
+    FolderInfo { path: prefix.clone(), name: path[folder_end(path)..].clone() }
+}
+
+// ── Headers of downloads ────────────────────────────────────────────────────────────────────────
+
+/// Types that a browser shows without running anything in them. Every other file is sent as bytes of
+/// no type, so it cannot be a page, a style sheet or a script of this origin.
+priv const HARMLESS: [str; 17] = [
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "text/plain", "text/csv",
+    "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/webm", "video/mp4", "video/ogg", "video/webm", "video/quicktime",
+]
+
+priv fn is_harmless(content_type: str) -> bool {
+    let kind = content_type[..(try std.text.find(content_type, ";")).ok() ?? content_type.len()].clone().trim().lower()
+    for harmless in HARMLESS { if kind == harmless { return true } }
+    false
+}
+
+/// Without a charset, browsers read text as windows-1252.
+priv fn with_charset(content_type: str) -> str {
+    if content_type.lower().starts_with("text/") && !content_type.contains(";") { "$content_type; charset=utf-8" } else { content_type.clone() }
+}
+
+priv fn protect(move res: http.Response, disposition: str, name: str) -> http.Response {
+    res.with_header("Content-Disposition", "$disposition; ${file_name(name)}")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+}
+
+/// `filename` for old programs, in plain ASCII, and the exact name as RFC 8187 has it.
+priv fn file_name(name: str) -> str {
+    let (plain, exact) = ("", "")
+    for c in name.chars() {
+        let safe = c >= 32 && c < 127 && c != '"' && c != '\\' && c != '%'
+        plain.push(if safe { std.text.from_scalar(c) } else { "_" })
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' { exact.push_byte(b) } else { exact.push("%"); std.enc.push_hex_in(mut exact, [b], 1, .Upper) }
+    }
+    if plain == name { "filename=\"$plain\"" } else { "filename=\"$plain\"; filename*=UTF-8''$exact" }
+}

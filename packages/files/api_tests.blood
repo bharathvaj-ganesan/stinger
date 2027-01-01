@@ -1,0 +1,218 @@
+namespace stinger.files
+
+fn callers() -> Vec<(std.Redacted<str>, stinger.http.Caller)> { [(std.Redacted.new("member"), .{ id: "ada" })] }
+
+fn rules() -> Vec<stinger.http.Rule> { stinger.http.rules("", Api.Http.contract(), Api.access()) }
+
+fn send(method: http.Method, path: str, headers: str = "", body: str = "") -> http.Response needs { http.App } {
+    http.call(method, path, if headers == "" { "Authorization: Bearer member" } else { "Authorization: Bearer member\r\n$headers" }, body)
+}
+
+fn text_of(res: http.Response) -> str { match res.body { .Text(t) => t.clone(), .Bytes(b) => std.text.from_utf8_lossy(b), _ => "" } }
+
+fn code_of(res: http.Response) -> str fails { std.json.Bad } { std.json.decode<stinger.http.Problem>(text_of(res))?.code }
+
+/// A form as browsers send it. Each file is a name, a type and its text.
+fn form(folder: str, files: [(str, str, str)]) -> str {
+    let out = "--XyZ\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\n$folder\r\n"
+    for (name, content_type, text) in files {
+        out.push("--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$name\"\r\nContent-Type: $content_type\r\n\r\n$text\r\n")
+    }
+    out.push("--XyZ--\r\n")
+    out
+}
+
+fn upload(folder: str, files: [(str, str, str)]) -> http.Response needs { http.App } {
+    send(.Post, "/files/upload", "Content-Type: multipart/form-data; boundary=XyZ", form(folder, files))
+}
+
+fn list(query: str = "") -> Listing needs { http.App } fails { std.json.Bad } { std.json.decode<Listing>(text_of(send(.Get, "/files$query")))? }
+
+test "upload, list, download, rename and delete" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+        let res = upload("/docs/", [("b.txt", "text/plain", "Hello"), ("a.csv", "text/csv", "1,2")])
+        assert res.status == 200
+        let done = std.json.decode<Uploaded>(text_of(res))?
+        assert done.failed == []
+        assert [f.path.clone() for f in done.files] == ["docs/b.txt", "docs/a.csv"]
+        assert done.files[0].size == 5
+        assert done.files[0].content_type == "text/plain"
+        assert upload("docs/deep", [("c", "", "c")]).status == 200
+
+        let root = list()?
+        assert root.folders == [FolderInfo { path: "docs/", name: "docs" }]
+        assert root.files == []
+        for folder in ["docs", "/docs/", "docs/"] {
+            let found = list("?folder=$folder")?
+            assert found.folder == "docs/"
+            assert found.folders == [FolderInfo { path: "docs/deep/", name: "deep" }]
+            assert [f.name.clone() for f in found.files] == ["a.csv", "b.txt"]
+        }
+        let first = list("?folder=docs&limit=2")?
+        assert first.files.len() + first.folders.len() == 2
+        assert list("?folder=docs&limit=2&cursor=${first.cursor ?? ""}")?.cursor is .None
+
+        let got = send(.Get, "/files/download?path=docs/b.txt")
+        assert got.status == 200
+        assert text_of(got) == "Hello"
+        assert got.content_type == "text/plain; charset=utf-8"
+        assert got.header("Content-Disposition") == .Some("attachment; filename=\"b.txt\"")
+        assert send(.Get, "/files/download?path=docs/none").status == 404
+
+        let moved = send(.Put, "/files/rename", "", "{\"from\": \"docs/b.txt\", \"to\": \"new/name.txt\"}")
+        assert std.json.decode<FileInfo>(text_of(moved))?.path == "new/name.txt"
+        assert code_of(send(.Put, "/files/rename", "", "{\"from\": \"docs/b.txt\", \"to\": \"x\"}"))? == "not_found"
+        assert text_of(send(.Get, "/files/download?path=new/name.txt")) == "Hello"
+
+        assert send(.Delete, "/files", "", "{\"paths\": [\"new/name.txt\", \"not/there\"]}").status == 204
+        assert list("?folder=new")? == Listing { folder: "new/", folders: [], files: [] }
+
+        let made = send(.Post, "/folders", "", "{\"path\": \"empty/one\"}")
+        assert made.status == 201
+        assert std.json.decode<FolderInfo>(text_of(made))? == FolderInfo { path: "empty/one/", name: "one" }
+        // The folder exists, and the file that keeps it does not show.
+        assert list("?folder=empty")?.folders == [FolderInfo { path: "empty/one/", name: "one" }]
+        assert list("?folder=empty/one")?.files == []
+
+        assert std.json.decode<Deleted>(text_of(send(.Delete, "/folders?path=docs")))? == Deleted { count: 2 }
+        assert std.json.decode<Deleted>(text_of(send(.Delete, "/folders?path=docs")))? == Deleted { count: 0 }
+        assert [f.name.clone() for f in list()?.folders] == ["empty"]
+    }
+}
+
+test "only signed-in callers may use the API" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Nobody, Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+        let _ = Files.put(key("a")?, "secret")?
+        for rule in rules() {
+            assert rule.access is .Session
+            assert send(rule.method, "${rule.path}?path=a").status == 401
+        }
+        assert rules().len() == 8
+        assert Files.head(key("a")?)? is .Some
+    }
+}
+
+test "bad paths and forms are refused before anything is stored" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+        for bad in ["..", "../a", "%2e%2e/a", "a/%2e%2e/b", "a%2f..%2fb", "a%5cb", "a%00b", "a//b", "a%0d%0ab"] {
+            for path in ["/files/download?path=$bad", "/folders/download?path=$bad", "/files?folder=$bad"] { assert code_of(send(.Get, path))? == "validation_failed" }
+            assert code_of(send(.Delete, "/folders?path=$bad"))? == "validation_failed"
+        }
+        for bad in ["", "%2fetc%2fpasswd", "a/"] { assert code_of(send(.Get, "/files/download?path=$bad"))? == "validation_failed" }
+        // Decoded once: this is a name with percent signs.
+        assert send(.Get, "/files/download?path=%252e%252e%252fa").status == 404
+        for body in ["{\"paths\": []}", "{\"paths\": [\"ok\", \"../a\"]}"] { assert send(.Delete, "/files", "", body).status == 422 }
+        for body in ["{\"from\": \"a\", \"to\": \"../a\"}", "{\"from\": \"/a\", \"to\": \"a\"}"] { assert send(.Put, "/files/rename", "", body).status == 422 }
+        for body in ["{\"path\": \"\"}", "{\"path\": \"/\"}", "{\"path\": \"a/../b\"}"] { assert send(.Post, "/folders", "", body).status == 422 }
+        for query in ["?limit=0", "?limit=1001", "?folder=.."] { assert send(.Get, "/files$query").status == 422 }
+
+        for name in ["", ".", "..", "a/b", "../a", "a\\b", "/etc/passwd", "${"x".repeat(256)}"] {
+            assert code_of(upload("", [("good", "text/plain", "x"), (name.clone(), "text/plain", "x")]))? == "validation_failed"
+        }
+        assert code_of(upload("../up", [("good", "text/plain", "x")]))? == "validation_failed"
+        assert code_of(upload("", []))? == "validation_failed"
+        assert code_of(upload("", [("n", "text/plain", "x") for _ in 0..51]))? == "validation_failed"
+        assert code_of(send(.Post, "/files/upload", "Content-Type: application/json", "{}"))? == "bad_form"
+        assert code_of(send(.Post, "/files/upload", "Content-Type: multipart/form-data; boundary=XyZ", "--XyZ\r\nhalf"))? == "bad_form"
+        assert Files.list(.{})? == Page {}
+    }
+}
+
+test "a stored page, picture with scripts or program cannot run in this origin" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+        for kind in ["text/html", "TEXT/HTML; charset=utf-8", "image/svg+xml", "application/xhtml+xml", "text/xml", "text/javascript", "text/css", "application/pdf", "nonsense"] {
+            let _ = Files.put(key("evil")?, "<script>alert(1)</script>", kind)?
+            for query in ["", "&inline=true"] {
+                let res = send(.Get, "/files/download?path=evil$query")
+                assert res.content_type == "application/octet-stream"
+                assert res.header("Content-Disposition") == .Some("attachment; filename=\"evil\"")
+                assert res.header("X-Content-Type-Options") == .Some("nosniff")
+                assert (res.header("Content-Security-Policy") ?? "").starts_with("sandbox;")
+                assert res.header("Cross-Origin-Resource-Policy") == .Some("same-origin")
+            }
+        }
+        let _ = Files.put(key("cat.png")?, "png", "image/png")?
+        let shown = send(.Get, "/files/download?path=cat.png&inline=true")
+        assert shown.content_type == "image/png"
+        assert shown.header("Content-Disposition") == .Some("inline; filename=\"cat.png\"")
+        assert shown.header("X-Content-Type-Options") == .Some("nosniff")
+        assert (send(.Get, "/files/download?path=cat.png").header("Content-Disposition") ?? "").starts_with("attachment")
+    }
+}
+
+test "file names in headers" {
+    assert file_name("a b;c.txt") == "filename=\"a b;c.txt\""
+    assert file_name("a\"b\\c%41") == "filename=\"a_b_c_41\"; filename*=UTF-8''a%22b%5Cc%2541"
+    assert file_name("naïve ✓.pdf") == "filename=\"na_ve _.pdf\"; filename*=UTF-8''na%C3%AFve%20%E2%9C%93.pdf"
+    assert file_name("x\r\nSet-Cookie: a=b") == "filename=\"x__Set-Cookie: a=b\"; filename*=UTF-8''x%0D%0ASet-Cookie%3A%20a%3Db"
+}
+
+test "ranges and conditions" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+        let path = "/files/download?path=a"
+        let _ = Files.put(key("a")?, "0123456789", "text/plain")?
+        let etag = send(.Get, path).header("ETag") ?? ""
+        for (range, text, content_range) in [("bytes=2-4", "234", "bytes 2-4/10"), ("bytes=7-", "789", "bytes 7-9/10"), ("bytes=-2", "89", "bytes 8-9/10"), ("bytes=5-500", "56789", "bytes 5-9/10")] {
+            let res = send(.Get, path, "Range: $range")
+            assert res.status == 206
+            assert text_of(res) == text
+            assert res.header("Content-Range") == .Some(content_range.clone())
+        }
+        let beyond = send(.Get, path, "Range: bytes=10-")
+        assert beyond.status == 416
+        assert beyond.header("Content-Range") == .Some("bytes */10")
+        for ignored in ["bytes=4-2", "bytes=0-1,3-4", "lines=1-2"] { assert send(.Get, path, "Range: $ignored").status == 200 }
+        assert send(.Get, path, "Range: bytes=0-1\r\nIf-Range: $etag").status == 206
+        assert send(.Get, path, "Range: bytes=0-1\r\nIf-Range: \"old\"").status == 200
+
+        let same = send(.Get, path, "If-None-Match: $etag")
+        assert same.status == 304
+        assert text_of(same) == ""
+        assert same.header("ETag") == .Some(etag.clone())
+        let _ = Files.put(key("a")?, "changed", "text/plain")?
+        assert send(.Get, path, "If-None-Match: $etag").status == 200
+        assert send(.Get, path, "If-Match: $etag").status == 412
+        let head = send(.Head, path)
+        assert head.status == 200
+        assert head.body is .SizedEmpty(7)
+        // Nothing to send is not a stream either.
+        let _ = Files.put(key("none")?, "")?
+        assert text_of(send(.Get, "/files/download?path=none")) == ""
+    }
+}
+
+test "what is too large for a server without streams is refused" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(10), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+        let _ = Files.put(key("a")?, "0123456789a")?
+        assert code_of(send(.Get, "/files/download?path=a"))? == "too_large_to_send"
+        assert text_of(send(.Get, "/files/download?path=a", "Range: bytes=1-10")) == "123456789a"
+    }
+}
+
+/// Storage that stops working.
+layer Files.Broken: Files {
+    fn head(_key: Key) -> Option<Object> fails { Fault } { fail broken() }
+    fn read(_object: Object, _at: u64, _most: u64, mut _out: std.bytes.Bytes) fails { Fault } { fail broken() }
+    fn begin(_key: Key, _content_type: str) -> Upload fails { Fault } { fail broken() }
+    fn append(mut _upload: Upload, _bytes: [u8]) fails { Fault } { fail broken() }
+    fn finish(move upload: Upload) -> Object fails { Fault } { let Upload { .. } = move upload; fail broken() }
+    fn abort(move upload: Upload) { let Upload { .. } = move upload }
+    fn rename(_from: Key, _to: Key) fails { Fault } { fail broken() }
+    fn delete(_keys: [Key]) fails { Fault } { fail broken() }
+    fn list(_query: Query) -> Page fails { Fault } { fail broken() }
+}
+
+fn broken() -> Fault { .Unavailable { cause: "/srv/secret: gone" } }
+
+test "a failing storage is a 503 that says nothing about the server" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Broken, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+        for path in ["/files", "/files/download?path=a", "/folders/download"] {
+            let res = send(.Get, path)
+            assert res.status == 503
+            assert code_of(res)? == "storage_unavailable"
+            assert !text_of(res).contains("secret")
+        }
+        let res = upload("", [("a", "text/plain", "a")])
+        assert std.json.decode<Uploaded>(text_of(res))? == Uploaded { files: [], failed: [FailedUpload { path: "a", message: "The file could not be stored." }] }
+    }
+}
