@@ -241,7 +241,7 @@ test "both ceremonies in Chrome" {
         let ready = std.test.wait_until(std.time.seconds(30), std.time.millis(25), { => (std.sys.Fs.read_text(file) ?? "").lines().len() >= 2 })
         check_that("Chrome started: $ready", "Chrome started: true")?
         let lines = std.sys.Fs.read_text(file)?.lines()
-        provide { stinger.http.Current.Live, SignIn.Test, std.Log.Null, Auth.Cookie, sql.sqlite.Memory } {
+        provide { stinger.http.Streams.None, stinger.http.Current.Live, SignIn.Test, std.Log.Null, Auth.Cookie, sql.sqlite.Memory } {
             let _ = sql.migrate(tables())?
             provide { Ceremonies.Sql(party), Passkeys.Sql, TestPage.Live, TestSite.Live, TestSite.Http.App, stinger.http.Stack(site_rules(), .{}) } {
                 let wrong = ""

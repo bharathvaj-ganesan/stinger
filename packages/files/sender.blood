@@ -1,0 +1,153 @@
+/// Sends objects and archives without holding them in memory.
+namespace stinger.files
+
+/// The bytes sent at a time.
+priv const CHUNK: u64 = 65_536
+
+/// The body of a download.
+pub enum Source {
+    /// The bytes `from..to` of an object.
+    File { object: Object, r#from: u64, to: u64 },
+    /// A ZIP archive of `objects`, named without the first `strip` bytes of their keys.
+    Folder { objects: Vec<Object>, strip: u64 },
+}
+
+/// Fills the body of a response.
+pub service Sender {
+    /// `res` with the bytes of `source` as its body.
+    fn send(res: http.Response, move source: Source) -> http.Response fails { http.Answered }
+}
+
+priv enum Sending { File { object: Object, at: u64, to: u64 }, Folder { archive: Archive } }
+
+priv fn start(move source: Source) -> (Sending, u64) fails { http.Answered } {
+    match move source {
+        .File { object, r#from, to } => (.File { object, at: r#from, to }, to - r#from),
+        .Folder { objects, strip } => {
+            let archive = new_archive(objects, strip)
+            let .Some(size) = archive_size(archive) else {
+                fail stinger.http.problem(413, "archive_too_large", "An archive holds at most $MAX_MEMBERS files and 4 GiB. Download a smaller folder.")
+            }
+            (.Folder { archive }, size)
+        },
+    }
+}
+
+/// Appends the next bytes and returns what is left to send, if anything.
+priv fn send_some(move sending: Sending, mut out: std.bytes.Bytes) -> Option<Sending> needs { Files } fails { Fault } {
+    match move sending {
+        .File { object, at, to } => {
+            let before = out.len()
+            Files.read(object, at, std.num.min(CHUNK, to - at), mut out)?
+            let next = at + out.len() - before
+            if next < to { .Some(.File { object, at: next, to }) } else { .None }
+        },
+        .Folder { archive } => if write_archive(mut archive, mut out)? { .Some(.Folder { archive }) } else { .None },
+    }
+}
+
+/// What a client is told. The cause goes to the log line of the request.
+priv fn answer(e: Fault) -> http.Answered needs { stinger.http.Current } {
+    match e {
+        .Missing => stinger.http.problem(404, "not_found", "There is no such file."),
+        .Changed => stinger.http.problem(409, "changed", "The file was changed or deleted in the meantime."),
+        .TooLong => stinger.http.problem(422, "path_too_long", "This path is too long for the storage."),
+        .Unavailable { cause } => { stinger.http.Current.explain(cause); stinger.http.problem(503, "storage_unavailable", "The storage did not answer. Try again.") },
+    }
+}
+
+/// The most that fits into a response Blood's server takes from a worker, with room for the headers.
+pub const MAX_BUFFERED: u64 = 16_711_680
+
+/// Builds the whole body in memory, up to `most` bytes, and refuses what is larger. For tests that
+/// call handlers without a server.
+pub layer Sender.Buffered(most: u64): Sender needs { Files, stinger.http.Current } {
+    fn send(res: http.Response, move source: Source) -> http.Response fails { http.Answered } {
+        let (sending, size) = start(move source)?
+        if size > most { fail stinger.http.problem(501, "too_large_to_send", "This server sends at most $most bytes at once.") }
+        let out = std.bytes.Bytes.with_capacity(size)
+        let rest: Option<Sending> = if size > 0 { .Some(sending) } else { .None }
+        while move rest is .Some(part) { rest = send_some(move part, mut out) catch { e => fail answer(e) } }
+        http.Response { body: .Bytes(out.into_vec()), ..res.clone() }
+    }
+}
+
+@derive(Copy)
+pub struct SendLimits {
+    /// Downloads in progress. One keeps about a kilobyte, and is read `CHUNK` bytes at a time.
+    pub downloads: u64 = 1024,
+    /// Archives among them. Each keeps its list of files: up to 20 MB for 65,534 of them.
+    pub archives: u64 = 16,
+    /// Seconds without progress after which a download may be dropped. The server closes its own
+    /// connections long before. This is for the client that leaves while its handler still runs.
+    pub idle_seconds: u64 = 600,
+}
+
+priv struct Flight { sending: Sending, used: u64 }
+
+/// `started` is by the job of the handler, `claimed` by the name the server gave.
+priv struct Flights { started: Map<u64, Flight>, claimed: Map<u64, Flight> }
+
+/// Sends piece by piece. This is the one to use with `stinger.http.serve`.
+pub layer Sender.Streaming(limits: SendLimits): Sender, stinger.http.Streams needs { Files, std.Log, std.sys.Clock } {
+    let flights: std.sync.Mutex<Flights> = std.sync.Mutex.new(Flights { started: Map.new<u64, Flight>(), claimed: Map.new<u64, Flight>() })
+    defer close_flights(move flights)
+
+    fn send(res: http.Response, move source: Source) -> http.Response fails { http.Answered } {
+        let (sending, size) = start(move source)?
+        if size == 0 { return http.Response { body: .Empty, ..res.clone() } }
+        let now = std.sys.Clock.now()
+        let flight = Flight { sending, used: now }
+        let fits = flights.with { mut all =>
+            let fits = make_room(mut all, limits, now, is_archive(flight))
+            if fits { all.started.insert(std.tasks.job_id(), flight) }
+            fits
+        }
+        if !fits { fail stinger.http.problem(503, "too_many_downloads", "Too many downloads are in progress. Try again later.") }
+        http.Response { body: .SizedEmpty(size), ..res.clone() }
+    }
+
+    fn claim(request: u64) -> bool {
+        flights.with { mut all =>
+            match all.started.remove(std.tasks.job_id()) { .Some(f) => { all.claimed.insert(request, f); true }, .None => false }
+        }
+    }
+
+    fn pull(request: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        // The lock is not held while the storage is read.
+        let .Some(flight) = flights.with { mut all => all.claimed.remove(request) } else { return .Abort }
+        match try send_some(move flight.sending, mut out) {
+            .Ok(.None) => .Done,
+            .Ok(.Some(rest)) => {
+                let next = Flight { sending: rest, used: std.sys.Clock.now() }
+                flights.with { mut all => all.claimed.insert(request, next) }
+                .More
+            },
+            .Err(e) => {
+                // Too late for an error response. A body cut short is one the client does not accept.
+                let cause = "$e"
+                std.Log.log(.Warn, "stinger.files", "a download stopped", [.Str("cause", cause)])
+                .Abort
+            },
+        }
+    }
+
+    fn close(request: u64) { flights.with { mut all => let _ = all.claimed.remove(request) } }
+}
+
+priv fn close_flights(move flights: std.sync.Mutex<Flights>) { let _ = std.sync.Mutex.into_inner(move flights) }
+
+priv fn is_archive(f: Flight) -> bool { f.sending is .Folder { .. } }
+
+/// Whether another one may start. Drops what nobody reads any more first.
+priv fn make_room(mut all: Flights, limits: SendLimits, now: u64, archive: bool) -> bool {
+    let Flights { started, claimed } = std.mem.replace(mut all, Flights { started: Map.new<u64, Flight>(), claimed: Map.new<u64, Flight>() })
+    // Another thread may have noted a time just after `now`, so the two are never subtracted.
+    let idle = limits.idle_seconds * 1_000_000_000
+    all = Flights { started: started.filter { _, f => f.used + idle >= now }, claimed: claimed.filter { _, f => f.used + idle >= now } }
+    let (downloads, archives) = (0u64, 0u64)
+    for flights in [all.started.values_view(), all.claimed.values_view()] {
+        for f in flights { downloads += 1; if is_archive(f) { archives += 1 } }
+    }
+    downloads < limits.downloads && (!archive || archives < limits.archives)
+}

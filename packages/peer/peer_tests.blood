@@ -1,0 +1,123 @@
+/// On real sockets.
+namespace stinger.peer
+
+@derive(http.Api, stinger.http.Declared)
+service Who {
+    @http.post(path: "/") @stinger.http.public
+    @http.request(req)
+    fn who(req: http.Request) -> str
+}
+layer Who.Live: Who { fn who(req: http.Request) -> str { "<${stinger.http.peer(req) ?? "nobody"}>" } }
+
+/// The port the server logged.
+fn port(lines: log.Ring.Buffer) -> u16 needs { std.tasks.Tasks } {
+    while true {
+        for r in lines.snapshot() { for f in r.fields { if f.key == "port" { if f.value is .Uint(n) { return n.to_u16() } } } }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    0
+}
+
+/// Sends `text` to the server and returns what comes back until it closes the connection.
+fn exchange(port: u16, text: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, text)?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 4096)? > 0 {}
+    got.to_str() ?? "not text"
+}
+
+fn talk(lines: log.Ring.Buffer) -> Vec<str> needs { std.sys.Net, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    let port = port(lines)
+    let asks = [
+        "POST / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 6.6.6.6\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        // Trailers stand where the address goes.
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\na\r\n0\r\n6.6.6.6: 6.6.6.6\r\n\r\n",
+        // Two requests at once on one connection.
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\nPOST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ]
+    let out = [exchange(port, a) ?? "failed" for a in asks]
+    std.sys.Signals.Test.inject(.Term)
+    out
+}
+
+fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+@timeout(ms: 30000)
+test "a handler learns who sent a request, whatever the client says" {
+    let lines = log.Ring.Buffer.new(100)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Sys } { provide {
+        std.Log.Null, log.Ring(lines), std.sys.Signals.Test, Live, stinger.http.Streams.None, stinger.http.Current.Live, stinger.http.Auth.Nobody, Who.Live, Who.Http.App,
+        stinger.http.Stack(stinger.http.rules("", Who.Http.contract(), Who.access()), .{}),
+    } {
+        scope {
+            let client = fork { talk(lines) }
+            let ended = try { stinger.http.serve_with_peers(0)?; true } catch { stinger.http.BadRoutes { .. } | std.sys.IoError { .. } => false }
+            let answers = client.join_ok()
+            assert ended
+            assert [count(a, "<127.0.0.1>") for a in answers] == [1, 1, 2]
+            assert !"$answers".contains("6.6.6.6")
+        }
+    } }
+}
+
+/// Opens a connection from an address of this machine.
+fn connect_from(from: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.socket(.V4, .Stream)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(from)?, 0))?
+    std.sys.Net.connect_fd(fd, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port))?
+    move fd
+}
+
+/// Two clients take turns on connections that stay open, and both close and come again.
+fn take_turns(lines: log.Ring.Buffer) -> bool needs { std.sys.Net, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    let port = port(lines)
+    defer std.sys.Signals.Test.inject(.Term)
+    try { for _ in 0..20 { take_a_turn(port)? }; true } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+}
+
+fn take_a_turn(port: u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let a = connect_from("127.0.0.2", port)?
+    defer std.sys.Net.close_quiet(move a)
+    let b = connect_from("127.0.0.3", port)?
+    defer std.sys.Net.close_quiet(move b)
+    for _ in 0..3 {
+        // Both ask before either reads.
+        std.sys.Net.send(a, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")?
+        std.sys.Net.send(b, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")?
+        if !answer(a)?.contains("<127.0.0.2>") || !answer(b)?.contains("<127.0.0.3>") { fail std.Malformed { at: 0 } }
+    }
+}
+
+/// Reads one answer, which ends in `>`.
+fn answer(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while !(got.to_str() ?? "").ends_with(">") && std.sys.Net.recv_upto(fd, mut got, 4096)? > 0 {}
+    got.to_str() ?? ""
+}
+
+/// Linux lets a client use any 127.x address. macOS has only the first.
+@target(os: "linux")
+@timeout(ms: 30000)
+test "clients on connections open at the same time are told apart" {
+    let lines = log.Ring.Buffer.new(1000)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Sys } { provide {
+        std.Log.Null, log.Ring(lines), std.sys.Signals.Test, Live, stinger.http.Streams.None, stinger.http.Current.Live, stinger.http.Auth.Nobody, Who.Live, Who.Http.App,
+        stinger.http.Stack(stinger.http.rules("", Who.Http.contract(), Who.access()), .{}),
+    } {
+        scope {
+            let client = fork { take_turns(lines) }
+            let ended = try { stinger.http.serve_with_peers(0)?; true } catch { stinger.http.BadRoutes { .. } | std.sys.IoError { .. } => false }
+            assert client.join_ok()
+            assert ended
+        }
+    } }
+}
+
+test "a socket that is not connected has no address" {
+    provide { Sys, Live } { assert stinger.http.Sockets.peer(-1) is .None }
+}

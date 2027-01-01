@@ -79,7 +79,7 @@ fn run(args: Vec<str>) needs { std.sys.Host, std.Log, std.tasks.Tasks, sql.Db }
     let callers: Vec<(std.Redacted<str>, stinger.http.Caller)> = [(std.Redacted.new("trial"), stinger.http.Caller { id: "trial", admin: true })]
     provide {
         stinger.jobs.LocalWake, stinger.jobs.SystemZones, stinger.jobs.NoHandlers, Trial.Live, Trial.Jobs.Handlers, stinger.jobs.Registered,
-        stinger.http.Current.Live, stinger.http.Auth.Tokens(callers), stinger.jobs.Admin.Sql, Api.Live, Api.Http.App,
+        stinger.http.Streams.None, stinger.http.Current.Live, stinger.http.Auth.Tokens(callers), stinger.jobs.Admin.Sql, Api.Live, Api.Http.App,
         stinger.http.Stack(stinger.jobs.admin_rules("/jobs"), .{}),
     } {
         stinger.jobs.with_worker(.{ poll_ms: 200 }) { stinger.http.serve(n.to_u16())? }?

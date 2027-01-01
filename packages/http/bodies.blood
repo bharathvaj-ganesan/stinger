@@ -1,0 +1,261 @@
+/// Keeps clients from filling the memory of the server or holding its connections.
+///
+/// Blood's server reads a whole body into memory before a handler sees it, asks nobody while it
+/// does, and has one time limit for all requests. But it reads and waits through services, so the
+/// layers here count what arrives on each connection and end the ones that go too far:
+///
+/// - A request has `idle_ms` to arrive, unless its body is large, which is more than the default limit.
+/// - A large body has as long as it needs, but must not stay below `min_pace`. Its size must be declared.
+/// - All large bodies together have `max_body_memory`. Only bytes that are here count, so a client who
+///   announces much and sends little holds nothing. When the memory is full, the address that has
+///   most of it loses its slowest upload.
+namespace stinger.http
+
+/// What the connection thread tells about each connection, and what it asks.
+priv shareable service Bodies {
+    fn opened(fd: i32, conn: http.ConnId, address: Option<std.sys.IpAddr>, now: u64)
+    fn closed(fd: i32)
+    /// Whether the connection may stay, after `n` more bytes came from it.
+    fn received(fd: i32, n: u64, now: u64) -> bool
+    fn sent(fd: i32, now: u64)
+
+    /// Whether a large body may come. `here` is how much of it came with the headers.
+    fn admit(conn: http.ConnId, size: u64, here: u64, now: u64) -> bool
+    /// The request was answered without reading its body. What still comes is thrown away.
+    fn refused(conn: http.ConnId)
+    /// The request is complete and a handler has it until `release`.
+    fn complete(conn: http.ConnId, request: u64)
+    /// The connection waits for its next request.
+    fn answered(conn: http.ConnId, now: u64)
+    fn release(request: u64)
+
+    /// The connections to end, and when to ask again. `None` when nobody is connected.
+    fn overdue(now: u64) -> (Vec<http.ConnId>, Option<u64>)
+}
+
+@derive(Copy)
+priv struct Limits {
+    /// The largest body that is not large.
+    ordinary: u64,
+    memory: u64,
+    pace: u64,
+    window_ms: u64,
+    idle_ms: u64,
+}
+
+/// A large body on its way. `before` and `lately` are what came in the last two stretches of
+/// `STRETCH_MS`, the second from `turn` on. `here` may count the headers as well. `fine` is when it last was fast enough.
+@derive(Copy)
+priv struct Body { size: u64, here: u64, started: u64, turn: u64, fine: u64, before: u64 = 0, lately: u64 = 0 }
+
+priv const STRETCH_MS: u64 = 2000
+
+priv struct Line {
+    conn: http.ConnId,
+    group: str,
+    /// When the time for the next request began.
+    since: u64,
+    /// Bytes since the last complete request.
+    unread: u64 = 0,
+    busy: bool = false,
+    refused: bool = false,
+    cut: bool = false,
+    body: Option<Body> = .None,
+}
+
+priv struct Lines { all: Map<i32, Line>, by_conn: Map<u64, i32>, handled: Map<u64, u64>, next: u64, tell: bool = false }
+
+/// Times are milliseconds of the clock.
+priv layer TrackedBodies(limits: Limits): Bodies {
+    let lines: std.sync.Mutex<Lines> = std.sync.Mutex.new(Lines {
+        all: Map.new<i32, Line>(), by_conn: Map.new<u64, i32>(), handled: Map.new<u64, u64>(), next: 0,
+    })
+    defer close_lines(move lines)
+
+    fn opened(fd: i32, conn: http.ConnId, address: Option<std.sys.IpAddr>, now: u64) {
+        lines.with { mut l =>
+            // The server registers a connection again when it goes on reading.
+            if l.all.get_view(fd) is .Some(old) && old.conn == conn { return }
+            forget(mut l, fd)
+            l.by_conn.insert(conn.raw(), fd)
+            l.all.insert(fd, Line { conn, group: group_of(address), since: now })
+        }
+    }
+    fn closed(fd: i32) { lines.with { mut l => forget(mut l, fd) } }
+
+    fn received(fd: i32, n: u64, now: u64) -> bool {
+        lines.with { mut l =>
+            let .Some(line) = l.all.remove(fd) else { return true }
+            line.unread += n
+            if line.body is .Some(b) { line.body = .Some(Body { here: std.num.min(b.size, b.here + n), lately: b.lately + n, ..b }) }
+            // A chunked body is twice its size at worst, and answers to what is too large are polite.
+            else if !line.refused && line.unread > 2 * limits.ordinary + 262_144 { line.cut = true }
+            let is_large = line.body.is_some()
+            l.all.insert(fd, line)
+            if is_large { make_room(mut l, limits, now) }
+            !is_cut(l, fd)
+        }
+    }
+    fn sent(fd: i32, now: u64) { lines.with { mut l => if l.all.remove(fd) is .Some(line) { l.all.insert(fd, Line { since: now, ..line }) } } }
+
+    fn admit(conn: http.ConnId, size: u64, here: u64, now: u64) -> bool {
+        lines.with { mut l =>
+            let .Some(fd) = l.by_conn.get_cloned(conn.raw()) else { return size <= limits.memory }
+            let .Some(line) = l.all.remove(fd) else { return false }
+            // What the other uploads from this address will have filled ten seconds from now. One that
+            // would take over a minute makes way when the room is needed, and does not count.
+            let soon = size
+            for other in l.all.values_view() {
+                let .Some(b) = other.body else { continue }
+                let pace = pace_of(b, now)
+                if other.group == line.group && b.size - b.here <= 60 * pace { soon += std.num.min(b.size, b.here + 10 * pace) }
+            }
+            let fits = soon <= limits.memory
+            if fits { line.body = .Some(Body { size, here: std.num.min(size, here), started: now, turn: now, fine: now }) }
+            l.all.insert(fd, line)
+            fits
+        }
+    }
+    fn refused(conn: http.ConnId) {
+        lines.with { mut l => if take_line(mut l, conn) is .Some((fd, line)) { l.all.insert(fd, Line { refused: true, ..line }) } }
+    }
+    fn complete(conn: http.ConnId, request: u64) {
+        lines.with { mut l =>
+            let .Some((fd, line)) = take_line(mut l, conn) else { return }
+            if line.body is .Some(b) { l.handled.insert(request, b.here) }
+            l.all.insert(fd, Line { body: .None, busy: true, unread: 0, ..line })
+        }
+    }
+    fn answered(conn: http.ConnId, now: u64) {
+        lines.with { mut l => if take_line(mut l, conn) is .Some((fd, line)) { l.all.insert(fd, Line { busy: false, since: now, ..line }) } }
+    }
+    fn release(request: u64) { lines.with { mut l => let _ = l.handled.remove(request) } }
+
+    fn overdue(now: u64) -> (Vec<http.ConnId>, Option<u64>) {
+        lines.with { mut l =>
+            let out: Vec<http.ConnId> = []
+            if now >= l.next {
+                l.next = now + std.num.min(1000, limits.window_ms / 4)
+                for fd in l.all.keys() { if l.all.remove(fd) is .Some(line) { l.all.insert(fd, judge(line, limits, now)) } }
+                l.tell = true
+            }
+            // Not in every turn: a connection that is still being written to ends a little later.
+            if std.mem.replace(mut l.tell, false) { for line in l.all.values_view() { if line.cut { out.push(line.conn) } } }
+            (out, if l.all.is_empty() { .None } else { .Some(l.next) })
+        }
+    }
+}
+
+priv fn close_lines(move lines: std.sync.Mutex<Lines>) { let _ = std.sync.Mutex.into_inner(move lines) }
+
+priv fn forget(mut l: Lines, fd: i32) { if l.all.remove(fd) is .Some(line) { let _ = l.by_conn.remove(line.conn.raw()) } }
+
+priv fn take_line(mut l: Lines, conn: http.ConnId) -> Option<(i32, Line)> {
+    let .Some(fd) = l.by_conn.get_cloned(conn.raw()) else { return .None }
+    let .Some(line) = l.all.remove(fd) else { return .None }
+    .Some((fd, line))
+}
+
+priv fn is_cut(l: Lines, fd: i32) -> bool { l.all.get_view(fd) is .Some(line) && line.cut }
+
+/// An IPv6 network gives a client as many addresses as it wants, but one block of them.
+priv fn group_of(address: Option<std.sys.IpAddr>) -> str {
+    match address {
+        .Some(.V4(ip)) => ip.text(),
+        .Some(.V6(ip)) => { let o = ip.octets(); std.enc.hex_str(o[0..8]) },
+        .None => "",
+    }
+}
+
+/// Bytes a second over the last one or two stretches. The first second counts as a whole one.
+priv fn pace_of(b: Body, now: u64) -> u64 {
+    let from = std.num.max(b.started, std.u64.saturating_sub(b.turn, STRETCH_MS))
+    (b.before + b.lately) * 1000 / std.num.max(1000, std.u64.saturating_sub(now, from))
+}
+
+/// Ends the line if its time is over or its body too slow.
+priv fn judge(move line: Line, limits: Limits, now: u64) -> Line {
+    if line.busy { return line }
+    let .Some(b) = line.body else {
+        if now > line.since + limits.idle_ms { line.cut = true }
+        return line
+    }
+    if pace_of(b, now) >= limits.pace { b.fine = now }
+    if now > b.fine + limits.window_ms { line.cut = true }
+    if now >= b.turn + STRETCH_MS { b = Body { turn: now, before: b.lately, lately: 0, ..b } }
+    line.body = .Some(b)
+    line
+}
+
+/// Cuts uploads until the rest fits. What a handler has now is counted but cannot be cut.
+priv fn make_room(mut l: Lines, limits: Limits, now: u64) {
+    while true {
+        let held: Map<str, u64> = Map.new<str, u64>()
+        let sum = 0u64
+        for n in l.handled.values_view() { sum += n }
+        for line in l.all.values_view() {
+            if line.cut { continue }
+            if line.body is .Some(b) { sum += b.here; held.insert(line.group.clone(), (held.get_cloned(line.group) ?? 0) + b.here) }
+        }
+        if sum <= limits.memory { return }
+        let most = 0u64
+        for n in held.values_view() { most = std.num.max(most, n) }
+        let slowest: Option<(i32, u64)> = .None
+        for fd in l.all.keys_view() {
+            let .Some(line) = l.all.get_view(fd) else { continue }
+            let .Some(b) = line.body else { continue }
+            if line.cut || held.get_cloned(line.group) != .Some(most) { continue }
+            let pace = pace_of(b, now)
+            if slowest is .None || slowest is .Some((_, least)) && pace < least { slowest = .Some((fd, pace)) }
+        }
+        let .Some((fd, _)) = slowest else { return }
+        if l.all.remove(fd) is .Some(line) { l.all.insert(fd, Line { cut: true, ..line }) }
+        l.tell = true
+    }
+}
+
+// ── What the server sees ────────────────────────────────────────────────────────────────────────
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Counts what arrives. A connection that may not stay fails to read, and the server closes it.
+priv layer Counted: std.sys.Net needs { std.sys.Net, std.sys.Clock, Bodies } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if !Bodies.received(fd.borrow().raw_fd(), 0, now_ms()) { fail std.sys.io(.TimedOut, "connection") }
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        if n > 0 && !Bodies.received(fd.borrow().raw_fd(), n, now_ms()) { fail std.sys.io(.TimedOut, "connection") }
+        n
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, r#from)?
+        if n > 0 { Bodies.sent(fd.borrow().raw_fd(), now_ms()) }
+        n
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        Bodies.closed(fd.borrow().raw_fd())
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+/// Wakes the server for connections that have to end, by telling it that they can be read.
+priv layer Timed: std.sys.Poll needs { std.sys.Poll, std.sys.Clock, Bodies, Peers } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        let conn = http.ConnId { slot: token.raw.to_u32(), gen: (token.raw >> 32).to_u32() }
+        // The listener and the signals have numbers that no connection gets.
+        if conn.gen != 0 && conn.gen < 0x8000_0000 { Bodies.opened(fd, conn, Peers.of(conn), now_ms()) }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let now = now_ms()
+        let (ended, next) = Bodies.overdue(now)
+        let most = if !ended.is_empty() { 0 } else if next is .Some(at) { std.u64.saturating_sub(at, now) * 1_000_000 + 1_000_000 } else { std.u64.MAX }
+        let capped: Option<u64> = if most == std.u64.MAX { timeout_ns } else { .Some(std.num.min(most, timeout_ns ?? std.u64.MAX)) }
+        let n = std.sys.Poll.wait(mut p, mut out, capped)?
+        for conn in ended {
+            out.push(std.sys.PollEvent { token: .{ raw: conn.raw() }, readable: true, writable: false, hangup: false, error: false })
+        }
+        n + ended.len()
+    }
+    ..
+}

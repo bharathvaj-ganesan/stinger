@@ -1,0 +1,142 @@
+/// The storage service. Folders are not stored: they are what keys have in common up to a slash.
+namespace stinger.files
+
+/// What is known about a stored object. `version` is different for every write, so it names these
+/// exact bytes.
+@derive(Eq, Show)
+pub struct Object {
+    pub key: Key,
+    pub size: u64,
+    pub content_type: str,
+    pub modified: std.time.Timestamp,
+    pub version: str,
+}
+
+@derive(Eq, Show)
+pub enum Fault {
+    /// There is nothing to rename or copy.
+    Missing,
+    /// The object was replaced or deleted since it was looked up.
+    Changed,
+    /// This storage cannot hold a key this long.
+    TooLong,
+    /// The storage failed. `cause` is for the log and may name paths on the server.
+    Unavailable { cause: str },
+}
+
+/// An object being written. Nobody sees it before `Files.finish`.
+pub linear struct Upload { priv id: str, priv key: Key, priv content_type: str, priv size: u64 }
+
+@derive(Eq, Show)
+pub struct Query {
+    /// Only keys that start with this text.
+    pub prefix: str = "",
+    /// One folder level: what follows the next slash after the prefix is reported as a folder.
+    pub by_folder: bool = false,
+    /// `Page.cursor` of the page before.
+    pub cursor: str = "",
+    /// Objects and folders together, from 1 to `MAX_PAGE`.
+    pub limit: u64 = MAX_PAGE,
+}
+
+pub const MAX_PAGE: u64 = 1000
+
+/// Objects and folders, each in ascending order of their bytes. `cursor` is set when there is more.
+@derive(Eq, Show)
+pub struct Page { pub objects: Vec<Object> = [], pub folders: Vec<str> = [], pub cursor: Option<str> = .None }
+
+/// Where objects are kept. No operation keeps a file open or holds a whole object in memory, and
+/// replacing an object is atomic: a reader gets the old one or the new one.
+pub shareable service Files {
+    fn head(key: Key) -> Option<Object> fails { Fault }
+    /// Appends up to `most` bytes of `object` from `at` to `out`, and nothing at its end. Fails with
+    /// `Changed` when the key no longer holds this version.
+    fn read(object: Object, at: u64, most: u64, mut out: std.bytes.Bytes) fails { Fault }
+
+    fn begin(key: Key, content_type: str) -> Upload fails { Fault }
+    fn append(mut upload: Upload, bytes: [u8]) fails { Fault }
+    /// Puts the object in place of whatever the key held. When this fails, the
+    /// key has the old object or the new one, and never a part.
+    fn finish(move upload: Upload) -> Object fails { Fault }
+    fn abort(move upload: Upload)
+
+    /// Moves an object onto `to`, replacing what was there.
+    fn rename(r#from: Key, to: Key) fails { Fault }
+    /// Keys that do not exist are ignored.
+    fn delete(keys: [Key]) fails { Fault }
+    fn list(query: Query) -> Page fails { Fault }
+}
+
+/// The bytes `copy` holds at a time.
+priv const COPY_CHUNK: u64 = 1_048_576
+
+/// Stores bytes that are in memory already. Use `Files.begin` for more than that.
+pub fn Files.put(key: Key, bytes: [u8], content_type: str = "") -> Object needs { Files } fails { Fault } {
+    let upload = Files.begin(key, content_type)?
+    try { Files.append(mut upload, bytes)? } catch { e => { Files.abort(move upload); fail e } }
+    Files.finish(move upload)?
+}
+
+/// The whole object, or `None`. This holds all of it in memory: use `Files.read` for large ones.
+pub fn Files.get(key: Key) -> Option<(Object, std.bytes.Bytes)> needs { Files } fails { Fault } {
+    while true {
+        let .Some(object) = Files.head(key)? else { return .None }
+        let bytes = std.bytes.Bytes.with_capacity(object.size)
+        match try Files.read(object, 0, object.size, mut bytes) {
+            .Ok(_) => return .Some((object, bytes)),
+            .Err(.Changed) => (),
+            .Err(e) => fail e,
+        }
+    }
+    .None
+}
+
+/// Writes the bytes and content type of `from` to `to`.
+pub fn Files.copy(r#from: Key, to: Key) -> Object needs { Files } fails { Fault } {
+    let .Some(object) = Files.head(r#from)? else { fail .Missing }
+    let upload = Files.begin(to, object.content_type)?
+    try { copy_bytes(object, mut upload)? } catch { e => { Files.abort(move upload); fail e } }
+    Files.finish(move upload)?
+}
+
+priv fn copy_bytes(object: Object, mut upload: Upload) needs { Files } fails { Fault } {
+    let chunk = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < object.size {
+        chunk.clear()
+        Files.read(object, at, COPY_CHUNK, mut chunk)?
+        Files.append(mut upload, chunk.view_of())?
+        at += chunk.len()
+    }
+}
+
+pub const DEFAULT_TYPE: str = "application/octet-stream"
+
+/// `text` if it is a media type that can go into a header, else `DEFAULT_TYPE`.
+priv fn media_type(text: str) -> str {
+    let slash = std.text.find(text, "/") ?? 0
+    if slash == 0 || slash + 1 == text.len() || text.len() > 255 { return DEFAULT_TYPE }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b > 126 || (i <= slash && b == ' ') { return DEFAULT_TYPE }
+    }
+    text.clone()
+}
+
+/// Random, so that two writes never share a version, not even in two processes.
+priv fn new_id() -> str needs { std.sys.Random } fails { Fault } {
+    std.enc.hex_str(std.sys.Random.bytes(16) catch { e => fail Fault.Unavailable { cause: "no random bytes: $e" } })
+}
+
+/// Adds entries to one page in order, until it is full.
+priv struct Filler { page: Page, left: u64, last: str }
+
+priv fn new_filler(limit: u64) -> Filler { Filler { page: Page {}, left: std.num.clamp(limit, 1, MAX_PAGE), last: "" } }
+
+/// Whether `entry` still fits. When it does not, there is another page.
+priv fn take_entry(mut f: Filler, entry: str) -> bool {
+    if f.left == 0 { f.page.cursor = .Some(f.last.clone()); return false }
+    f.left -= 1
+    f.last = entry.clone()
+    true
+}

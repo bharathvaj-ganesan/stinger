@@ -37,7 +37,7 @@ let limits: Vec<stinger.limits.Limit> = [
     .{ name: "files", routes: ["/files/*"], max: 100, window_s: 60, by: .Caller },
 ]
 provide {
-    stinger.limits.Peer.Fixed("127.0.0.1"), stinger.limits.Client.Behind(proxies), stinger.limits.Store.Memory(100_000),
+    stinger.limits.Peer.Socket, stinger.limits.Client.Behind(proxies), stinger.limits.Store.Memory(100_000),
     Api.Http.App, stinger.limits.Limited(limits), stinger.http.Stack(rules, .{}),
 } { ... }
 ```
@@ -46,9 +46,11 @@ provide {
   one window, as with Groot's fixed windows.
 - A limit for a route that does not exist keeps the server from starting.
 - `Limited` stands inside `Stack`, so requests that are refused for want of a session are not counted.
-- **The peer.** Blood 0.0.29 does not tell an app who connected. `Peer.Fixed("127.0.0.1")` is right only while the server listens on the
-  loopback address behind a proxy that is in `Proxies`. With `Peer.Unknown` all clients share one count, which lets one of them
-  lock out the others.
+- **The peer.** `Peer.Socket` knows who is connected if the app runs with `stinger.http.serve_with_peers`, which needs
+  `provide { stinger.peer.Sys, stinger.peer.Live }` in `main` and `allow_ffi: true` on the `Dep` of `stinger.peer`. Blood 0.0.29 does not tell
+  an app itself. Under plain `serve`, or with `Peer.Unknown`, all clients share one count and one of them can lock out the others, so
+  `serve` warns when it listens beyond the loopback address. `Peer.Fixed("127.0.0.1")` is for a server on the loopback address behind a proxy
+  that is in `Proxies`.
 - Hops in `X-Forwarded-For` that are not plain addresses, such as `1.2.3.4:5678`, are not believed, and the proxy counts
   as the client. Groot takes them as they are, which gives a client a new count for every port.
 - `Store` is a service. One that only says yes or no, as Cloudflare's does, leaves the other fields out, and the headers with them.
@@ -57,9 +59,10 @@ provide {
 
 `/health` and `/ready` answer 200, or 503 with the code `shutting_down` or `not_ready`. The cause is only in the log.
 
-`Shutdown.OnSignal` starts the shutdown when SIGINT or SIGTERM arrives. At that moment Blood's server also closes its port and idle
-connections, so probes from outside see a refused connection and not the 503. For the 503 to be seen, the server has to keep
-answering for some seconds after `Shutdown.start()` before it drains.
+`Shutdown.OnSignal` starts the shutdown when SIGINT or SIGTERM arrives. `ServeOptions.linger_ms` says how long the server goes on
+answering after that, with `/health` at 503, before it closes its port and lets open requests finish. It is 0 by default, which
+suits development: probes then find the port closed. In production use a few seconds, more than the time between two probes. A
+second signal ends the process at once, with status 130 and without running any `defer`.
 
 ## stinger.log
 
