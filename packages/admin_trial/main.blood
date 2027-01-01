@@ -78,12 +78,15 @@ fn run(args: Vec<str>, env: stinger.start.Env) -> u8 needs { stinger.start.Machi
             stinger.admin.Inbox.Live(2000), stinger.start.Logs, stinger.start.Base, stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None,
             stinger.page.Assets.Live([], "web"), stinger.shell.Shell.Of(shell()), Work.Live, Work.Jobs.Handlers, Site.Live, Site.Http.App,
         } { stinger.start.serve(c, stinger.http.rules("", Site.Http.contract(), Site.access())) }
-    } catch { _ => stinger.start.stop("The trial cannot start.") }
+    } catch {
+        stinger.files.Fault.Unavailable { .. } | stinger.files.Fault.Missing | stinger.files.Fault.Changed | stinger.files.Fault.TooLong => stinger.start.stop("FILES_DIR cannot be used."),
+        std.os.Errno { .. } => stinger.start.stop("The system gave no random bytes."),
+    }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, stinger.peer.Sys, stinger.peer.Live, std.Log.Null, log.Stderr(.{ format: .Json }) } {
         let env = stinger.start.Env.load() catch { config.Error { issues } => return stinger.start.stop("${config.Error { issues }}") }
-        try { provide { sql.sqlite.Open(env.database_url, .{ readers: 4 }) } { run(std.os.args(), env)? } } catch { _ => stinger.start.stop("The database cannot be used.") }
+        try { provide { sql.sqlite.Open(env.database_url, .{ readers: 4 }) } { run(std.os.args(), env)? } } catch { e => stinger.start.stop("The database cannot be used: ${stinger.db.reason(e)}.") }
     }
 }
