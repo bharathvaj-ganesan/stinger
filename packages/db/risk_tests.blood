@@ -1,0 +1,42 @@
+namespace stinger.db
+
+fn risk_of(script: str, dialect: sql.Dialect) -> str {
+    let created: Vec<str> = []
+    std.text.join([s.risk.name() for s in assess(script, dialect, mut created)], " ")
+}
+
+test "each statement gets a risk, and what is not recognised is unknown" {
+    for (script, want) in [
+        ("CREATE TABLE a (id BIGINT PRIMARY KEY, n TEXT CHECK (n <> ';')); -- DROP TABLE a;", "safe"),
+        ("CREATE TABLE a (id BIGINT); CREATE UNIQUE INDEX i ON a (id); ALTER TABLE a ADD b TEXT NOT NULL", "safe safe safe"),
+        ("ALTER TABLE a ADD COLUMN b TEXT", "safe"),
+        ("ALTER TABLE a ADD COLUMN b VARCHAR(20) NOT NULL DEFAULT 'x'", "caution"),
+        ("ALTER TABLE a ADD COLUMN b INTEGER NOT NULL", "caution"),
+        ("CREATE INDEX i ON a (b, c DESC)", "caution"),
+        ("CREATE INDEX i ON a (b) WHERE b > 1", "unknown"),
+        ("CREATE INDEX i ON a (f(b))", "unknown"),
+        ("ALTER TABLE a ADD COLUMN b BIGSERIAL", "unknown"),
+        ("ALTER TABLE a ADD COLUMN b TEXT DEFAULT f()", "unknown"),
+        ("ALTER TABLE a ADD COLUMN b TEXT, ADD COLUMN c TEXT", "unknown"),
+        ("CREATE TABLE a AS SELECT * FROM b", "unknown"),
+        ("CREATE TABLE IF NOT EXISTS a (id BIGINT)", "unknown"),
+        ("INSERT INTO a VALUES (1)", "unknown"),
+        ("GRANT ALL ON a TO b", "unknown"),
+        ("WITH x AS (DELETE FROM a RETURNING *) SELECT * FROM x", "unknown"),
+        ("SELECT 'never closed", "unknown"),
+        ("drop table a", "destructive"),
+        ("ALTER TABLE a DROP COLUMN b", "destructive"),
+        ("ALTER TABLE a ADD COLUMN c TEXT, DROP COLUMN b", "destructive"),
+        ("ALTER TABLE a RENAME TO b", "destructive"),
+        ("/* tidy */ DELETE FROM a", "destructive"),
+        ("UPDATE a SET b = 1", "destructive"),
+        ("TRUNCATE a", "destructive"),
+        ("CREATE TRIGGER t AFTER INSERT ON a BEGIN DELETE FROM b; END; CREATE TABLE c (id BIGINT)", "unknown"),
+    ] {
+        assert "$script: ${risk_of(script, .Sqlite)}" == "$script: $want"
+        assert "$script: ${risk_of(script, .Postgres)}" == "$script: $want"
+    }
+    assert risk_of("DO $$$$ BEGIN DROP TABLE a; END $$$$", .Postgres) == "unknown"
+    assert risk_of("CREATE TABLE b (a_id BIGINT REFERENCES a (id))", .Postgres) == "caution"
+    assert risk_of("CREATE TABLE a (id BIGINT); CREATE INDEX i ON \"A\" (id)", .Postgres) == "safe caution"
+}

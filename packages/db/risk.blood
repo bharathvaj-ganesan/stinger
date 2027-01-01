@@ -1,0 +1,183 @@
+/// What a migration statement may do to a database that is in use.
+///
+/// This is an allow list. A statement is safe or needs caution only when every word of it was
+/// recognised. Everything else is unknown, and unknown needs the same approval as destructive.
+namespace stinger.db
+
+/// From harmless to harmful. `Unknown` and `Destructive` need approval.
+@derive(Copy, Eq, Ord, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Risk {
+    Safe,
+    /// Loses nothing, but can block other work or fail on the rows that exist.
+    Caution,
+    Unknown,
+    /// Can lose data, or a name that running code still uses.
+    Destructive,
+}
+
+pub fn Risk.name(r: Risk) -> str {
+    match r { .Safe => "safe", .Caution => "caution", .Unknown => "unknown", .Destructive => "destructive" }
+}
+
+/// One statement of a migration.
+@derive(Eq, Show, std.Json)
+pub struct Step { pub sql: str, pub risk: Risk, pub reason: str }
+
+@derive(Copy, Eq)
+priv enum Kind { Word, Quoted, Literal, Mark }
+
+priv struct Token { kind: Kind, text: str, start: u64, end: u64 }
+
+priv fn Token.is(t: Token, word: str) -> bool { !(t.kind is .Quoted | .Literal) && t.text.eq_ignore_ascii_case(word) }
+
+priv fn Token.is_name(t: Token) -> bool { t.kind is .Word | .Quoted }
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 128 }
+
+/// The tokens of `src` without comments.
+priv fn tokens(src: str, dialect: sql.Dialect) -> Vec<Token> fails { sql.Error } {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        let end = sql.internal.skip_sql_span(src, i, dialect)?
+        let kind: Option<Kind> = .None
+        if end > i {
+            kind = match b { '-' | '/' => .None, '\'' | '$' => .Some(.Literal), _ => .Some(.Quoted) }
+        } else {
+            end = i + 1
+            if is_word_byte(b) {
+                while end < src.len() && is_word_byte(src.byte(end)) { end += 1 }
+                kind = .Some(if std.text.is_ascii_digit(b) { .Literal } else { .Word })
+            } else if b > ' ' { kind = .Some(.Mark) }
+        }
+        if kind is .Some(k) { out.push(Token { kind: k, text: src[i..end].clone(), start: i, end }) }
+        i = end
+    }
+    out
+}
+
+/// The statements of one migration. `created` holds the tables that the same plan creates: nobody
+/// uses those yet.
+priv fn assess(script: str, dialect: sql.Dialect, mut created: Vec<str>) -> Vec<Step> {
+    let .Ok(all) = try tokens(script, dialect) else {
+        return [Step { sql: script.trim(), risk: .Unknown, reason: "this SQL could not be read" }]
+    }
+    let out: Vec<Step> = []
+    let from: u64 = 0
+    while from < all.len() {
+        let to = from
+        while to < all.len() && !all[to].is(";") { to += 1 }
+        if to > from {
+            // Triggers and routines hold statements of their own, so no `;` after this is certain.
+            if all[from].is("CREATE") && from + 1 < to && !(all[from + 1].is("TABLE") || all[from + 1].is("INDEX") || all[from + 1].is("UNIQUE")) { to = all.len() }
+            let (risk, reason) = judge(all.view_of()[from..to], dialect, mut created)
+            out.push(Step { sql: script[all[from].start..all[to - 1].end].clone(), risk, reason })
+        }
+        from = to + 1
+    }
+    out
+}
+
+priv fn judge(ts: [Token], dialect: sql.Dialect, mut created: Vec<str>) -> (Risk, str) {
+    let unknown: (Risk, str) = (.Unknown, "not recognised")
+    if starts(ts, "CREATE TABLE") { return judge_table(ts, dialect, mut created) ?? unknown }
+    if starts(ts, "CREATE INDEX") { return judge_index(ts, 2, false, created) ?? unknown }
+    if starts(ts, "CREATE UNIQUE INDEX") { return judge_index(ts, 3, true, created) ?? unknown }
+    if ts[0].is("DROP") || ts[0].is("TRUNCATE") || ts[0].is("DELETE") { return (.Destructive, "removes what exists") }
+    if ts[0].is("UPDATE") || ts[0].is("REPLACE") { return (.Destructive, "overwrites rows") }
+    if starts(ts, "ALTER TABLE") {
+        for t in ts {
+            if t.is("DROP") { return (.Destructive, "removes what exists") }
+            if t.is("RENAME") { return (.Destructive, "running code may still use the old name") }
+        }
+        return judge_add_column(ts, created) ?? unknown
+    }
+    unknown
+}
+
+priv fn starts(ts: [Token], words: str) -> bool {
+    let i: u64 = 0
+    for word in words.split(" ") {
+        if i >= ts.len() || !ts[i].is(word) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The index after the `)` that closes the `(` at `open`, if there is one.
+priv fn after_group(ts: [Token], open: u64) -> Option<u64> {
+    if open >= ts.len() || !ts[open].is("(") { return .None }
+    let depth: u64 = 0
+    for i in open..ts.len() {
+        if ts[i].is("(") { depth += 1 }
+        if ts[i].is(")") { depth -= 1; if depth == 0 { return .Some(i + 1) } }
+    }
+    .None
+}
+
+/// `CREATE TABLE name (...)`, which touches no existing row.
+priv fn judge_table(ts: [Token], dialect: sql.Dialect, mut created: Vec<str>) -> Option<(Risk, str)> {
+    if ts.len() < 4 || !ts[2].is_name() { return .None }
+    let end = after_group(ts, 3)?
+    let rest = ts[end..]
+    let known = rest.len() == 0 || dialect is .Sqlite && (rest.len() == 1 && rest[0].is("STRICT") || rest.len() == 2 && starts(rest, "WITHOUT ROWID"))
+    if !known { return .None }
+    created.push(ts[2].text.clone())
+    if dialect is .Postgres {
+        for i in 4..end {
+            if ts[i].is("REFERENCES") && i + 1 < end && !created.contains(ts[i + 1].text) {
+                return .Some((.Caution, "briefly blocks writes to ${ts[i + 1].text}"))
+            }
+        }
+    }
+    .Some((.Safe, "adds a table"))
+}
+
+/// `CREATE [UNIQUE] INDEX name ON table (column [ASC | DESC], ...)`.
+priv fn judge_index(ts: [Token], at: u64, unique: bool, created: Vec<str>) -> Option<(Risk, str)> {
+    if ts.len() < at + 6 || !ts[at].is_name() || !ts[at + 1].is("ON") || !ts[at + 2].is_name() { return .None }
+    if after_group(ts, at + 3)? != ts.len() { return .None }
+    for i in at + 4..ts.len() - 1 { if !ts[i].is_name() && !ts[i].is(",") { return .None } }
+    if created.contains(ts[at + 2].text) { return .Some((.Safe, "indexes a new table")) }
+    .Some((.Caution, if unique { "blocks writes while it builds and fails on duplicate rows" } else { "blocks writes while it builds" }))
+}
+
+priv const TYPES: [str; 19] = [
+    "BIGINT", "BLOB", "BOOLEAN", "BYTEA", "DATE", "DOUBLE", "INT", "INTEGER", "JSON", "JSONB", "NUMERIC", "PRECISION", "REAL", "SMALLINT",
+    "TEXT", "TIMESTAMP", "TIMESTAMPTZ", "UUID", "VARCHAR",
+]
+
+/// `ALTER TABLE t ADD [COLUMN] c type [(n)] [NULL | NOT NULL] [DEFAULT literal]`.
+priv fn judge_add_column(ts: [Token], created: Vec<str>) -> Option<(Risk, str)> {
+    if ts.len() < 6 || !ts[2].is_name() || !ts[3].is("ADD") { return .None }
+    let i: u64 = if ts[4].is("COLUMN") { 5 } else { 4 }
+    if i + 1 >= ts.len() || !ts[i].is_name() || !is_type(ts[i + 1]) { return .None }
+    i += 2
+    while i < ts.len() && is_type(ts[i]) { i += 1 }
+    if i < ts.len() && ts[i].is("(") {
+        let end = after_group(ts, i)?
+        for k in i + 1..end - 1 { if !(ts[k].kind is .Literal) && !ts[k].is(",") { return .None } }
+        i = end
+    }
+    let required = false
+    let has_default = false
+    while i < ts.len() {
+        if starts(ts[i..], "NOT NULL") { required = true; i += 2 }
+        else if ts[i].is("NULL") { i += 1 }
+        else if ts[i].is("DEFAULT") && i + 1 < ts.len() && is_literal(ts[i + 1]) { has_default = true; i += 2 }
+        else { return .None }
+    }
+    if created.contains(ts[2].text) { return .Some((.Safe, "changes a new table")) }
+    if required && !has_default { return .Some((.Caution, "fails if the table has rows")) }
+    if required || has_default { return .Some((.Caution, "can rewrite the table")) }
+    .Some((.Safe, "adds an optional column"))
+}
+
+priv fn is_type(t: Token) -> bool {
+    for name in TYPES { if t.is(name) { return true } }
+    false
+}
+
+priv fn is_literal(t: Token) -> bool { t.kind is .Literal || t.is("TRUE") || t.is("FALSE") || t.is("NULL") }

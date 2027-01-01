@@ -1,0 +1,150 @@
+/// Ordered SQL migrations. A migration is a `sql.Migration`: a version, a name and its SQL.
+/// `schema_migrations` records the SHA-256 of each applied one.
+namespace stinger.db
+
+/// A row of `schema_migrations`.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct Applied { pub version: i64, pub name: str, pub checksum: str }
+
+/// What the database holds compared with the migrations of this program.
+@derive(Eq, Show, std.Json)
+pub struct Status {
+    pub applied: Vec<Applied>,
+    /// Not applied yet, as `version name`.
+    pub pending: Vec<str>,
+    /// Applied, but this program has other SQL for them.
+    pub edited: Vec<str>,
+    /// Pending below a version that is applied, or not in rising order.
+    pub misplaced: Vec<str>,
+    /// Applied, but unknown to this program, such as those of a newer release.
+    pub unknown: Vec<str>,
+}
+
+pub fn Status.is_current(s: Status) -> bool { s.pending.is_empty() && s.edited.is_empty() && s.misplaced.is_empty() }
+
+/// Reads only. A database without the table has no applied migrations.
+pub fn status(migrations: [sql.Migration]) -> Status needs { sql.Db } fails { sql.Error } {
+    let exists = if sql.Db.dialect() is .Sqlite {
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations'"
+    } else { "SELECT count(*) FROM pg_class WHERE oid = to_regclass('schema_migrations')" }
+    let out = Status { applied: [], pending: [], edited: [], misplaced: [], unknown: [] }
+    if sql.scalar<i64>(exists, [])? > 0 {
+        out.applied = sql.query_as<Applied>("SELECT version, name, checksum FROM schema_migrations ORDER BY version", [])?
+    }
+    let newest: i64 = 0
+    for a in out.applied {
+        newest = std.num.max(newest, a.version)
+        if migrations.find_index({ m => m.version == a.version }) is .None { out.unknown.push("${a.version} ${a.name}") }
+    }
+    let before: i64 = 0
+    for m in migrations {
+        let label = "${m.version} ${m.name}"
+        let recorded = out.applied.find_index({ a => a.version == m.version })
+        if m.version <= before || recorded is .None && m.version < newest { out.misplaced.push(label.clone()) }
+        match recorded {
+            .None => out.pending.push(label),
+            .Some(i) => if out.applied[i].checksum != sql.Migration.checksum(m.up) { out.edited.push(label) },
+        }
+        before = m.version
+    }
+    out
+}
+
+/// The schema is not the one this program was written for.
+@derive(Eq)
+pub struct NotCurrent { pub status: Status }
+
+impl std.Show for NotCurrent { fn show(e: Self, mut out: str) { out.push(e.status.complaint()) } }
+
+/// What keeps the database from being current, for a person.
+pub fn Status.complaint(s: Status) -> str {
+    let out = "The database does not match this program."
+    describe(mut out, "Pending", s.pending)
+    describe(mut out, "Edited after they were applied", s.edited)
+    describe(mut out, "Out of order", s.misplaced)
+    out
+}
+
+priv fn describe(mut out: str, what: str, items: Vec<str>) {
+    if !items.is_empty() { out.push(" $what: ${std.text.join(items, ", ")}.") }
+}
+
+/// Fails unless every migration is applied and unchanged. A server calls this before it listens,
+/// and never changes the schema itself.
+pub fn ensure_current(migrations: [sql.Migration]) needs { sql.Db } fails { NotCurrent, sql.Error } {
+    let s = status(migrations)?
+    if !s.is_current() { fail NotCurrent { status: s } }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Pending { pub version: i64, pub name: str, pub checksum: str, pub steps: Vec<Step> }
+
+/// What [[migrate]] would do now.
+@derive(Eq, Show, std.Json)
+pub struct Plan {
+    /// The database, without credentials.
+    pub target: str,
+    pub status: Status,
+    pub pending: Vec<Pending>,
+    /// The highest risk of any step.
+    pub risk: Risk,
+    /// Covers the target, everything applied and every pending statement, so an approval of this
+    /// plan is worth nothing for another.
+    pub hash: str,
+}
+
+pub fn Plan.needs_approval(p: Plan) -> bool { p.risk is .Unknown | .Destructive }
+
+pub fn plan(migrations: [sql.Migration]) -> Plan needs { sql.Db } fails { sql.Error } {
+    let dialect = sql.Db.dialect()
+    let target = if dialect is .Sqlite { sql.query_one<Lite.File>("PRAGMA database_list", [])?.file }
+        else { sql.scalar<str>("SELECT current_database()::text", [])? }
+    let p = Plan { target, status: status(migrations)?, pending: [], risk: .Safe, hash: "" }
+    let created: Vec<str> = []
+    for m in migrations {
+        if p.status.applied.find_index({ a => a.version == m.version }) is .Some { continue }
+        let steps = assess(m.up, dialect, mut created)
+        for s in steps { p.risk = std.num.max(p.risk, s.risk) }
+        p.pending.push(Pending { version: m.version, name: m.name.clone(), checksum: sql.Migration.checksum(m.up), steps })
+    }
+    p.hash = std.enc.hex_32(std.crypto.sha256(std.json.encode(p)))
+    p
+}
+
+@derive(sql.Row)
+priv struct Lite.File { file: str }
+
+@derive(Eq, Show)
+pub enum Refused {
+    /// Applied migrations were edited, or versions are out of order. Nothing can approve this.
+    History { status: Status },
+    /// The plan needs approval, or the approval given was for another plan.
+    Approval { plan: Plan, given: bool },
+    /// The database refused a migration. All of them were rolled back.
+    Failed { migration: str, cause: sql.Error },
+}
+
+/// Applies everything pending in one transaction and returns the versions. `approval` is the
+/// [[Plan.hash]] someone reviewed, or "".
+///
+/// Processes that start together take turns: one applies the migrations and the others then find
+/// nothing to do. The plan is made again under that lock, so it cannot change after the check.
+pub fn migrate(migrations: [sql.Migration], approval: str = "") -> Vec<i64> needs { sql.Db } fails { Refused, sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<i64> {
+        provide { sql.InTx(tx.id()) } {
+            // SQLite already holds the write lock here. Any number works if everyone uses it.
+            if sql.Db.dialect() is .Postgres { let _ = sql.exec("SELECT pg_advisory_xact_lock(7310863284761)", [])? }
+            let p = plan(migrations)?
+            if !p.status.edited.is_empty() || !p.status.misplaced.is_empty() { fail Refused.History { status: p.status } }
+            let done: Vec<i64> = []
+            if p.pending.is_empty() { return done }
+            if approval != p.hash && (approval != "" || p.needs_approval()) { fail Refused.Approval { plan: p, given: approval != "" } }
+            for m in migrations {
+                if p.pending.find_index({ x => x.version == m.version }) is .None { continue }
+                if (try sql.migrate([m.clone()])) is .Err(cause) { fail Refused.Failed { migration: "${m.version} ${m.name}", cause } }
+                done.push(m.version)
+            }
+            done
+        }
+    })?
+}

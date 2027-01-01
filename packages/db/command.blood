@@ -1,0 +1,94 @@
+/// The `db` commands. An app offers them from its own program, so the binary that is deployed can
+/// review and apply exactly the migrations it was built with.
+namespace stinger.db
+
+const USAGE: str = "Use: db status | db plan | db migrate [--approve HASH]. Add --json for JSON."
+
+/// What a command prints. `code` is stable, `data` is its result.
+priv struct Reply { ok: bool, code: str, message: str, text: str = "", data: str = "null" }
+
+/// Runs `db <args>` and returns the exit status: 0 for success, 1 when refused, failed or not up to
+/// date, 2 for a command line that makes no sense.
+///
+/// With `--json`, standard output is one object: `ok`, `code`, `message`, `data`.
+pub fn command(args: Vec<str>, migrations: [sql.Migration]) -> u8 needs { sql.Db, std.sys.Stdio } fails { std.sys.IoError } {
+    let json = args.contains("--json")
+    let words = args.filter { a => a != "--json" }
+    let r = try { answer(words, migrations)? } catch {
+        e => Reply { ok: false, code: "database", message: "The database did not answer as expected (${reason(e)}). Check that it runs and that DATABASE_URL is right." },
+    }
+    if json {
+        std.sys.Stdio.write_out("{\"ok\":${r.ok},\"code\":${std.json.encode(r.code)},\"message\":${std.json.encode(r.message)},\"data\":${r.data}}\n")?
+    } else {
+        std.sys.Stdio.write_out(r.text)?
+        if r.ok { std.sys.Stdio.write_out("${r.message}\n")? } else { std.sys.Stdio.eprintln(r.message) }
+    }
+    if r.ok { 0 } else if r.code == "usage" { 2 } else { 1 }
+}
+
+priv fn answer(words: [str], migrations: [sql.Migration]) -> Reply needs { sql.Db } fails { sql.Error } {
+    let approval = ""
+    let known = words.len() == 1 && (words[0] == "status" || words[0] == "plan" || words[0] == "migrate")
+    if words.len() == 3 && words[0] == "migrate" && words[1] == "--approve" && words[2] != "" {
+        known = true
+        approval = words[2].clone()
+    }
+    if !known { return Reply { ok: false, code: "usage", message: USAGE } }
+    match words[0] {
+        "status" => {
+            let s = status(migrations)?
+            let data = std.json.encode(s)
+            if s.is_current() { Reply { ok: true, code: "current", message: "Up to date: ${s.applied.len()} applied.", data } }
+            else { Reply { ok: false, code: "not_current", message: s.complaint(), data } }
+        },
+        "plan" => {
+            let p = plan(migrations)?
+            Reply { ok: true, code: "planned", message: p.advice(), text: p.text(), data: std.json.encode(p) }
+        },
+        _ => try {
+            let done = migrate(migrations, approval)?
+            let list = std.text.join(["$v" for v in done], ", ")
+            Reply { ok: true, code: "migrated", message: if done.is_empty() { "Nothing to apply." } else { "Applied $list." }, data: std.json.encode(done) }
+        } catch {
+            Refused.History { status: s } => Reply { ok: false, code: "history", message: "Refused. ${s.complaint()} Restore the original SQL and add a new migration instead.", data: std.json.encode(s) },
+            Refused.Approval { plan: p, given } => {
+                let why = if given { "Refused: that approval is for another plan." } else { "Refused: this plan needs approval." }
+                Reply { ok: false, code: "approval_required", message: "$why ${p.advice()}", text: p.text(), data: std.json.encode(p) }
+            },
+            Refused.Failed { migration, cause } => Reply { ok: false, code: "failed", message: "Migration $migration failed: ${reason(cause)}. Nothing was changed." },
+            e => fail e,
+        },
+    }
+}
+
+/// The steps with their risk, for a person.
+pub fn Plan.text(p: Plan) -> str {
+    let out = "Database: ${if p.target == "" { "in memory" } else { p.target }}\n"
+    for m in p.pending {
+        out.push("\n${m.version} ${m.name}\n")
+        for s in m.steps { out.push("  [${s.risk.name()}] ${s.reason}\n    ${s.sql.replace("\n", "\n    ")}\n") }
+    }
+    if !p.pending.is_empty() { out.push("\n") }
+    out
+}
+
+/// What to do about the plan.
+pub fn Plan.advice(p: Plan) -> str {
+    if !p.status.edited.is_empty() || !p.status.misplaced.is_empty() { return p.status.complaint() }
+    if p.pending.is_empty() { return "Nothing is pending." }
+    if p.needs_approval() { return "Risk: ${p.risk.name()}. To apply exactly this plan: db migrate --approve ${p.hash}" }
+    "Risk: ${p.risk.name()}. To apply it: db migrate"
+}
+
+/// A database error in words.
+pub fn reason(e: sql.Error) -> str {
+    match e {
+        .Connection => "no connection",
+        .Busy => "it is busy, perhaps with another migration",
+        .Timeout => "it took too long",
+        .Syntax { at } => "syntax error at byte $at of a statement",
+        .Usage => "the SQL names something that does not exist, or that a migration may not do",
+        .UniqueViolation | .ForeignKeyViolation | .Constraint => "existing rows break a constraint",
+        _ => "$e",
+    }
+}

@@ -1,0 +1,55 @@
+/// A database for one test.
+namespace stinger.db
+
+/// The migrated schema in a transaction that is always rolled back, so nothing a test does stays,
+/// even if it crashes. On PostgreSQL the tables live in a schema of their own, so tests may share
+/// one database and run at the same time. On SQLite, use it over `sql.sqlite.Memory`.
+///
+///     provide { sql.sqlite.Memory, stinger.db.TestDb(migrations()) } { ... }
+///
+/// The code under test shares one connection and its transactions become savepoints, so a test
+/// about several connections needs a database it can really commit to.
+pub layer TestDb(migrations: Vec<sql.Migration>): sql.Db needs { sql.Db } fails { sql.Error } {
+    let tx: u64 = open_test(migrations)?
+    defer close_test(tx)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if scope is .In(_) { return sql.Db.run(.In(tx), kind, s, params, stmt_id)? }
+        // A failed statement undoes only itself. Without this, PostgreSQL gives up the transaction.
+        let mark = open_mark(tx)?
+        let out = try sql.Db.run(.In(tx), kind, s, params, stmt_id)
+        if out.is_err() { sql.Db.run_savepoint(tx, .Rollback, mark)? }
+        sql.Db.run_savepoint(tx, .Release, mark)?
+        out?
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { open_mark(tx)? }
+    fn commit(mark: u64) fails { sql.Error } { sql.Db.run_savepoint(tx, .Release, mark)? }
+    fn rollback(mark: u64) fails { sql.Error } {
+        sql.Db.run_savepoint(tx, .Rollback, mark)?
+        sql.Db.run_savepoint(tx, .Release, mark)?
+    }
+}
+
+priv fn open_mark(tx: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let mark = std.sync.next_unique_id()
+    sql.Db.run_savepoint(tx, .Save, mark)?
+    mark
+}
+
+priv fn open_test(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
+    let tx = sql.Db.begin(.Immediate)?
+    errdefer close_test(tx)
+    provide { sql.InTx(tx) } {
+        if sql.Db.dialect() is .Postgres {
+            let schema = "stinger_test_${std.sync.next_unique_id()}_${sql.scalar<i64>("SELECT pg_backend_pid()::bigint", [])?}"
+            let _ = sql.exec("CREATE SCHEMA $schema", [])?
+            let _ = sql.exec("SET LOCAL search_path TO $schema", [])?
+        }
+        let _ = sql.migrate(migrations)?
+    }
+    tx
+}
+
+priv fn close_test(tx: u64) needs { sql.Db } { let _ = (try sql.Db.rollback(tx)).ok() }

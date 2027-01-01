@@ -1,0 +1,39 @@
+namespace stinger.db
+
+/// Runs one `db` command line on migrations that end in a destructive one.
+fn run(line: str) -> (u8, str) needs { sql.Db, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    std.sys.Stdio.CaptureControl.clear_stderr()
+    let status = command(line.split(" "), [notes(), drop_notes()])?
+    (status, "${std.sys.Stdio.CaptureControl.stdout_text()?}${std.sys.Stdio.CaptureControl.stderr_text()?}")
+}
+
+@derive(std.Json)
+struct Output<T> { ok: bool, code: str, message: str, data: T }
+
+test "the db commands explain themselves and set the exit status" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        let (pending, text) = run("status")?
+        assert pending == 1
+        assert text.contains("Pending: 1 create_notes, 2 drop_notes.")
+
+        let (planned, preview) = run("plan")?
+        assert planned == 0
+        for part in ["[safe] adds a table", "[destructive] removes what exists", "DROP TABLE notes"] { assert preview.contains(part) }
+
+        let (refused, why) = run("migrate --json")?
+        assert refused == 1
+        let reply = std.json.decode<Output<Plan>>(why)?
+        assert (reply.ok, reply.code) == (false, "approval_required")
+        assert preview.contains(reply.data.hash)
+
+        let (wrong, other) = run("migrate --approve 1234")?
+        assert wrong == 1
+        assert other.contains("that approval is for another plan")
+        assert run("migrate --approve ${reply.data.hash}")? == (0, "Applied 1, 2.\n")
+        assert run("migrate")? == (0, "Nothing to apply.\n")
+        assert run("status")? == (0, "Up to date: 2 applied.\n")
+        assert run("status extra")?.0 == 2
+        assert run("drop")?.0 == 2
+    }
+}

@@ -1,0 +1,184 @@
+/// Every behavior of the database runs on SQLite and on PostgreSQL.
+namespace stinger.db
+
+fn m(version: i64, name: str, up: str) -> sql.Migration { sql.Migration { version, name: name.clone(), up: up.clone() } }
+
+fn notes() -> sql.Migration { m(1, "create_notes", "CREATE TABLE notes (id BIGINT PRIMARY KEY, title TEXT NOT NULL UNIQUE);") }
+fn add_body() -> sql.Migration { m(2, "add_body", "ALTER TABLE notes ADD COLUMN body TEXT;") }
+fn drop_notes() -> sql.Migration { m(2, "drop_notes", "DROP TABLE notes;") }
+
+fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>("SELECT count(*) FROM $table", [])? }
+
+fn applies_pending_once() needs { sql.Db } fails { sql.Error, Refused, NotCurrent } {
+    assert status([notes()])?.pending == ["1 create_notes"]
+    assert migrate([notes()])? == [1]
+    assert migrate([notes(), add_body()])? == [2]
+    assert migrate([notes(), add_body()])?.is_empty()
+    ensure_current([notes(), add_body()])?
+    // An older release still runs while a newer one is being rolled out.
+    ensure_current([notes()])?
+    assert status([notes()])?.unknown == ["2 add_body"]
+}
+
+fn refuses_pending_and_edited() needs { sql.Db } fails { sql.Error, Refused } {
+    assert (try { ensure_current([notes()])?; "started" } catch { NotCurrent { status: s } => "${NotCurrent { status: s }}", e => fail e })
+        == "The database does not match this program. Pending: 1 create_notes."
+    let _ = migrate([notes()])?
+    let edited = notes()
+    edited.up.push(" -- changed")
+    assert status([edited.clone()])?.edited == ["1 create_notes"]
+    let pending = [edited.clone(), add_body()]
+    let hash = plan(pending)?.hash
+    assert (try { migrate(pending, hash)?; false } catch { Refused.History { .. } => true, e => fail e })
+    assert (try { ensure_current([edited.clone()])?; false } catch { NotCurrent { .. } => true, e => fail e })
+}
+
+fn refuses_out_of_order() needs { sql.Db } fails { sql.Error, Refused } {
+    let _ = migrate([notes()])?
+    let _ = migrate([notes(), m(5, "later", "CREATE TABLE later (id BIGINT);")])?
+    let merged = [notes(), m(3, "merged", "CREATE TABLE merged (id BIGINT);"), m(5, "later", "CREATE TABLE later (id BIGINT);")]
+    assert status(merged)?.misplaced == ["3 merged"]
+    assert (try { migrate(merged)?; false } catch { Refused.History { .. } => true, e => fail e })
+}
+
+/// How [[migrate]] answers: what was applied, or why not.
+fn outcome(migrations: [sql.Migration], approval: str) -> str needs { sql.Db } fails { sql.Error } {
+    try { "applied ${migrate(migrations, approval)?.len()}" } catch {
+        Refused.Approval { given, .. } => if given { "other plan" } else { "needs approval" },
+        Refused.History { .. } => "history",
+        Refused.Failed { migration, .. } => "failed $migration",
+        e => fail e,
+    }
+}
+
+fn destructive_needs_this_approval() needs { sql.Db } fails { sql.Error } {
+    assert outcome([notes()], "")? == "applied 1"
+    let _ = sql.exec("INSERT INTO notes VALUES (1, 'kept')", [])?
+    let p = plan([notes(), drop_notes()])?
+    assert p.risk is .Destructive
+    assert outcome([notes(), drop_notes()], "")? == "needs approval"
+    assert outcome([notes(), drop_notes()], "yes")? == "other plan"
+
+    // The plan changes in any way: other SQL, one more migration, or another history.
+    let other = drop_notes()
+    other.up = "DROP TABLE  notes;"
+    let more = [notes(), drop_notes(), m(3, "more", "CREATE TABLE more (id BIGINT);")]
+    assert outcome([notes(), other], p.hash)? == "other plan"
+    assert outcome(more, p.hash)? == "other plan"
+    let _ = sql.exec("UPDATE schema_migrations SET name = 'renamed' WHERE version = 1", [])?
+    assert outcome([notes(), drop_notes()], p.hash)? == "other plan"
+    let _ = sql.exec("UPDATE schema_migrations SET name = 'create_notes' WHERE version = 1", [])?
+    assert count("notes")? == 1
+
+    assert outcome([notes(), drop_notes()], p.hash)? == "applied 1"
+}
+
+fn a_failure_undoes_everything() needs { sql.Db } fails { sql.Error } {
+    let broken = [notes(), m(2, "broken", "CREATE TABLE other (id BIGINT); INSERT INTO missing VALUES (1);")]
+    assert outcome(broken, plan(broken)?.hash)? == "failed 2 broken"
+    assert status(broken)?.applied.is_empty()
+    assert outcome([notes()], "")? == "applied 1"
+}
+
+fn two_then_duplicate() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        let _ = tx.exec(sql"INSERT INTO notes VALUES (2, ${"two"})")?
+        let _ = tx.exec(sql"INSERT INTO notes VALUES (1, ${"again"})")?
+    })?
+}
+
+fn test_databases_roll_back() needs { sql.Db } fails { sql.Error } {
+    provide { TestDb([notes()]) } {
+        let insert = "INSERT INTO notes VALUES (1, 'one')"
+        assert sql.exec(insert, [])? == 1
+        assert (try sql.exec(insert, [])) is .Err(.UniqueViolation)
+        // The failed statement did not end the test's transaction.
+        assert count("notes")? == 1
+        assert (try two_then_duplicate()) is .Err(.UniqueViolation)
+        assert count("notes")? == 1
+    }
+    assert status([notes()])?.applied.is_empty()
+}
+
+/// Gives each behavior an empty database of its own.
+fn every_behavior() needs { sql.Db } fails { sql.Error, Refused, NotCurrent } {
+    provide { TestDb([]) } { applies_pending_once()? }
+    provide { TestDb([]) } { refuses_pending_and_edited()? }
+    provide { TestDb([]) } { refuses_out_of_order()? }
+    provide { TestDb([]) } { destructive_needs_this_approval()? }
+    provide { TestDb([]) } { a_failure_undoes_everything()? }
+    test_databases_roll_back()?
+}
+
+test "migrations and test databases on sqlite" {
+    provide { std.sys.Host, sql.sqlite.Memory } { every_behavior()? }
+}
+
+/// The URL of a PostgreSQL server these tests may create databases on.
+fn server_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
+}
+
+@tag("postgres")
+test "migrations and test databases on postgres" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(server_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { every_behavior()? }
+    }
+}
+
+fn migrated_count(migrations: [sql.Migration]) -> u64 needs { sql.Db } {
+    let done: Option<Vec<i64>> = try { migrate(migrations)? }
+    match done { .Some(versions) => versions.len(), .None => 99 }
+}
+
+/// Migrates from several connections at once and returns how many migrations each applied, sorted.
+fn race_migrations() -> Vec<u64> needs { sql.Db, std.tasks.Tasks } {
+    let both = [notes(), add_body()]
+    let counts: Vec<u64> = []
+    scope {
+        let racers = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..6 { racers.push_linear(fork { migrated_count(both) }) }
+        for r in move racers { counts.push(r.join_ok()) }
+    }
+    counts.sort()
+    counts
+}
+
+@tag("postgres")
+test "processes that start together migrate once on postgres" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Disabled } {
+        let name = "stinger_race_${std.sys.Process.pid()}"
+        let server = sql.pg.Pool.open_url(server_url())?
+        defer server.close()
+        provide { sql.pg.Pooled(server) } {
+            let _ = sql.exec("CREATE DATABASE $name", [])?
+            defer { let _ = (try sql.exec("DROP DATABASE $name WITH (FORCE)", [])).ok() }
+            let parts = server_url().split("/")
+            let pool = sql.pg.Pool.open_url("${std.text.join(parts.slice(0, parts.len() - 1), "/")}/$name")?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                assert race_migrations() == [0, 0, 0, 0, 0, 2]
+            }
+        }
+    }
+}
+
+test "processes that start together migrate once on sqlite" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("stinger")?
+        defer dir.close() ?? ()
+        let file = dir.join("app.db")?
+        let both = [notes(), add_body()]
+        let counts: Vec<u64> = []
+        scope {
+            // Each opens the file for itself, as a process would.
+            let racers = Vec.new_linear<std.tasks.Task<u64, sql.Error>>()
+            for _ in 0..4 { racers.push_linear(fork { provide { sql.sqlite.Open(file, .{}) } { migrated_count(both) } }) }
+            for r in move racers { counts.push(match r.join() { .Ok(n) => n, .Err(_) => 98 }) }
+        }
+        counts.sort()
+        assert counts == [0, 0, 0, 2]
+    }
+}
