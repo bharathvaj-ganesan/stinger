@@ -30,8 +30,11 @@ An object has a `version` that is new with every write. `read` fails with `Chang
 | `GET /folders/download?path=` | A ZIP archive, of everything without `path` |
 | `DELETE /folders?path=` | Everything in the folder |
 
-- **All files are in one space, as in Groot.** Whoever is signed in can read, replace and delete each of them. An app
-  with users who must not do that needs routes of its own.
+- **Each account has files of its own**, at `accounts/ID/` in the storage. The API shows that folder as the root, and
+  nothing else, to administrators as well. `stinger.files.Space.Live(shared: bool)` decides it: with `true` all callers share
+  one space, as in Groot, and each can read, replace and delete everything. In an app with `stinger.start` this is
+  `shared_files: true` in its `Config`. Another rule, such as a folder for each team, is another layer of `Space`.
+- Changing between the two moves nothing: files that were shared stay at the root of the storage.
 - Downloads are attachments. `inline=true` shows pictures, sound, film and plain text. Any other type, such as HTML, SVG,
   PDF, scripts and styles, is sent as `application/octet-stream`, so nothing stored can run in the app's origin.
 - A form on another site can send an upload. `stinger.http.Stack` refuses it when it comes with a cookie.
@@ -53,7 +56,7 @@ takes three. Linux has room for the longest key, and macOS refuses long ones wit
 
 ```blood
 provide {
-    stinger.files.Files.Disk("data/files"), stinger.files.Sender.Streaming(.{}), stinger.files.Api.Live, ...
+    stinger.files.Files.Disk("data/files"), stinger.files.Sender.Streaming(.{}), stinger.files.Space.Live(false), stinger.files.Api.Live, ...
 } { stinger.http.serve(8080)? }
 ```
 

@@ -73,7 +73,7 @@ pub struct Rerun { pub id: str, pub new_id: Option<str>, pub error: Option<str> 
 @derive(std.Json, Copy, Eq, Show)
 pub struct Purged { pub deleted: u64 }
 
-@derive(http.Api, stinger.http.Declared)
+@derive(http.Api, stinger.http.Declared, stinger.page.Calls)
 pub service Admin {
     /// The newest jobs first, 50 unless `limit` says otherwise. `search` finds part of a name or an
     /// ID, and `from` and `to` are RFC 3339 times of creation.

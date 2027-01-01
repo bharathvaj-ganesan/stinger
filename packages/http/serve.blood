@@ -21,6 +21,8 @@ pub struct ServeOptions {
     pub drain_ms: u64 = 10_000,
     /// How long a request may take to arrive, and a connection to wait for the next one.
     pub idle_ms: u64 = 60_000,
+    /// How long the headers of a request may take once its first bytes are here.
+    pub head_ms: u64 = 10_000,
     /// Bytes that all bodies over the default limit may have in memory together. The process can take
     /// about twice that, since a buffer grows by doubling. It is at least the largest limit of a route.
     pub max_body_memory: u64 = 268_435_456,
@@ -92,16 +94,18 @@ priv fn answer_all(move server: http.BoundServer, signals: std.sys.SignalWatcher
     fails { std.sys.IoError, BadRoutes } {
     let limits = Limits {
         ordinary: Guarded.max_body(http.NO_ROUTE), memory: std.num.max(options.max_body_memory, largest_body(router)),
-        pace: options.min_pace, window_ms: std.num.max(1000, options.pace_window_ms), idle_ms: options.idle_ms,
+        pace: options.min_pace, window_ms: std.num.max(1000, options.pace_window_ms), head_ms: options.head_ms, idle_ms: options.idle_ms,
+        connections: options.max_connections - options.max_connections / 8,
     }
     provide { TrackedBodies(limits) } { scope {
         let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..workers { running.push_linear(fork { work(lane, router) }) }
+        for i in 0..workers + 1 { running.push_linear(fork { if i == 0 { ask_who(lane) } else { work(lane, router) } }) }
         defer join(move running)
         // Ends the workers on every way out. They finish the request they have.
         defer lane.jobs.close()
+        defer lane.heads.close()
         provide {
-            Connections, Watched, Timed, Counted, Ending(options.linger_ms), Workers(lane, signals), Entry(router), http.SseHub.None,
+            Connections, Watched, Timed, Counted, Ending(options.linger_ms), Workers(lane, signals), Entry(router, lane), http.SseHub.None,
             http.Ticker.None, http.PipeLane.None,
         } {
             try { server.run_on_signals(signals)? } catch {
@@ -114,13 +118,14 @@ priv fn answer_all(move server: http.BoundServer, signals: std.sys.SignalWatcher
 
 /// Sends every request to a worker, which finds the route. It answers a request itself only when
 /// the head already settles it.
-priv layer Entry(router: http.Router): http.Exchange needs { http.App, Guarded, Peers, Streams, Bodies, std.sys.Clock } {
+priv layer Entry(router: http.Router, lane: Lane): http.Exchange needs { http.App, Guarded, Peers, Streams, Bodies, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..METHODS.len() { b.add_with_plan(METHODS[i], "/*path", i.to_u32(), .Worker {})? }
     }
 
     /// Refuses a body before reading it, if it is too large or there is no room for it.
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        Bodies.headed(meta.conn_id)
         let size = req.head.content_length
         if size == 0 && !req.head.chunked { return .Proceed }
         let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
@@ -140,7 +145,19 @@ priv layer Entry(router: http.Router): http.Exchange needs { http.App, Guarded, 
             set_peer(mut head, Peers.of(meta.conn_id))
             return .Reply(http.dispatch(router, mut head))
         }
-        if size <= large || Bodies.admit(meta.conn_id, size, req.rx.len(), now_ms()) { return .Proceed }
+        if size <= large { return .Proceed }
+        // Somebody who shows nothing is refused at once. To look at what the others show can take a
+        // while, and this thread serves everybody, so their body begins to arrive meanwhile.
+        let shows = req.header("Cookie").is_some() || req.header("Authorization").is_some()
+        let known = Guarded.is_public(route) || !shows && Guarded.admits(route, req)
+        if !known && !shows {
+            Bodies.refused(meta.conn_id)
+            return .Reply(problem(401, "unauthenticated", "This needs a signed-in caller.").answer.with_header("WWW-Authenticate", "Bearer"))
+        }
+        if Bodies.admit(meta.conn_id, meta.request_id, size, req.rx.len(), known, now_ms()) {
+            if known { return .Proceed }
+            if lane.heads.try_send(Head { conn: meta.conn_id, request: meta.request_id, route, req: req.clone() }) is .Ok(_) { return .Proceed }
+        }
         Bodies.refused(meta.conn_id)
         .Reply(problem(503, "too_many_uploads", "Too much is being uploaded from your address. Try again when it is done.").answer.with_header("Retry-After", "10"))
     }
@@ -157,20 +174,25 @@ priv layer Entry(router: http.Router): http.Exchange needs { http.App, Guarded, 
 /// A request on its way to a worker, with the means to answer it.
 priv linear struct Job { job: http.OffloadJob<http.Outcome>, req: http.Request, id: u64 }
 
+/// The headers of an upload whose sender has to be known.
+priv struct Head { conn: http.ConnId, request: u64, route: u32, req: http.Request }
+
 /// The queue between the connection thread and the workers.
 priv struct Lane {
     jobs: std.sync.Channel<Job>,
+    heads: std.sync.Channel<Head>,
     /// Takes the answers back. The server sets it when it starts.
     answers: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>,
     capacity: u64,
 }
 
 priv fn Lane.new(capacity: u64) -> Lane {
-    Lane { jobs: std.sync.Channel.new<Job>(capacity), answers: std.sync.Mutex.new<Option<http.OffloadQueue<http.Outcome>>>(.None), capacity }
+    Lane { jobs: std.sync.Channel.new<Job>(capacity), heads: std.sync.Channel.new<Head>(capacity), answers: std.sync.Mutex.new<Option<http.OffloadQueue<http.Outcome>>>(.None), capacity }
 }
 
 priv fn Lane.release(move lane: Lane) {
-    let Lane { jobs, answers, .. } = move lane
+    let Lane { jobs, heads, answers, .. } = move lane
+    heads.close_drain({ move _h => () })
     jobs.close_drain({ move j => cancel(move j) })
     if move std.sync.Mutex.into_inner(move answers) is .Some(q) { q.release() }
 }
@@ -190,6 +212,14 @@ priv fn work(lane: Lane, router: http.Router) needs { http.App, Streams, Bodies 
         Bodies.release(id)
         // The server has stopped waiting when this is refused.
         if job.complete(move answer).is_err() { Streams.close(id) }
+    }
+}
+
+/// Finds out who sends large bodies while they arrive.
+priv fn ask_who(lane: Lane) needs { Guarded, Bodies } {
+    while true {
+        let h = lane.heads.recv() catch { std.sync.ChannelClosed { .. } => return }
+        Bodies.answer(h.conn, h.request, Guarded.admits(h.route, h.req))
     }
 }
 

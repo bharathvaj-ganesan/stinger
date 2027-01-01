@@ -29,7 +29,7 @@ fn upload(folder: str, files: [(str, str, str)]) -> http.Response needs { http.A
 fn list(query: str = "") -> Listing needs { http.App } fails { std.json.Bad } { std.json.decode<Listing>(text_of(send(.Get, "/files$query")))? }
 
 test "upload, list, download, rename and delete" {
-    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
         let res = upload("/docs/", [("b.txt", "text/plain", "Hello"), ("a.csv", "text/csv", "1,2")])
         assert res.status == 200
         let done = std.json.decode<Uploaded>(text_of(res))?
@@ -81,7 +81,7 @@ test "upload, list, download, rename and delete" {
 }
 
 test "only signed-in callers may use the API" {
-    provide { stinger.http.TestHost, stinger.http.Auth.Nobody, Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+    provide { stinger.http.TestHost, stinger.http.Auth.Nobody, Files.Memory, Sender.Buffered(MAX_BUFFERED), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
         let _ = Files.put(key("a")?, "secret")?
         for rule in rules() {
             assert rule.access is .Session
@@ -93,7 +93,7 @@ test "only signed-in callers may use the API" {
 }
 
 test "bad paths and forms are refused before anything is stored" {
-    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
         for bad in ["..", "../a", "%2e%2e/a", "a/%2e%2e/b", "a%2f..%2fb", "a%5cb", "a%00b", "a//b", "a%0d%0ab"] {
             for path in ["/files/download?path=$bad", "/folders/download?path=$bad", "/files?folder=$bad"] { assert code_of(send(.Get, path))? == "validation_failed" }
             assert code_of(send(.Delete, "/folders?path=$bad"))? == "validation_failed"
@@ -126,7 +126,7 @@ layer Auth.Cookie: stinger.http.Auth {
 }
 
 test "another site cannot upload or make folders with someone's cookie" {
-    provide { stinger.http.TestHost, Auth.Cookie, Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+    provide { stinger.http.TestHost, Auth.Cookie, Files.Memory, Sender.Buffered(MAX_BUFFERED), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
         let text = form("", [("a", "text/plain", "x")])
         for (headers, want) in [
             ("Cookie: session=ada\r\nSec-Fetch-Site: cross-site\r\nOrigin: https://evil.example", 403u16),
@@ -152,7 +152,7 @@ test "another site cannot upload or make folders with someone's cookie" {
 }
 
 test "a stored page, picture with scripts or program cannot run in this origin" {
-    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
         for kind in ["text/html", "TEXT/HTML; charset=utf-8", "image/svg+xml", "application/xhtml+xml", "text/xml", "text/javascript", "text/css", "application/pdf", "nonsense"] {
             let _ = Files.put(key("evil")?, "<script>alert(1)</script>", kind)?
             for query in ["", "&inline=true"] {
@@ -181,7 +181,7 @@ test "file names in headers" {
 }
 
 test "ranges and conditions" {
-    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
         let path = "/files/download?path=a"
         let _ = Files.put(key("a")?, "0123456789", "text/plain")?
         let etag = send(.Get, path).header("ETag") ?? ""
@@ -215,7 +215,7 @@ test "ranges and conditions" {
 }
 
 test "what is too large for a server without streams is refused" {
-    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(10), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Buffered(10), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
         let _ = Files.put(key("a")?, "0123456789a")?
         assert code_of(send(.Get, "/files/download?path=a"))? == "too_large_to_send"
         assert text_of(send(.Get, "/files/download?path=a", "Range: bytes=1-10")) == "123456789a"
@@ -238,7 +238,7 @@ layer Files.Broken: Files {
 fn broken() -> Fault { .Unavailable { cause: "/srv/secret: gone" } }
 
 test "a failing storage is a 503 that says nothing about the server" {
-    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Broken, Sender.Buffered(MAX_BUFFERED), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Broken, Sender.Buffered(MAX_BUFFERED), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
         for path in ["/files", "/files/download?path=a", "/folders/download"] {
             let res = send(.Get, path)
             assert res.status == 503

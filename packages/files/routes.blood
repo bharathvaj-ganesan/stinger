@@ -1,8 +1,6 @@
 /// The storage API. An app mounts it, for example at `/storage`.
 ///
-/// All files are in one space: whoever is signed in can read, replace and delete every one of them,
-/// as in Groot. An app whose users must not see each other's files needs routes of its own that put
-/// each user below a folder.
+/// Paths are those that the caller sees. Where they are in the storage, the [[Space]] says.
 namespace stinger.files
 
 pub const MAX_UPLOAD_BYTES: u64 = 104_857_600
@@ -88,21 +86,23 @@ pub service Api {
     fn delete_folder(path: str) -> Deleted fails { http.Answered }
 }
 
-pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
+pub layer Api.Live: Api needs { Files, Sender, Space, stinger.http.Current } {
     fn list(folder: Option<str>, cursor: Option<str>, limit: Option<u64>) -> Listing fails { http.Answered } {
         let most = limit ?? MAX_PAGE
         if most == 0 || most > MAX_PAGE { fail bad_field("limit", "must be from 1 to $MAX_PAGE") }
+        let space = Space.folder()?
         let prefix = folder_at("folder", folder ?? "")?
-        let page = stored(try Files.list(.{ prefix: prefix.clone(), by_folder: true, cursor: (cursor ?? "").clone(), limit: most }))?
+        let page = stored(try Files.list(.{ prefix: "$space$prefix", by_folder: true, cursor: (cursor ?? "").clone(), limit: most }))?
         Listing {
             folder: prefix,
-            folders: [folder_info(f) for f in page.folders],
-            files: [file_info(o) for o in page.objects if o.key.name() != FOLDER_MARK],
+            folders: [folder_info(f[space.len()..].clone()) for f in page.folders],
+            files: [file_info(space, o) for o in page.objects if o.key.name() != FOLDER_MARK],
             cursor: page.cursor,
         }
     }
 
     fn upload(content_type: str, form: [u8]) -> Uploaded fails { http.Answered } {
+        let space = Space.folder()?
         let parts = parse_form(content_type, form) catch { e => fail stinger.http.problem(400, "bad_form", "The form ${e.reason}.") }
         let folder = ""
         for part in parts {
@@ -118,7 +118,7 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
             let name = part.file_name ?? ""
             if name == "" { fail bad_field("file", "must have a file name") }
             if name.contains("/") { fail bad_field("file", "must not have a slash in its name") }
-            files.push((key_at("file", "$folder$name")?, part.clone()))
+            files.push((key_at(space, "file", "$folder$name")?, part.clone()))
         }
         if files.is_empty() { fail bad_field("file", "must have at least one file") }
         if files.len() > MAX_UPLOAD_FILES { fail bad_field("file", "must have at most $MAX_UPLOAD_FILES files") }
@@ -126,10 +126,10 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
         let done = Uploaded { files: [], failed: [] }
         for (key, part) in files {
             match try Files.put(key, form[part.r#from..part.to], part.content_type) {
-                .Ok(object) => done.files.push(file_info(object)),
+                .Ok(object) => done.files.push(file_info(space, object)),
                 .Err(e) => {
                     stinger.http.Current.explain("$e")
-                    done.failed.push(FailedUpload { path: key.text.clone(), message: if e is .TooLong { "The name is too long." } else { "The file could not be stored." } })
+                    done.failed.push(FailedUpload { path: key.text[space.len()..].clone(), message: if e is .TooLong { "The name is too long." } else { "The file could not be stored." } })
                 },
             }
         }
@@ -137,7 +137,7 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
     }
 
     fn download(path: str, inline: Option<bool>, req: http.Request) -> http.Response fails { http.Answered } {
-        let .Some(object) = stored(try Files.head(key_at("path", path)?))? else { fail stinger.http.problem(404, "not_found", "There is no such file.") }
+        let .Some(object) = stored(try Files.head(key_at(Space.folder()?, "path", path)?))? else { fail stinger.http.problem(404, "not_found", "There is no such file.") }
         let etag = "\"${object.version}\""
         // `If-None-Match` and the like.
         let wire = http.WireRequest { head: req.head, body: req.body_span, trailers: req.trailers }
@@ -150,7 +150,7 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
             .NotModified => return http.Response { status: 304, ..res },
             .PreconditionFailed => fail stinger.http.problem(412, "precondition_failed", "The file has changed."),
         }
-        let shown = is_harmless(object.content_type)
+        let shown = shows_inline(object.content_type)
         res.content_type = if shown { with_charset(object.content_type) } else { DEFAULT_TYPE }
         res = protect(move res, if shown && inline == .Some(true) { "inline" } else { "attachment" }, object.key.name()).with_header("Accept-Ranges", "bytes")
         if req.method() is .Head { return http.Response { body: .SizedEmpty(object.size), ..res } }
@@ -178,30 +178,33 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
 
     fn delete(files: Paths) fails { http.Answered } {
         if files.paths.is_empty() || files.paths.len() > MAX_PAGE { fail bad_field("paths", "must have from 1 to $MAX_PAGE paths") }
+        let space = Space.folder()?
         let keys: Vec<Key> = []
-        for path in files.paths { keys.push(key_at("paths", path)?) }
+        for path in files.paths { keys.push(key_at(space, "paths", path)?) }
         stored(try Files.delete(keys))?
     }
 
     fn rename(rename: Rename) -> FileInfo fails { http.Answered } {
-        let to = key_at("to", rename.to)?
-        stored(try Files.rename(key_at("from", rename.r#from)?, to))?
+        let space = Space.folder()?
+        let to = key_at(space, "to", rename.to)?
+        stored(try Files.rename(key_at(space, "from", rename.r#from)?, to))?
         let .Some(object) = stored(try Files.head(to))? else { fail answer(.Changed) }
-        file_info(object)
+        file_info(space, object)
     }
 
     fn create_folder(folder: NewFolder) -> FolderInfo fails { http.Answered } {
         let prefix = named_folder(folder.path)?
-        let _ = stored(try Files.put(key_at("path", "$prefix$FOLDER_MARK")?, "", "text/plain"))?
+        let _ = stored(try Files.put(key_at(Space.folder()?, "path", "$prefix$FOLDER_MARK")?, "", "text/plain"))?
         folder_info(prefix)
     }
 
     fn download_folder(path: Option<str>, req: http.Request) -> http.Response fails { http.Answered } {
+        let space = Space.folder()?
         let prefix = folder_at("path", path ?? "")?
         let objects: Vec<Object> = []
         let cursor: Option<str> = .Some("")
         while cursor is .Some(after) {
-            let page = stored(try Files.list(.{ prefix: prefix.clone(), cursor: after.clone() }))?
+            let page = stored(try Files.list(.{ prefix: "$space$prefix", cursor: after.clone() }))?
             cursor = page.cursor
             objects.append_move(page.objects)
             if objects.len() > MAX_MEMBERS + MAX_PAGE { break }
@@ -212,15 +215,16 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
         let name = if prefix == "" { "files" } else { prefix[strip..prefix.len() - 1].clone() }
         let res = protect(http.Response { status: 200, content_type: "application/zip", headers: "", body: .Empty }, "attachment", "$name.zip")
         if req.method() is .Head { return res }
-        Sender.send(res, .Folder { objects, strip })?
+        Sender.send(res, .Folder { objects, strip: space.len() + strip })?
     }
 
     fn delete_folder(path: str) -> Deleted fails { http.Answered } {
+        let space = Space.folder()?
         let prefix = named_folder(path)?
         let count = 0u64
         let cursor: Option<str> = .Some("")
         while cursor is .Some(after) {
-            let page = stored(try Files.list(.{ prefix: prefix.clone(), cursor: after.clone() }))?
+            let page = stored(try Files.list(.{ prefix: "$space$prefix", cursor: after.clone() }))?
             stored(try Files.delete([o.key.clone() for o in page.objects]))?
             count += page.objects.len()
             cursor = page.cursor
@@ -233,7 +237,10 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
 
 priv fn bad_field(field: str, message: str) -> http.Answered { stinger.http.invalid([.{ field: field.clone(), message: message.clone() }]) }
 
-priv fn key_at(field: str, text: str) -> Key fails { http.Answered } { Key.parse(text) catch { e => fail bad_field(field, e.reason) } }
+/// The text is a key by itself before it goes below the space, so it cannot lead out of it.
+priv fn key_at(space: str, field: str, text: str) -> Key fails { http.Answered } {
+    try { let _ = Key.parse(text)?; Key.parse("$space$text")? } catch { e => fail bad_field(field, e.reason) }
+}
 
 priv fn folder_at(field: str, text: str) -> str fails { http.Answered } { folder_prefix(text) catch { e => fail bad_field(field, e.reason) } }
 
@@ -248,8 +255,8 @@ priv fn stored<T>(move result: Result<T, Fault>) -> T needs { stinger.http.Curre
     match move result { .Ok(value) => value, .Err(e) => fail answer(e) }
 }
 
-priv fn file_info(o: Object) -> FileInfo {
-    FileInfo { path: o.key.text.clone(), name: o.key.name(), size: o.size, content_type: o.content_type.clone(), modified: std.time.format_rfc3339(o.modified) }
+priv fn file_info(space: str, o: Object) -> FileInfo {
+    FileInfo { path: o.key.text[space.len()..].clone(), name: o.key.name(), size: o.size, content_type: o.content_type.clone(), modified: std.time.format_rfc3339(o.modified) }
 }
 
 priv fn folder_info(prefix: str) -> FolderInfo {
@@ -266,7 +273,8 @@ priv const HARMLESS: [str; 17] = [
     "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/webm", "video/mp4", "video/ogg", "video/webm", "video/quicktime",
 ]
 
-priv fn is_harmless(content_type: str) -> bool {
+/// Whether a download with `inline=true` is shown by the browser. All other files are saved.
+pub fn shows_inline(content_type: str) -> bool {
     let kind = content_type[..(try std.text.find(content_type, ";")).ok() ?? content_type.len()].clone().trim().lower()
     for harmless in HARMLESS { if kind == harmless { return true } }
     false

@@ -128,10 +128,10 @@ fn sign_in() needs { http.App, sql.Db, crypto.Crypto, std.sys.Random } fails { s
 fn behaviors() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, stinger.http.BadRoutes, std.os.Errno } {
     provide { stinger.page.Assets.None, stinger.ui.ErrorPages("Test", "/login"), crypto.Unaudited, stinger.http.Current.Live } {
         provide { stinger.db.TestDb(schema()) } {
-            provide { Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test"), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}) } { setup_and_sessions()? }
+            provide { Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test", ""), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}) } { setup_and_sessions()? }
         }
         provide { stinger.db.TestDb(schema()) } {
-            provide { Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test"), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}) } { sign_in()? }
+            provide { Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test", ""), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}) } { sign_in()? }
         }
     }
 }

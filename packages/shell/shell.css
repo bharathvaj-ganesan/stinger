@@ -1,0 +1,63 @@
+/* The frame of an app: sidebar, command menu and settings. The tokens are those of stinger.ui. */
+@layer stinger {
+  :root { --side: 15rem; }
+
+  .skip { position: fixed; top: 0.5rem; left: 0.5rem; z-index: 60; translate: 0 -5rem; }
+  .skip:focus { translate: 0; }
+
+  .top { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 0.25rem; min-height: 3.5rem; padding: 0.25rem max(0.5rem, env(safe-area-inset-left)); border-bottom: 1px solid var(--border); background: var(--background); }
+  .beside { min-width: 0; }
+  /* A link to the content lands below the bar. */
+  .beside, .bare { scroll-margin-top: 4rem; }
+
+  /* A drawer on a small screen, and a column on a large one. */
+  .side {
+    position: fixed; inset: 0 auto 0 0; width: min(18rem, 85vw); height: 100dvh; max-height: none; margin: 0; padding: 0; border: 0;
+    background: var(--float); color: inherit; box-shadow: var(--shadow); overflow: hidden; translate: -100%;
+    transition: translate var(--quick), overlay var(--quick) allow-discrete, display var(--quick) allow-discrete;
+  }
+  .side:popover-open { display: flex; flex-direction: column; translate: 0; }
+  @starting-style { .side:popover-open { translate: -100%; } }
+  .side::backdrop { background: var(--shade); }
+  .side-head { display: flex; align-items: center; gap: 0.25rem; min-height: 3.5rem; padding: 0.5rem 0.625rem; }
+  .side-head .brand { padding: 0.25rem 0.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .side-head .back { justify-content: flex-start; gap: 0.625rem; min-width: 0; padding: 0 0.5rem; }
+  .side-head .back > span { overflow: hidden; text-overflow: ellipsis; }
+  .side-nav { flex: 1; padding: 0.25rem 0.625rem; overflow-y: auto; }
+  .side-nav > [role="group"] + [role="group"] { margin-top: 0.75rem; }
+  .side-nav .meta { display: block; }
+  .side-foot { padding: 0.625rem; border-top: 1px solid var(--border); }
+  .side-find { padding: 0 0.625rem 0.5rem; }
+  .side-find input::-webkit-search-cancel-button { display: none; }
+  .side-none { padding: 0.5rem; color: var(--muted-foreground); }
+  .side .float-row { min-height: 2.25rem; gap: 0.625rem; color: inherit; }
+  .side .float-row[aria-current] { background: color-mix(in oklch, var(--foreground) 8%, transparent); font-weight: 500; }
+  .side .float-row:is(:hover, :focus):not([aria-current]) { background: color-mix(in oklch, var(--foreground) 4%, transparent); }
+  .side .float-row[aria-current] > .icon { color: inherit; }
+  .account > .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .initial { display: grid; place-items: center; flex-shrink: 0; width: 1.75rem; height: 1.75rem; border-radius: 50%; background: color-mix(in oklch, var(--foreground) 10%, transparent); font-size: var(--text-small); font-weight: 600; }
+  .side .float.menu { min-width: 14rem; }
+
+  @media (min-width: 60rem) {
+    body:has(> .side) { display: grid; grid-template-columns: var(--side) minmax(0, 1fr); align-items: start; }
+    .top { display: none; }
+    .side { position: sticky; top: 0; display: flex; flex-direction: column; width: auto; translate: none; border-inline-end: 1px solid var(--border); background: color-mix(in oklch, var(--muted) 45%, var(--background)); box-shadow: none; transition: none; }
+  }
+
+  /* The command menu */
+  .commands { width: min(36rem, 100vw - 1.5rem); margin-top: max(1rem, 12dvh); }
+  .commands .finder-search > input { height: 3.25rem; font-size: var(--text-title); }
+  .commands-groups { padding: 0.5rem 0.625rem 0.25rem; flex-wrap: nowrap; width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .commands-groups > button { min-height: 1.75rem; flex-shrink: 0; font-size: var(--text-small); }
+  .commands-list { height: min(22rem, 50dvh); padding: 0.25rem 0.5rem 0.5rem; }
+  .commands-list .float-row { min-height: 2.5rem; color: inherit; }
+  .commands-list .float-row > .icon { visibility: visible; }
+  .commands-list .float-row:is(:hover):not([data-active]) { background: color-mix(in oklch, var(--muted) 50%, transparent); }
+  .commands .finder-none { position: absolute; inset: 9rem 0 auto; }
+
+  /* Nobody presses keys on a phone. */
+  @media (pointer: coarse) { .side .keys, .commands .keys { display: none; } }
+
+  [data-mac] kbd[data-mod] { font-size: 0; }
+  [data-mac] kbd[data-mod]::after { content: "⌘"; font-size: 0.6875rem; }
+}

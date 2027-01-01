@@ -8,7 +8,7 @@ fn serve(c: stinger.start.Config) -> u8 needs { stinger.start.Machine, sql.Db } 
         stinger.admin.Inbox.Live(2000), stinger.start.Base, stinger.start.Logs,
         stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None, stinger.page.Assets.Live(app.built_assets(), ".stinger/web"),
         app.Todos.Sql, app.TodoJobs.Live, app.TodoJobs.Jobs.Handlers, app.TodoTools.Live, app.TodoTools.Mcp,
-        app.Site.Live, app.Site.Http.App,
+        stinger.shell.Shell.Of(app.shell()), app.Screens.Live, app.Site.Live, app.Site.Http.App,
     } { stinger.start.serve(c, app.access_rules()) }
 }
 ```
@@ -19,7 +19,8 @@ reasons. Change it there and every app follows.
 - **A resource** adds its layer to the list, and its routes and rules to the app's `Site`.
 - **Jobs** add two: `TodoJobs.Live` and the derived `TodoJobs.Jobs.Handlers`.
 - **AI tools** add two: `TodoTools.Live` and the derived `TodoTools.Mcp`.
-- **Turning a feature off** is `features: .{ mcp: false }` in the `Config`, or `files` or `passkeys`. Its routes answer 404.
+- **Turning a feature off** is `features: .{ mcp: false }` in the `Config`, or `files` or `passkeys`. Its routes answer 404. Leave
+  its section out of `Config.sections` of the shell as well.
 
 ## What a request passes
 
@@ -39,6 +40,9 @@ left of the errors is stored.
 | | | Types |
 | --- | --- | --- |
 | `/login`, `/logout`, `/setup` | everyone | `stinger.auth.Pages` |
+| `/settings`, its sections, `/connect` | signed in | `stinger.settings.Settings` |
+| `/files` | signed in, if the app lists it | `stinger.files_page.Screens` |
+| `/admin`, its pages | super admins, if the app lists it | `stinger.admin.pages.Screens` |
 | `/api/me`, `/api/me/sessions`, `/api/me/password`, `/api/me/delete` | signed in | `stinger.auth.Me` |
 | `/api/users` | the admin key | `stinger.auth.Users` |
 | `/api/passkeys`, `/api/passkeys/ceremony/*` | signed in; signing in is for everyone | `stinger.passkeys.Passkeys`, `Ceremonies` |

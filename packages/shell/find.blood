@@ -1,0 +1,58 @@
+/// The sections of the settings beside the one that is open, and a search over all of them.
+namespace stinger.shell
+
+@derive(std.Json)
+pub struct Find { priv at: str, priv sections: Vec<Section>, priv text: str = "" }
+
+@derive(std.Json)
+pub enum Find.Msg { Type { text: str } }
+
+@derive(std.Json)
+priv struct Section { label: str, group: str, icon: stinger.ui.Icon, path: str, words: str, finds: str }
+
+pub fn Find.on(mut s: Find, move msg: Find.Msg, mut _cmds: stinger.page.Commands<Find.Msg>) { match move msg { .Type { text } => s.text = text } }
+
+impl stinger.page.Page for Find {
+    fn name() -> str { "stinger.find" }
+    fn title(s: Self) -> str { "Settings" }
+    fn draw(s: Self) -> html.Html {
+        let groups: Vec<str> = []
+        for x in s.sections { if !groups.contains(x.group) { groups.push(x.group.clone()) } }
+        let hits = found(s.text, s.sections)
+        let nav = if s.text.trim() == "" {
+            html"${[html"<div role=\"group\" aria-label=\"$g\"><div class=\"float-heading\" aria-hidden=\"true\">$g</div>${[section_link(x, s.at) for x in s.sections if x.group == g]}</div>" for g in groups]}"
+        } else if hits.is_empty() {
+            html"<p class=\"side-none\" role=\"status\">No setting is called that.</p>"
+        } else {
+            html"${[html"<a class=\"float-row\" href=\"${h.path}\"><span class=\"grow\">${h.label}${html.when(h.section != h.label) { html"<span class=\"meta\">${h.section}</span>" }}</span></a>" for h in hits]}"
+        }
+        html"""
+            <div class="side-find"><div class="input-group">${stinger.ui.icon(.Search)}<input class="input" type="search" aria-label="Search the settings" placeholder="Search" autocomplete="off" value="${s.text}"
+            ${stinger.page.input({ text => Find.Msg.Type { text: text.clone() } })} ${stinger.page.shortcut("/")}></div></div>
+            <nav class="side-nav" aria-label="Sections">$nav</nav>
+            """
+    }
+}
+
+priv fn section_link(x: Section, at: str) -> html.Html {
+    html"<a class=\"float-row\" href=\"${x.path}\" ${html.attr_if("aria-current", "page", at == x.path || at.starts_with("${x.path}/"))}>${stinger.ui.icon(x.icon)}<span class=\"grow\">${x.label}</span></a>"
+}
+
+/// Something the search of the settings found.
+@derive(Eq, Show)
+priv struct Hit { label: str, section: str, path: str }
+
+/// Sections and single settings that have every word of `query` in their name, or a section in its
+/// other words. Each section comes before its settings.
+priv fn found(query: str, sections: [Section]) -> Vec<Hit> {
+    let words: Vec<str> = [w.clone() for w in std.text.lower(query).split(" ") if w != ""]
+    let out: Vec<Hit> = []
+    if words.is_empty() { return out }
+    for x in sections {
+        if has_all("${x.label} ${x.group} ${x.words}", words) { out.push(Hit { label: x.label.clone(), section: x.label.clone(), path: x.path.clone() }) }
+        for one in x.finds.split(",") { if has_all(one, words) { out.push(Hit { label: one.trim(), section: x.label.clone(), path: x.path.clone() }) } }
+    }
+    out
+}
+
+priv fn has_all(text: str, words: [str]) -> bool { let low = std.text.lower(text); words.all({ w => low.contains(w) }) }

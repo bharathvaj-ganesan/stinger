@@ -27,7 +27,7 @@ pub struct Setting.List {
 }
 
 /// Mount it at a path of your choice, such as `/settings`.
-@derive(http.Api, stinger.http.Declared)
+@derive(http.Api, stinger.http.Declared, stinger.page.Calls)
 pub service Settings {
     /// 100 settings at a time, by key.
     @http.get(path: "/") @stinger.http.admin

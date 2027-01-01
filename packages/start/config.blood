@@ -46,6 +46,9 @@ pub struct Config {
     /// Those of [[migrations]] first, then those of the app.
     pub migrations: Vec<sql.Migration>,
     pub features: Features = Features {},
+    /// All accounts work on the same files, and each can read, replace and delete every one. Otherwise
+    /// each account has files of its own, which nobody else sees.
+    pub shared_files: bool = false,
     pub limits: Vec<stinger.limits.Limit> = usual_limits(),
     pub version: str = "",
     /// Such as the commit the program was built from.

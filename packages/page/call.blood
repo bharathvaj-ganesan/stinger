@@ -58,12 +58,13 @@ pub fn Request.with_body<T, B: std.Json>(move r: Request<T>, value: B) -> Reques
 }
 
 /// Writes `{T}.Calls`: one function per operation of a `@derive(http.Api)` service, with the same
-/// parameters, that makes the [[Request]]. Path, query and JSON body parameters are supported.
+/// parameters, that makes the [[Request]]. Path, query and JSON body parameters are supported. The
+/// request that an operation takes with `@http.request` is the browser's, so the function has none.
 @deriver(
     derive_calls,
     outputs: ["struct {T}.Calls", "fn {T}.Calls.{op}"],
     uses: [
-        http.get, http.post, http.put, http.patch, http.delete, http.query_params, http.body,
+        http.get, http.post, http.put, http.patch, http.delete, http.query_params, http.body, http.request,
         Request, Done, std.Option, Request.to, Request.with_path, Request.with_query, Request.with_query_opt, Request.with_body,
     ],
 )
@@ -94,7 +95,9 @@ pub fn derive_calls(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         let path = ""
         let query: Vec<(str, str)> = []
         let body = ""
+        let whole = ""
         for a in op.attrs {
+            if a.by.id == std.meta.declared_use(s, "http.request")?.id { for arg in a.args { whole = arg.key.clone() } }
             for name in ["get", "post", "put", "patch", "delete"] {
                 if a.by.id == std.meta.declared_use(s, "http.$name")?.id {
                     method = std.text.upper(name)
@@ -119,6 +122,7 @@ pub fn derive_calls(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
             [std.meta.read_arg(method_e), std.meta.read_arg(base), std.meta.read_arg(path_e)])
         let index: u32 = 1
         for p in op.sig.params {
+            if p.name == whole { continue }
             params.push(std.meta.ParamSig { name: p.name.clone(), ty: p.ty, convention: .Read, attrs: [], refined: .None })
             let value = std.meta.param(mut b, index)
             index += 1

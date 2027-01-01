@@ -1,0 +1,89 @@
+namespace stinger.admin.trial
+
+@derive(std.Json)
+struct Letter { to: str, copies: u64 = 1 }
+
+@derive(std.Json)
+struct Sent { to: str, copies: u64 }
+
+struct NoMail { why: str }
+impl std.Show for NoMail { fn show(e: Self, mut out: str) { out.push(e.why) } }
+
+@derive(stinger.jobs.Jobs)
+service Work {
+    /// Fails until the setting `mail.works` is true.
+    @stinger.jobs.job(name: "mail", retries: 0)
+    fn mail(input: Letter, run: stinger.jobs.Run) -> Sent fails { NoMail, sql.Error }
+
+    /// Says something every half second, to watch its log grow.
+    @stinger.jobs.job(name: "report", cron: "15 4 * * 1")
+    fn report(run: stinger.jobs.Run)
+}
+
+layer Work.Live: Work needs { stinger.kv.Kv, std.sys.Clock, std.Log, sql.Db } {
+    fn mail(input: Letter, run: stinger.jobs.Run) -> Sent fails { NoMail, sql.Error } {
+        run.log(.Info, "Looking for the mail server", [.Str("to", input.to)])
+        if !(stinger.kv.setting<bool>("mail.works")? ?? false) {
+            run.log(.Error, "The mail server did not answer", [.Uint("port", 25)])
+            fail NoMail { why: "The mail server did not answer on port 25." }
+        }
+        run.log(.Info, "Sent", [.Uint("copies", input.copies)])
+        Sent { to: input.to.clone(), copies: input.copies }
+    }
+    fn report(run: stinger.jobs.Run) {
+        for i in 1..=12u64 {
+            run.log(if i == 7 { .Warn } else { .Info }, "Part $i of 12", [])
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+    }
+}
+
+@derive(http.Api, stinger.http.Declared, stinger.shell.Pages)
+service Site {
+    @http.get(path: "/") @stinger.http.session
+    @stinger.shell.page(label: "Home", icon: .Home, primary)
+    fn home() -> http.Response fails { http.Answered }
+
+    /// A request that goes wrong on the server.
+    @http.get(path: "/orders/{id}") @stinger.http.session
+    fn order(id: u64) -> str fails { http.Answered }
+}
+
+layer Site.Live: Site needs { stinger.page.Assets, stinger.http.Current, stinger.log.Trail, sql.Db } {
+    fn home() -> http.Response fails { http.Answered } {
+        stinger.page.plain(200, "Home", stinger.ui.focus("Trial", "Home", "Nothing but a place to come from.", html"<p><a class=\"button\" href=\"/admin\">Go to the administration</a></p>"))
+    }
+    fn order(id: u64) -> str fails { http.Answered } {
+        stinger.log.Trail.add("db", "looked for the order", [.Uint("order", id)])
+        stinger.log.Trail.add("payment", "asked for the receipt", [])
+        stinger.http.Current.explain("order $id has no receipt")
+        fail stinger.http.problem(500, "no_receipt", "")
+    }
+}
+
+fn shell() -> stinger.shell.Config {
+    let pages = Site.pages("")
+    pages.push(stinger.admin.pages.entry())
+    .{ brand: "Trial", pages }
+}
+
+fn run(args: Vec<str>, env: stinger.start.Env) -> u8 needs { stinger.start.Machine, sql.Db } fails { sql.Error } {
+    let c = stinger.start.Config {
+        name: "Trial", env: env.clone(), migrations: stinger.start.migrations(), version: "1.2.3", build: "trial",
+        passwords: stinger.auth.CHEAP,
+    }
+    if !args.is_empty() { return stinger.start.command(args, c)? }
+    try {
+        provide {
+            stinger.admin.Inbox.Live(2000), stinger.start.Logs, stinger.start.Base, stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None,
+            stinger.page.Assets.Live([], "web"), stinger.shell.Shell.Of(shell()), Work.Live, Work.Jobs.Handlers, Site.Live, Site.Http.App,
+        } { stinger.start.serve(c, stinger.http.rules("", Site.Http.contract(), Site.access())) }
+    } catch { _ => stinger.start.stop("The trial cannot start.") }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, stinger.peer.Sys, stinger.peer.Live, std.Log.Null, log.Stderr(.{ format: .Json }) } {
+        let env = stinger.start.Env.load() catch { config.Error { issues } => return stinger.start.stop("${config.Error { issues }}") }
+        try { provide { sql.sqlite.Open(env.database_url, .{ readers: 4 }) } { run(std.os.args(), env)? } } catch { _ => stinger.start.stop("The database cannot be used.") }
+    }
+}

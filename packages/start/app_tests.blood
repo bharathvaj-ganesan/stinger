@@ -238,13 +238,13 @@ fn visit(base: str, lines: log.Ring.Buffer) -> bool needs { http.Client, std.tas
 fn serve_it(c: Config, lines: log.Ring.Buffer, folder: str) -> u8
     needs { Machine, sql.Db, http.Client, std.sys.Signals.TestControl } fails { stinger.files.Fault, std.os.Errno } {
     provide {
-        stinger.admin.Inbox.Live(1000), Base, Logs, stinger.files.Files.Disk(folder), stinger.mcp.Documents.None, stinger.page.Assets.None,
+        stinger.admin.Inbox.Live(1000), Base, Logs, stinger.files.Files.Disk(folder), stinger.mcp.Documents.None, stinger.page.Assets.None, stinger.shell.Shell.Of(shell()),
         Notes.Sql, NoteJobs.Live, NoteJobs.Jobs.Handlers, NoteTools.Live, NoteTools.Mcp, Notes.Http.App,
     } { side_by_side(c, lines) }
 }
 
 fn side_by_side(c: Config, lines: log.Ring.Buffer) -> u8
-    needs { Machine, sql.Db, http.App, stinger.admin.Inbox, stinger.log.Trail, Base, stinger.files.Files, stinger.mcp.Documents, stinger.page.Assets, http.Client, std.sys.Signals.TestControl } {
+    needs { Machine, sql.Db, http.App, stinger.admin.Inbox, stinger.log.Trail, Base, stinger.files.Files, stinger.mcp.Documents, stinger.page.Assets, stinger.shell.Shell, http.Client, std.sys.Signals.TestControl } {
     scope {
         let visitor = fork { visit(c.env.origin_or_local(), lines) }
         let status = serve(c, stinger.http.rules("", Notes.Http.contract(), Notes.access()))
@@ -257,6 +257,9 @@ fn side_by_side(c: Config, lines: log.Ring.Buffer) -> u8
         status
     }
 }
+
+/// The settings are the only pages.
+fn shell() -> stinger.shell.Config { .{ brand: "Notes", pages: stinger.settings.Settings.pages(""), sections: stinger.settings.Settings.sections("") } }
 
 /// A free port: passkeys and AI clients need to know the address before the server starts.
 fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -284,7 +287,7 @@ fn miss_what_is_off(base: str, lines: log.Ring.Buffer) -> Vec<u16> needs { http.
 }
 
 fn without_features(c: Config, lines: log.Ring.Buffer) -> Vec<u16>
-    needs { Machine, sql.Db, http.App, stinger.admin.Inbox, Base, stinger.files.Files, stinger.mcp.Documents, stinger.page.Assets, http.Client, std.sys.Signals.TestControl } {
+    needs { Machine, sql.Db, http.App, stinger.admin.Inbox, Base, stinger.files.Files, stinger.mcp.Documents, stinger.page.Assets, stinger.shell.Shell, http.Client, std.sys.Signals.TestControl } {
     scope {
         let visitor = fork { miss_what_is_off(c.env.origin_or_local(), lines) }
         let _ = serve(c, stinger.http.rules("", Notes.Http.contract(), Notes.access()))
@@ -305,7 +308,7 @@ test "features that are off, and settings that cannot work" {
         } {
             let c = config_for("", free_port()?, dir.join("files")?)
             provide {
-                stinger.admin.Inbox.Live(1000), Base, Logs, stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None, stinger.page.Assets.None,
+                stinger.admin.Inbox.Live(1000), Base, Logs, stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None, stinger.page.Assets.None, stinger.shell.Shell.Of(shell()),
                 Notes.Sql, Notes.Http.App,
             } {
                 let rules = stinger.http.rules("", Notes.Http.contract(), Notes.access())

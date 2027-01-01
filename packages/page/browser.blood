@@ -13,7 +13,7 @@ pub struct Turn {
 
 /// What `app.js` gets back, as JSON.
 @derive(std.Json)
-priv struct Answer { live: str = "", error: str = "", title: str = "", html: str = "", calls: Vec<Sent> = [], visit: str = "" }
+priv struct Answer { live: str = "", error: str = "", title: str = "", html: str = "", calls: Vec<Sent> = [], visit: str = "", leave: str = "", address: str = "", news: Vec<News> = [] }
 
 /// A page that is open in the browser.
 priv struct Live<S> { state: S, waiting: Vec<Sent>, ticket: u64, last: str }
@@ -56,10 +56,10 @@ pub fn Turn.run<S: Page + std.Json + std.Storable, M: std.Json + std.Storable>(t
         page.waiting = [w.clone() for w in page.waiting if w.ticket != t.ticket]
     }
     let .Ok(msg) = try std.json.decode<M>(message) else { return failed("a message was not understood") }
-    let cmds = Commands<M> { calls: [], visit: "", ticket: page.ticket }
+    let cmds = commands_from<M>(page.ticket)
     on(mut page.state, move msg, mut cmds)
     page.ticket = cmds.ticket
     for c in cmds.calls { page.waiting.push(c.clone()) }
-    page.last = std.json.encode(Answer { live: t.live.clone(), title: Page.title<S>(page.state), html: Page.draw<S>(page.state).into_str(), calls: cmds.calls, visit: cmds.visit })
+    page.last = std.json.encode(Answer { live: t.live.clone(), title: Page.title<S>(page.state), html: Page.draw<S>(page.state).into_str(), calls: cmds.calls, visit: cmds.visit, leave: cmds.leave, address: cmds.address, news: cmds.news })
     page.last.clone()
 }

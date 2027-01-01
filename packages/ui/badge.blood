@@ -18,7 +18,7 @@ pub fn badge(text: str, o: Badge = .{}) -> html.Html {
 ///
 ///     stinger.ui.status(job.state)
 pub fn status(word: str) -> html.Html {
-    let known = std.text.lower(word)
+    let known = std.text.ascii_lower_str(word)
     let tone: Tone = match known {
         "active" | "running" | "info" => .Info,
         "completed" | "success" | "succeeded" | "done" | "healthy" | "paid" => .Success,

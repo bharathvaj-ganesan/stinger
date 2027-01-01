@@ -41,18 +41,47 @@ fn first_that(programs: Vec<str>, argument: str, says: str) -> str needs { std.s
     ""
 }
 
-/// Writes `app.wasm`, `app.js` and `app.css` of the project at `root` into `folder`.
+/// The files of a project, of those that `stinger.page.Assets` knows.
+fn web_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = ["app.css", "app.js"]
+    for (_, file) in programs(root)? { files.push(file.clone()) }
+    files
+}
+
+fn has_admin(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.exists("$root/vendor/stinger/admin_pages/package.blood")? }
+
+/// What the browser runs, as the function it calls and the file it is in. A project without the pages
+/// of /admin has no program for them.
+fn programs(root: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<(str, str)> = [("app.turn", "app.wasm"), ("stinger.shell.turn", "shell.wasm"), ("stinger.settings.turn", "settings.wasm"), ("stinger.files_page.turn", "files.wasm")]
+    if has_admin(root)? { all.push(("stinger.admin.pages.turn", "admin.wasm")) }
+    all
+}
+
+/// Writes [[web_files]] of the project at `root` into `folder`.
 fn build_web(root: str, folder: str, tools: WasmTools, release: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/$folder")?
-    let args: Vec<str> = ["build", "app.turn", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "-o", "$folder/app.wasm"]
-    if release { args.push("--opt"); args.push("z") } else { args.push("--dev") }
+    for (entry, file) in programs(root)? { build_wasm(root, entry, "$folder/$file", tools, release)? }
+    let parts = "$root/vendor/stinger"
+    std.sys.write_text("$root/$folder/app.js", "${read("$parts/page/app.js")?}\n${read("$parts/ui/ui.js")?}")?
+    let styles: Vec<str> = ["$parts/ui/stinger.css", "$parts/shell/shell.css", "$parts/settings/settings.css", "$parts/files_page/files.css"]
+    if has_admin(root)? { styles.push("$parts/admin_pages/admin.css") }
+    styles.push("$root/app/app.css")
+    let css = ""
+    for file in styles { css.push(read(file)?); css.push("\n") }
+    std.sys.write_text("$root/$folder/app.css", css)?
+}
+
+/// Builds the program behind some pages from the function that the browser calls.
+fn build_wasm(root: str, entry: str, file: str, tools: WasmTools, release: bool) needs { std.sys.Env, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let args: Vec<str> = ["build", entry.clone(), "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "-o", file.clone()]
+    let how: str = if release { "--opt z --lto full" } else { "--dev" }
+    for more in how.split(" ") { args.push(more.clone()) }
     let cmd = std.sys.command("blood")
     cmd.args = args
     cmd.cwd = root.clone()
     cmd.env = .Some(env_with([("BLOOD_CC", tools.clang.clone()), ("BLOOD_WASM_LD", tools.linker.clone())]))
     must_build(std.sys.Process.run_status(cmd)?, "The pages do not build.")?
-    std.sys.write_text("$root/$folder/app.js", "${read("$root/vendor/stinger/page/app.js")?}\n${read("$root/vendor/stinger/ui/ui.js")?}")?
-    std.sys.write_text("$root/$folder/app.css", "${read("$root/vendor/stinger/ui/stinger.css")?}\n${read("$root/app/app.css")?}")?
 }
 
 fn must_build(out: std.sys.Output, what: str) fails { Failure } {
@@ -70,10 +99,10 @@ fn env_with(extra: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-/// Blood source with the files of `folder` inside, compressed.
-fn assets_source(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Blood source with the files `names` of `folder` inside, compressed.
+fn assets_source(folder: str, names: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let out = "/// Written by `stinger build`.\nnamespace app\n\npub fn built_assets() -> Vec<stinger.page.Asset> {\n    [\n"
-    for name in ["app.css", "app.js", "app.wasm"] {
+    for name in names {
         let bytes = std.sys.Fs.read("$folder/$name")?
         let hash = std.enc.hex_32(std.crypto.sha256(bytes))[0..16]
         let small = brotli.compress_with(bytes, .{ quality: 6 }) catch { _ => fail std.sys.io(.Invalid, name) }

@@ -1,7 +1,7 @@
 /// Pages on the server: the first drawing, and the files the browser needs to go on.
 namespace stinger.page
 
-/// A file for the browser: `app.js`, `app.css` or `app.wasm`, already compressed.
+/// A file for the browser: one of [[ASSET_NAMES]], already compressed.
 pub struct Asset { pub name: str, pub hash: str, pub brotli: Vec<u8>, pub gzip: Vec<u8> }
 
 /// Where the browser gets its files.
@@ -46,7 +46,7 @@ pub layer Assets.None: Assets {
     fn build_news() -> str { "" }
 }
 
-pub const ASSET_NAMES: [str; 3] = ["app.css", "app.js", "app.wasm"]
+pub const ASSET_NAMES: [str; 7] = ["app.css", "app.js", "app.wasm", "shell.wasm", "settings.wasm", "admin.wasm", "files.wasm"]
 
 priv fn hash_of(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes))[0..16].clone() }
 
@@ -92,18 +92,32 @@ priv const MOST_BYTES: u64 = 67_108_864
 const POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 
 /// Answers with a page that goes on in the browser. It is complete HTML before any script runs.
-pub fn open<S: Page + std.Json>(state: S) -> http.Response needs { Assets } {
-    document(200, Page.title<S>(state), Page.draw<S>(state), Page.name<S>(), std.json.encode(state))
+pub fn open<S: Page + std.Json>(state: S, program: str = "app.wasm") -> http.Response needs { Assets } {
+    document(200, Page.title<S>(state), html"<div ${part(state, program)}>${Page.draw<S>(state)}</div>")
 }
 
-/// Answers with a page that is only HTML, such as a form that the browser sends itself.
-pub fn plain(status: u16, title: str, body: html.Html) -> http.Response needs { Assets } { document(status, title, body, "", "null") }
+/// Makes the element around what `state` draws go on in the browser. A document may have several such
+/// parts, each with a state of its own, and the first one that is not for later gives the document its title. They know
+/// nothing of each other.
+///
+///     html"<main ${stinger.page.part(state)}>${stinger.page.Page.draw(state)}</main>"
+///
+/// `program` is the WebAssembly that has the page: `app.wasm` is the app's own.
+pub fn part<S: Page + std.Json>(state: S, program: str = "app.wasm") -> html.Attrs needs { Assets } {
+    html.Attrs.new().set("data-page", Page.name<S>()).set("data-wasm", Assets.url(program)).set("data-state", std.json.encode(state))
+}
 
-priv fn document(status: u16, title: str, body: html.Html, page: str, state: str) -> http.Response needs { Assets } {
-    let wasm = if page == "" { "" } else { Assets.url("app.wasm") }
+/// The same for a part that few people use: the browser gets its program when the first message goes
+/// to it.
+pub fn part_on_use<S: Page + std.Json>(state: S, program: str = "app.wasm") -> html.Attrs needs { Assets } { part(state, program).flag("data-later") }
+
+/// Answers with a page that is only HTML, such as a form that the browser sends itself.
+pub fn plain(status: u16, title: str, body: html.Html) -> http.Response needs { Assets } { document(status, title, body) }
+
+/// Puts `body` into a complete document with the styles and the script of the app. `stinger.http` puts the
+/// theme that the person chose on `<html>`.
+pub fn document(status: u16, title: str, body: html.Html) -> http.Response needs { Assets } {
     let dev = Assets.build_news() != ""
-    // Inside <script>, only "<" could end the element early, and JSON may write it as an escape.
-    let data = html.Html.raw_trusted("<script type=\"application/json\" id=\"state\">${state.replace("<", "\\u003c")}</script>")
     let text = html"""
         <!DOCTYPE html>
         <html lang="en">
@@ -115,9 +129,8 @@ priv fn document(status: u16, title: str, body: html.Html, page: str, state: str
         <link rel="icon" href="data:,">
         <link rel="stylesheet" href="${Assets.url("app.css")}">
         <script type="module" src="${Assets.url("app.js")}"></script>
-        $data
         </head>
-        <body data-page="$page" data-wasm="$wasm" ${html.flag("data-dev", dev)}>$body</body>
+        <body ${html.flag("data-dev", dev)}>$body</body>
         </html>
         """
     http.Response { status, content_type: "text/html; charset=utf-8", headers: "", body: .Text(text.into_str()) }

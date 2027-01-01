@@ -4,6 +4,10 @@ namespace stinger.page
 /// Sends `msg` when the element is clicked.
 pub fn click<M: std.Json>(msg: M) -> html.Attr { html.attr("data-click", std.json.encode(msg)) }
 
+/// Sends the message of a click to the part of the page that is called `name`, which may be elsewhere:
+/// a button in the frame that opens the command menu, for example.
+pub fn click_in<M: std.Json>(name: str, msg: M) -> html.Attrs { html.Attrs.new().set("data-click", std.json.encode(msg)).set("data-to", name) }
+
 /// Sends `msg` when the form is submitted, in place of the browser's own request.
 pub fn submit<M: std.Json>(msg: M) -> html.Attr { html.attr("data-submit", std.json.encode(msg)) }
 
@@ -12,6 +16,39 @@ pub fn submit<M: std.Json>(msg: M) -> html.Attr { html.attr("data-submit", std.j
 ///
 ///     html"<input ${stinger.page.input({ text => Msg.Draft { text } })} value=\"${s.draft}\">"
 pub fn input<M: std.Json>(to: (str) -> M) -> html.Attr { html.attr("data-input", std.json.encode(to(TYPED))) }
+
+/// Sends a message for a key that is pressed in the element, in place of what the browser does then.
+/// Names are those of `KeyboardEvent.key`, such as `"ArrowDown"`. See also [[press_clicks]].
+///
+///     stinger.page.press([("ArrowDown", Msg.Next), ("ArrowUp", Msg.Back)])
+pub fn press<M: std.Json>(keys: [(str, M)]) -> html.Attr {
+    let all: Vec<str> = ["${std.json.encode(name)}:${std.json.encode(msg)}" for (name, msg) in keys]
+    html.attr("data-press", "{${std.text.join(all, ",")}}")
+}
+
+/// Enter in the element clicks the element with the ID `id`.
+pub fn enter_clicks(id: str) -> html.Attr { html.attr("data-enter", id) }
+
+/// Clicks the element when `keys` are pressed anywhere, such as `"mod+k"` or `"/"`. `mod` is ⌘ on a
+/// Mac and Ctrl elsewhere. Keys without `mod` do nothing while somebody types. While a dialog is open
+/// only its own shortcuts work, and those that are for `always`.
+pub fn shortcut(keys: str, always: bool = false) -> html.Attrs { html.Attrs.new().set("data-shortcut", keys).flag("data-always", always) }
+
+/// Sends `msg` when the person comes back to this page after a while, to load what may have changed.
+pub fn on_return<M: std.Json>(msg: M) -> html.Attr { html.attr("data-return", std.json.encode(msg)) }
+
+/// Copies `text` when the element is clicked, and says so.
+pub fn copies(text: str) -> html.Attrs { html.Attrs.new().set("data-copy", text) }
+
+/// Sends `msg` every so many seconds while the element is there and somebody can see the page. Draw it
+/// only for as long as there is something to wait for.
+pub fn every<M: std.Json>(seconds: u64, msg: M) -> html.Attrs { html.Attrs.new().set("data-every", "$seconds").set("data-tick", std.json.encode(msg)) }
+
+/// Hears the event `name` of another script on the document. `to` makes a message of its `detail`,
+/// which arrives as JSON.
+pub fn hear<M: std.Json>(name: str, to: (str) -> M) -> html.Attrs {
+    html.Attrs.new().set("data-hear", name).set("data-heard", std.json.encode(to(TYPED)))
+}
 
 /// Stands for the text in the message, until the browser puts the real one there.
 priv const TYPED: str = "stinger:typed"

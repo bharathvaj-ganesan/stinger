@@ -1,0 +1,147 @@
+/// Where an app can go. A page is declared once, on the operation that answers it, and that makes its
+/// route, its place in the navigation and its command.
+namespace stinger.shell
+
+/// Gives a page of a service that derives [[Pages]] its place in the app:
+///
+///     @http.get(path: "/todos") @stinger.http.session
+///     @stinger.shell.page(label: "Todos", icon: .Check, primary)
+///     fn todos() -> http.Response fails { http.Answered }
+///
+/// | | |
+/// | --- | --- |
+/// | `label` | What it is called. Required |
+/// | `icon` | One of `stinger.ui.Icon` |
+/// | `primary` | In the sidebar. The others are in the account menu, and all are commands |
+/// | `full` | Brings its own frame: no sidebar here or below |
+/// | `shortcut` | Keys that open it from anywhere, such as `"mod+,"` |
+/// | `words` | More words that find it |
+///
+/// Only administrators see a page that is marked `@stinger.http.admin`.
+pub trait page {}
+
+/// Makes a page a section of the settings. It takes what [[page]] does, and:
+///
+/// | | |
+/// | --- | --- |
+/// | `group` | The heading it stands under |
+/// | `text` | A sentence under its title |
+/// | `finds` | Single settings that the search finds, such as `"Email, Password"` |
+pub trait section {}
+
+/// One place to go.
+@derive(Eq)
+pub struct Destination {
+    pub label: str,
+    pub path: str,
+    pub icon: stinger.ui.Icon = .None,
+    pub primary: bool = false,
+    pub admin: bool = false,
+    pub full: bool = false,
+    pub shortcut: str = "",
+    pub words: str = "",
+    pub group: str = "",
+    pub text: str = "",
+    pub finds: str = "",
+}
+
+/// Whether `at` is this place or below it.
+pub fn Destination.holds(d: Destination, at: str) -> bool { at == d.path || d.path != "/" && at.starts_with("${d.path}/") }
+
+/// For the code that the derives write.
+pub fn add_destination(
+    move list: Vec<Destination>, mount: str, path: str, label: str, icon: stinger.ui.Icon, primary: bool, admin: bool, full: bool,
+    shortcut: str, words: str, group: str, text: str, finds: str,
+) -> Vec<Destination> {
+    list.push(Destination {
+        label: label.clone(), path: if path == "/" && mount != "" { mount.clone() } else { "$mount$path" }, icon: icon.clone(), primary, admin, full,
+        shortcut: shortcut.clone(), words: words.clone(), group: group.clone(), text: text.clone(), finds: finds.clone(),
+    })
+    list
+}
+pub fn no_destinations() -> Vec<Destination> { [] }
+
+/// Writes `{T}.pages(mount)`, the pages of a service in the order they are declared.
+@deriver(
+    derive_pages, outputs: ["fn {T}.pages"],
+    uses: [page, http.get, stinger.http.admin, Destination, add_destination, no_destinations, stinger.ui.Icon, std.Vec],
+)
+pub trait Pages {}
+
+/// Writes `{T}.sections(mount)`, the sections of the settings in a service.
+@deriver(
+    derive_sections, outputs: ["fn {T}.sections"],
+    uses: [section, http.get, stinger.http.admin, Destination, add_destination, no_destinations, stinger.ui.Icon, std.Vec],
+)
+pub trait Sections {}
+
+@budget(max_steps: 4000000)
+pub fn derive_pages(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } { destinations(s, "page", "pages")? }
+
+@budget(max_steps: 4000000)
+pub fn derive_sections(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } { destinations(s, "section", "sections")? }
+
+priv const KNOWN: [str; 9] = ["label", "icon", "primary", "full", "shortcut", "words", "group", "text", "finds"]
+
+priv fn destinations(s: std.meta.Schema, marker: str, made: str) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "only a service has pages" } }
+    let mark = std.meta.declared_use(s, "stinger.shell.$marker")?
+    let get = std.meta.declared_use(s, "http.get")?
+    let admin = std.meta.declared_use(s, "stinger.http.admin")?
+    let add = std.meta.declared_use(s, "stinger.shell.add_destination")?
+    let icons = std.meta.declared_use(s, "stinger.ui.Icon")?
+    let b = std.meta.builder(s)
+    let body = std.meta.fn_call(mut b, std.meta.declared_use(s, "stinger.shell.no_destinations")?, [])
+    for op in ops {
+        let path = ""
+        let for_admins = false
+        let marked = false
+        for a in op.attrs {
+            if a.by.id == get.id { path = std.meta.attr_str(a.args, "path", "/")? }
+            if a.by.id == admin.id { for_admins = true }
+            if a.by.id == mark.id { marked = true }
+        }
+        if !marked { continue }
+        if path == "" { fail std.meta.Refused { field: op.sig.name.clone(), reason: "a page needs @http.get(path: ...)" } }
+        if path.contains("{") { fail std.meta.Refused { field: op.sig.name.clone(), reason: "nobody can go to a path with a parameter, so leave it out of the navigation" } }
+        for a in op.attrs {
+            if a.by.id != mark.id { continue }
+            for arg in a.args {
+                if !KNOWN.any({ key => key == arg.key }) {
+                    fail std.meta.Refused { field: op.sig.name.clone(), reason: "a page has no `${arg.key}`" }
+                }
+            }
+            let label = std.meta.attr_str(a.args, "label", "")?
+            if label == "" { fail std.meta.Refused { field: op.sig.name.clone(), reason: "a page needs a label" } }
+            let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: body }]
+            let mount = std.meta.param(mut b, 0)
+            args.push(std.meta.read_arg(mount))
+            args.push(text_arg(mut b, path))
+            args.push(text_arg(mut b, label))
+            let icon = std.meta.enum_unit(mut b, icons, std.meta.attr_variant(a.args, "icon")? ?? "None")
+            args.push(std.meta.read_arg(icon))
+            for flag in [std.meta.attr_bool(a.args, "primary")?, for_admins, std.meta.attr_bool(a.args, "full")?] {
+                let value = std.meta.bool_lit(mut b, flag)
+                args.push(std.meta.read_arg(value))
+            }
+            for key in ["shortcut", "words", "group", "text", "finds"] { args.push(text_arg(mut b, std.meta.attr_str(a.args, key, "")?)) }
+            body = std.meta.fn_call(mut b, add, args)
+        }
+    }
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let one = std.meta.named_ty(mut b, std.meta.declared_use(s, "stinger.shell.Destination")?)
+    let list = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [one] })
+    .Items {
+        types: b.types, pats: b.pats, exprs: b.exprs,
+        items: [.Fn {
+            name: "${info.name}.$made", params: [std.meta.ParamSig { name: "mount", ty: str_ty, convention: .Read, attrs: [], refined: .None }],
+            return_type: list, needs: [], overflow: .Default, body,
+        }],
+    }
+}
+
+priv fn text_arg(mut b: std.meta.Builder, text: str) -> std.meta.CallArg {
+    let value = std.meta.str_lit(mut b, text)
+    std.meta.read_arg(value)
+}

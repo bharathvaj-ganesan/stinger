@@ -1,0 +1,114 @@
+/// Settings › Security: passkeys. The browser makes them with the script of `stinger.passkeys`, and
+/// this page hears how that went.
+namespace stinger.settings
+
+@derive(std.Json)
+pub struct SecurityPage {
+    priv passkeys: stinger.ui.Loaded<Vec<stinger.passkeys.Passkey>>,
+    /// The address of the script.
+    priv script: str,
+    /// The passkey that gets another name, or "".
+    priv renaming: str = "",
+    priv name: str = "",
+    priv error: str = "",
+    /// Counts the passkeys that were added here. Each leaves an empty form.
+    priv added: u64 = 0,
+    priv doing: stinger.shell.Doing = stinger.shell.Doing.none(),
+}
+
+@derive(std.Json)
+pub enum SecurityPage.Msg {
+    /// What the script says, as JSON.
+    Heard { text: str },
+    Rename { id: str, name: str },
+    Name { text: str },
+    Save,
+    Saved { reply: stinger.page.Reply<stinger.passkeys.Passkey> },
+    Leave,
+    Delete { id: str },
+    Deleted { id: str, reply: stinger.page.Reply<stinger.page.Done> },
+    Reload,
+    Loaded { reply: stinger.page.Reply<Vec<stinger.passkeys.Passkey>> },
+}
+
+@derive(std.Json)
+priv struct Ceremony { state: str = "", message: str = "" }
+
+priv const PASSKEYS: stinger.passkeys.Passkeys.Calls = stinger.passkeys.Passkeys.Calls { base: "/api/passkeys" }
+
+pub fn SecurityPage.on(mut s: SecurityPage, move msg: SecurityPage.Msg, mut cmds: stinger.page.Commands<SecurityPage.Msg>) {
+    match move msg {
+        .Heard { text } => {
+            let went = std.json.decode<Ceremony>(text) ?? Ceremony {}
+            if went.state == "done" {
+                s.added += 1
+                cmds.say(.{ title: "Passkey added" })
+                cmds.call(PASSKEYS.list(), { move reply => SecurityPage.Msg.Loaded { reply } })
+            } else if went.message != "" { cmds.say(.{ title: "No passkey was added", text: went.message, failed: true }) }
+        },
+        .Rename { id, name } => { s.renaming = id; s.name = name; s.error = "" },
+        .Name { text } => { s.name = text; s.error = "" },
+        .Save => {
+            if s.name.trim() == "" { s.error = "must not be empty"; return }
+            if s.doing.start("rename") { cmds.call(PASSKEYS.rename(s.renaming, .{ name: s.name.clone() }), { move reply => SecurityPage.Msg.Saved { reply } }) }
+        },
+        .Saved { reply } => match s.doing.settle("rename", reply) {
+            .Ok(now) => { s.passkeys.change({ mut list => for p in mut list { if p.id == now.id { p = now.clone() } } }); s.renaming = "" },
+            .Err(p) => { s.error = stinger.ui.error_of(p.errors, "name"); if s.error == "" { s.error = stinger.ui.reason(p) } },
+        },
+        .Leave => s.renaming = "",
+        .Delete { id } => if s.doing.start(id) { cmds.call(PASSKEYS.delete(id), { move reply => SecurityPage.Msg.Deleted { id: id.clone(), reply } }) },
+        .Deleted { id, reply } => if s.doing.end(id, reply, mut cmds, done: "Passkey deleted", failed: "The passkey was not deleted").is_some() {
+            // Whether the others may go depends on how many there are, which the server decides.
+            cmds.call(PASSKEYS.list(), { move reply => SecurityPage.Msg.Loaded { reply } })
+        },
+        .Reload => { s.passkeys.ask(); cmds.call(PASSKEYS.list(), { move reply => SecurityPage.Msg.Loaded { reply } }) },
+        .Loaded { reply } => s.passkeys.take(reply.result()),
+    }
+}
+
+impl stinger.page.Page for SecurityPage {
+    fn name() -> str { "stinger.security" }
+    fn title(s: Self) -> str { "Security" }
+    fn draw(s: Self) -> html.Html {
+        let add = html"""
+            <form class="add-passkey" data-passkey="register" data-key="add-${s.added}">
+            ${stinger.ui.field("Name", html.Attrs.new().set("name", "name").set("maxlength", "100").set("placeholder", "My laptop").set("autocomplete", "off"), "", about: "Optional. It tells your passkeys apart.")}
+            ${stinger.ui.submit("Add a passkey", icon: .Plus)}
+            </form>
+            """
+        let list = stinger.ui.loaded_list(s.passkeys, "the passkeys", stinger.ui.empty("No passkeys yet", "Add one above to sign in with your fingerprint, your face or a PIN.", icon: .Key),
+            loading: stinger.ui.skeleton_list(2), retry: stinger.page.click(SecurityPage.Msg.Reload)) { all => html"${stinger.ui.list("Your passkeys", [passkey_row(p, s.doing.is(p.id)) for p in all])}${[delete_passkey(p) for p in all]}" }
+        let close = stinger.page.click(SecurityPage.Msg.Leave)
+        let rename = html"""
+            <form id="rename-form" ${stinger.page.submit(SecurityPage.Msg.Save)}>
+            ${stinger.ui.field("Name", html.Attrs.new().set("name", "new-name").set("maxlength", "100").set("autocomplete", "off").set("value", s.name), s.error, on: .Some(stinger.page.input({ text => SecurityPage.Msg.Name { text: text.clone() } })))}
+            </form>
+            """
+        html"""
+            <div class="stack" ${stinger.page.hear("passkey", { text => SecurityPage.Msg.Heard { text: text.clone() } })} ${stinger.page.on_return(SecurityPage.Msg.Reload)}>
+            ${stinger.ui.card(add, title: "Add a passkey", text: "Your browser asks for your fingerprint, your face or a PIN.")}
+            ${stinger.ui.card(list, title: "Your passkeys", flush: true)}</div>
+            ${stinger.ui.dialog("rename", "Rename passkey", rename, open: s.renaming != "", close: .Some(close.clone()),
+                footer: html"${stinger.ui.button("Cancel", close, look: .Outline)}${stinger.ui.submit("Save", busy: s.doing.is("rename"), more: html.Attrs.new().set("form", "rename-form"))}")}
+            <script type="module" src="${s.script}"></script>
+            """
+    }
+}
+
+priv fn passkey_row(p: stinger.passkeys.Passkey, busy: bool) -> html.Html {
+    let about: Vec<html.Html> = [html"${p.label}", html"Added ${stinger.shell.time(p.created_at)}", last_used(p.last_used_at)]
+    if p.backed_up { about.push(html"Backed up") }
+    let keep = if p.can_delete { html.Attrs.new() } else { stinger.ui.tip("Add another passkey before you delete this one") }
+    let end = html"""
+        ${stinger.ui.button("Rename ${p.name}", stinger.page.click(SecurityPage.Msg.Rename { id: p.id.clone(), name: p.name.clone() }), look: .Quiet, size: .Small, icon: .Edit, icon_only: true)}
+        ${if p.can_delete { stinger.ui.button("Delete ${p.name}", stinger.ui.opens("delete-${p.id}"), look: .Quiet, size: .Small, icon: .Trash, icon_only: true, busy: busy) }
+          else { stinger.ui.button("Delete ${p.name}", html.Attrs.new(), look: .Quiet, size: .Small, icon: .Trash, icon_only: true, more: keep.set("aria-disabled", "true")) }}
+        """
+    let icon: stinger.ui.Icon = match p.kind { .SecurityKey => .Key, .Synced => .Refresh, .Device => .Monitor }
+    fact_row(p.id, icon, p.name, about, end, busy)
+}
+
+priv fn delete_passkey(p: stinger.passkeys.Passkey) -> html.Html {
+    html.when(p.can_delete) { stinger.ui.confirm("delete-${p.id}", "Delete “${p.name}”?", "Delete passkey", stinger.page.click(SecurityPage.Msg.Delete { id: p.id.clone() }), text: "You cannot sign in with it any more. Remove it from your device as well.", danger: true) }
+}
