@@ -1,0 +1,24 @@
+namespace stinger.http
+
+@derive(Input)
+struct Person {
+    @Input(required: true, max: 5) name: str,
+    @Input(email: true) mail: str,
+    @Input(min: 3) word: str,
+    age: u64,
+}
+
+fn wrong(name: str, mail: str, word: str) -> str {
+    std.text.join(["${e.field} ${e.message}" for e in Input.problems(Person { name: name.clone(), mail: mail.clone(), word: word.clone(), age: 1 })], "; ")
+}
+
+test "limits are checked and can be read" {
+    assert wrong("Ada", "a@b", "abc") == ""
+    assert wrong("Ada", "", "") == ""
+    assert wrong("  ", "a b@c", "ab") == "name must not be empty; mail must be an email address; word must have at least 3 characters"
+    assert wrong("éééééé", "", "") == "name must have at most 5 characters"
+    // A browser counts one emoji as two characters.
+    assert wrong("aaaa😀", "", "") == "name must have at most 5 characters"
+    assert wrong("aaa😀", "@b", "") == "mail must be an email address"
+    assert Person.fields().name == Field { name: "name", required: true, min: 0, max: 5, email: false }
+}
