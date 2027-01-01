@@ -1,0 +1,111 @@
+/// Models that answer from a script, for the tests of an app.
+namespace stinger.ai
+
+pub enum Answered {
+    Text { text: str },
+    /// A call, as `object` and an app's own tools read it.
+    Call { name: str, arguments: str },
+    Reply { reply: Reply },
+    Failure { failure: Failure },
+    /// For `embed`.
+    Vectors { vectors: Vec<Vec<f32>> },
+}
+
+/// The answer `object` turns into `value`.
+pub fn Answered.object<T: std.Json>(value: T) -> Answered { .Call { name: "", arguments: std.json.encode(value) } }
+
+/// What the code under test asked.
+pub struct Sent { pub model: Model, pub request: Request }
+
+/// The other side of `Models.Scripted`, for the test.
+pub shareable service Script {
+    fn add(answer: Answered)
+    /// Every request so far, in order.
+    fn sent() -> Vec<Sent>
+}
+
+priv struct ScriptState { answers: std.VecDeque<Answered>, sent: Vec<Sent> }
+
+/// Answers each call with the next line of the script, without HTTP:
+///
+///     provide { stinger.ai.Models.Scripted([.Text { text: "Hello" }]) } { ... }
+///
+/// A file that the model would not read fails as it does for real. The name of the model decides
+/// that, so give a scripted model the name of a real one. Nothing is tried twice. A call that the
+/// script has no answer for fails with `Rejected`.
+pub layer Models.Scripted(move answers: Vec<Answered>): Models, Script {
+    let state: std.sync.Mutex<ScriptState> = script_of(move answers)
+    defer close_script(move state)
+
+    fn reply(model: Model, request: Request) -> Reply fails { Failure } {
+        check_files(setup_of(model)?, request)?
+        reply_of(model, next_answer(state, .Some(Sent { model: model.clone(), request: request.clone() }))?)?
+    }
+    fn stream(model: Model, request: Request, on: |Event| -> bool) -> Reply fails { Failure } {
+        check_files(setup_of(model)?, request)?
+        let reply = reply_of(model, next_answer(state, .Some(Sent { model: model.clone(), request: request.clone() }))?)?
+        for block in reply.blocks {
+            let more = match block {
+                .Text { text: words, .. } => words_to(words, |delta| on(.Text { delta: delta.clone() })),
+                .Thinking { text: words, .. } => words_to(words, |delta| on(.Thinking { delta: delta.clone() })),
+                .Call { call } => on(.Call { call: call.clone() }),
+            }
+            if !more { reply.stop = .Cancelled; break }
+        }
+        reply
+    }
+    fn embed(_account: Account, model: str, texts: Vec<str>) -> Vec<Vec<f32>> fails { Failure } {
+        match move next_answer(state, .None)? {
+            .Vectors { vectors } => {
+                if vectors.len() != texts.len() { fail script_error("The script has ${vectors.len()} vectors for ${texts.len()} texts.") }
+                vectors
+            },
+            .Failure { failure } => fail Failure { model: model.clone(), ..failure },
+            _ => fail script_error("The script has an answer where vectors were asked for."),
+        }
+    }
+    fn add(answer: Answered) { state.with { mut s => s.answers.push_back(answer.clone()) } }
+    fn sent() -> Vec<Sent> { state.with { mut s => s.sent.clone() } }
+}
+
+priv fn script_error(reason: str) -> Failure { Failure.new(.Rejected, reason) }
+
+priv fn script_of(move answers: Vec<Answered>) -> std.sync.Mutex<ScriptState> {
+    let queue = std.VecDeque.new<Answered>()
+    for answer in move answers { queue.push_back(answer) }
+    std.sync.Mutex.new(ScriptState { answers: queue, sent: [] })
+}
+
+priv fn close_script(move state: std.sync.Mutex<ScriptState>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn next_answer(state: std.sync.Mutex<ScriptState>, sent: Option<Sent>) -> Answered fails { Failure } {
+    let found: Option<Answered> = .None
+    state.with { mut s =>
+        if sent is .Some(one) { s.sent.push(one.clone()) }
+        found = s.answers.pop_front()
+    }
+    let .Some(answer) = found else { fail script_error("The script has no answer left.") }
+    answer
+}
+
+priv fn reply_of(model: Model, answer: Answered) -> Reply fails { Failure } {
+    let (block, stop): (Block, Stop) = match answer {
+        .Text { text: words } => (.Text { text: words.clone() }, .End),
+        .Call { name, arguments } => (.Call { call: ToolCall { id: "call_1", name: name.clone(), arguments: arguments.clone() } }, .Tools),
+        .Reply { reply } => return reply.clone(),
+        .Failure { failure } => fail Failure { model: model.id.clone(), ..failure.clone() },
+        .Vectors { .. } => fail script_error("The script has vectors where an answer was asked for."),
+    }
+    Reply { blocks: [block], stop, usage: Usage {}, api: api_of(model), model: model.id.clone() }
+}
+
+/// Gives out a text a word at a time, as a model would.
+priv fn words_to(words: str, on: |str| -> bool) -> bool {
+    let from: u64 = 0
+    while from < words.len() {
+        let end = (words.find_from(" ", from) catch { NotFound => words.len() - 1 }) + 1
+        if !on(words[from..end].clone()) { return false }
+        from = end
+    }
+    true
+}
