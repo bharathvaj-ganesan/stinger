@@ -49,11 +49,11 @@ part() {
 
 if [ "$mode" = linux ]; then
   # What Git knows or would add, so that no build output goes in.
-  git ls-files -co --exclude-standard | while read -r f; do [ -f "$f" ] && echo "$f"; done | COPYFILE_DISABLE=1 tar cf "$work/source.tar" -T -
+  git ls-files -co --exclude-standard | while read -r f; do [ -f "$f" ] && echo "$f"; done | COPYFILE_DISABLE=1 tar --no-xattrs -cf "$work/source.tar" -T -
   linux=stinger-gate-linux-$$
-  part 3600 "all tests on Linux" docker run --rm --name "$linux" --cpus 2 -v "$work/source.tar:/source.tar:ro" ubuntu:24.04 bash -ec '
-    apt-get -qq update >/dev/null && apt-get -qq install -y ca-certificates clang curl git lld >/dev/null 2>&1
-    mkdir /stinger && cd /stinger && tar xf /source.tar 2>/dev/null
+  part 3600 "all tests on Linux" bash -c 'exec docker run --rm -i "${@:2}" <"$1"' - "$work/source.tar" --name "$linux" --cpus 2 ubuntu:24.04 bash -ec '
+    mkdir /stinger && cd /stinger && tar x --warning=no-unknown-keyword
+    apt-get -qq update >/dev/null && apt-get -qq install -y ca-certificates clang curl git lld >/dev/null
     scripts/install-blood.sh /opt/blood && export PATH="/opt/blood:$PATH"
     blood pkg fetch && blood check --frozen && blood test --skip-tag postgres'
   echo "gate: passed in $((SECONDS - started)) s"
