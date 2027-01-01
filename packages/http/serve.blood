@@ -14,14 +14,33 @@ pub struct ServeOptions {
     pub workers: u64 = 16,
     /// Open connections. Each has at most one request in progress, so this bounds the queue too.
     pub max_connections: u64 = 1024,
-    /// How long open requests may take to finish after SIGINT or SIGTERM.
+    /// How long to go on answering after SIGINT or SIGTERM, so that a load balancer can learn from
+    /// `/health` to send nobody here any more. A few seconds in production, more than the time
+    /// between two of its probes.
+    pub linger_ms: u64 = 0,
+    /// How long open requests may take to finish after that. No new connection is accepted then.
     pub drain_ms: u64 = 10_000,
 }
 
 /// Serves the provided app until SIGINT or SIGTERM, lets open requests finish and returns, so the
-/// caller's `defer`s still run.
+/// caller's `defer`s still run. A second signal ends the process at once, without them.
+///
+/// Blood does not tell who sent a request, so [[peer]] is `None` here and limits by address count
+/// all clients as one. That is fine on the loopback address. Elsewhere use [[serve_with_peers]].
 pub fn serve(port: u16, options: ServeOptions = ServeOptions {})
-    needs { http.App, Guarded, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    needs { http.App, Guarded, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, BadRoutes } {
+    if options.addr != http.LOOPBACK {
+        std.Log.log(.Warn, "stinger.http", "clients cannot be told apart and share every limit by address: use serve_with_peers")
+    }
+    provide { Sockets.Unknown } { serve_with_peers(port, options)? }
+}
+
+/// Like [[serve]], and [[peer]] knows the address of the connection that sent a request.
+///
+///     provide { stinger.peer.Sys, stinger.peer.Live } { ... stinger.http.serve_with_peers(8080, .{ addr: http.ANY_ADDR })? ... }
+pub fn serve_with_peers(port: u16, options: ServeOptions = ServeOptions {})
+    needs { http.App, Guarded, Sockets, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError, BadRoutes } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
@@ -47,15 +66,15 @@ priv fn bind(port: u16, router: http.Router, options: ServeOptions) -> (http.Bou
 }
 
 priv fn run(move server: http.BoundServer, router: http.Router, signals: std.sys.SignalWatcher, options: ServeOptions)
-    needs { http.App, Guarded, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    needs { http.App, Guarded, Sockets, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError, BadRoutes } {
     let lane = Lane.new(options.max_connections)
     defer lane.release()
-    answer_all(move server, signals, router, lane, std.num.clamp(options.workers, 1, http.WorkerPool.max_workers()))?
+    answer_all(move server, signals, router, lane, std.num.clamp(options.workers, 1, http.WorkerPool.max_workers()), options)?
 }
 
-priv fn answer_all(move server: http.BoundServer, signals: std.sys.SignalWatcher, router: http.Router, lane: Lane, workers: u64)
-    needs { http.App, Guarded, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+priv fn answer_all(move server: http.BoundServer, signals: std.sys.SignalWatcher, router: http.Router, lane: Lane, workers: u64, options: ServeOptions)
+    needs { http.App, Guarded, Sockets, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError, BadRoutes } {
     scope {
         let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -63,7 +82,10 @@ priv fn answer_all(move server: http.BoundServer, signals: std.sys.SignalWatcher
         defer join(move running)
         // Ends the workers on every way out. They finish the request they have.
         defer lane.jobs.close()
-        provide { Workers(lane), Entry(router), http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+        provide {
+            Connections, Watched, Ending(options.linger_ms), Workers(lane, signals), Entry(router), http.SseHub.None,
+            http.Ticker.None, http.PipeLane.None,
+        } {
             try { server.run_on_signals(signals)? } catch {
                 std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
                 _ => fail BadRoutes { reason: "two routes conflict" },
@@ -74,22 +96,24 @@ priv fn answer_all(move server: http.BoundServer, signals: std.sys.SignalWatcher
 
 /// Sends every request to a worker, which finds the route. It answers a request itself only when
 /// the head already settles it.
-priv layer Entry(router: http.Router): http.Exchange needs { http.App, Guarded } {
+priv layer Entry(router: http.Router): http.Exchange needs { http.App, Guarded, Peers } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..METHODS.len() { b.add_with_plan(METHODS[i], "/*path", i.to_u32(), .Worker {})? }
     }
 
     /// Refuses a body that is too large before reading it.
-    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if req.head.content_length == 0 { return .Proceed }
         let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
         let route = match router.match_bytes(req.method(), req.path(), mut spans) { .Found { index, .. } => index.to_u32(), _ => http.NO_ROUTE }
         if req.head.content_length <= Guarded.max_body(route) { return .Proceed }
         let head = req.clone()
+        set_peer(mut head, Peers.of(meta.conn_id))
         .Reply(http.dispatch(router, mut head))
     }
 
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        set_peer(mut req, Peers.of(meta.conn_id))
         .Reply(http.dispatch(router, mut req))
     }
 }
@@ -131,7 +155,7 @@ priv fn work(lane: Lane, router: http.Router) needs { http.App } {
     }
 }
 
-priv layer Workers(lane: Lane): http.WorkerLane {
+priv layer Workers(lane: Lane, signals: view std.sys.SignalWatcher): http.WorkerLane needs { Peers, Stopping, std.sys.Signals } {
     fn is_active() -> bool { true }
     fn is_closed() -> bool { lane.jobs.is_closed() }
     fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
@@ -147,6 +171,7 @@ priv layer Workers(lane: Lane): http.WorkerLane {
         if move old is .Some(q) { q.release() }
     }
     fn try_submit(_id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        set_peer(mut req, Peers.of(conn))
         let full = http.Overloaded { in_flight: lane.capacity, max_in_flight: lane.capacity, retry_after_secs: .Some(1) }
         let job: Result<http.OffloadJob<http.Outcome>, http.Overloaded> = lane.answers.with { mut slot => match slot { .Some(q) => try q.try_submit(conn), .None => .Err(full) } }
         match move job {
@@ -162,6 +187,8 @@ priv layer Workers(lane: Lane): http.WorkerLane {
         }
     }
     fn drain_into(_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        // The server calls this in every turn, and while it drains it no longer looks at signals.
+        if Stopping.is_draining() { let _ = (try std.sys.Signals.try_recv(signals)).ok() }
         lane.answers.with { mut slot => match slot { .Some(q) => q.drain_into(mut out), .None => 0 } }
     }
     fn in_flight() -> u64 {
