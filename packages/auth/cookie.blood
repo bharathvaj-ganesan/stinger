@@ -22,9 +22,11 @@ priv fn is_local(req: http.Request) -> bool {
 
 priv fn cookie_name(req: http.Request) -> str { if is_local(req) { LOCAL_NAME } else { SECURE_NAME } }
 
-priv fn session_cookie(req: http.Request, token: str, seconds: i64) -> str {
+priv fn session_cookie(req: http.Request, token: str, seconds: i64) -> str { cookie_line(req, cookie_name(req), token, seconds) }
+
+priv fn cookie_line(req: http.Request, name: str, value: str, seconds: i64) -> str {
     let secure = if is_local(req) { "" } else { "; Secure" }
-    "${cookie_name(req)}=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=$seconds$secure"
+    "$name=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=$seconds$secure"
 }
 
 /// An address to go on to after signing in. Anything but a path of this app becomes "/".

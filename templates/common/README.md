@@ -15,6 +15,7 @@ Settings come from the environment or `.env`, which is not committed:
 | --- | --- |
 | `DATABASE_URL` | The database. Required |
 | `PORT` | 8080 by default |
+| `TRUSTED_PROXIES` | Addresses of proxies, separated by commas, such as `10.0.0.0/8`. Only these may say in `X-Forwarded-For` who a client is, which decides how often it may try to sign in. A proxy on the same machine is trusted by default |
 
 The server logs a path with a code while there is no account. Open it to make the first one, which may do everything.
 

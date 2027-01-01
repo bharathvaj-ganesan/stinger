@@ -41,7 +41,9 @@ pub fn verify(email: str, password: str) -> Option<str> needs { sql.Db, Password
     .Some(found.id)
 }
 
-priv fn busy() -> http.Answered { stinger.http.problem(503, "sign_in_busy", "Many people are signing in. Try again in a moment.") }
+priv fn busy() -> http.Answered {
+    http.Answered { answer: stinger.http.problem(503, "sign_in_busy", "Many people are signing in. Try again in a moment.").answer.with_header("Retry-After", "2") }
+}
 
 /// Starts a session and returns its token, which exists nowhere else.
 pub fn start_session(account_id: str) -> str needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { http.Answered } {
