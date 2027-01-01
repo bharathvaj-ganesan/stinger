@@ -1,0 +1,15 @@
+/// Stands for what `stinger.page` will have: file inputs, drops and uploads with progress.
+namespace stinger.files_page
+
+@derive(std.Json, Eq)
+pub struct Picked { pub id: u64, pub name: str, pub size: u64, pub kind: str = "" }
+
+fn picked<M: std.Json>(_to: (move Vec<Picked>) -> M) -> html.Attr { html.attr("data-files", "") }
+fn dropped<M: std.Json>(_to: (move Vec<Picked>) -> M) -> html.Attr { html.attr("data-drop", "") }
+
+fn upload(mut cmds: stinger.page.Commands<FilesPage.Msg>, move request: stinger.page.Request<stinger.files.Uploaded>, file: Picked, folder: str) {
+    let id = file.id
+    let _ = folder
+    cmds.call(move request, { move reply => FilesPage.Msg.Uploaded { id, reply } })
+}
+fn cancel(mut _cmds: stinger.page.Commands<FilesPage.Msg>, _id: u64) {}

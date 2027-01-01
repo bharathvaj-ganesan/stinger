@@ -1,0 +1,216 @@
+namespace stinger.files_page
+
+fn info(path: str, size: u64 = 5, kind: str = "text/plain") -> stinger.files.FileInfo {
+    stinger.files.FileInfo { path: path.clone(), name: name_in(path), size, content_type: kind.clone(), modified: "2027-01-02T14:05:09.5Z" }
+}
+fn folder(path: str) -> stinger.files.FolderInfo { stinger.files.FolderInfo { path: path.clone(), name: name_in(path) } }
+
+/// The folder `docs/` with a folder and three files.
+fn docs() -> FilesPage {
+    FilesPage { api: "/api/storage", home: "/files", folder: "docs/", list: stinger.ui.Loaded.ready(stinger.files.Listing {
+        folder: "docs/", folders: [folder("docs/2026/")], files: [info("docs/a.txt"), info("docs/b é%.png", 1_500_000, "image/png"), info("docs/page.html", 0, "text/html")],
+    }) }
+}
+
+fn step(mut s: FilesPage, move msg: FilesPage.Msg) -> Vec<str> {
+    let cmds = stinger.page.Commands.none<FilesPage.Msg>()
+    FilesPage.on(mut s, move msg, mut cmds)
+    cmds.sent()
+}
+fn refused(status: u16, field: str = "", message: str = "") -> stinger.http.Problem {
+    stinger.http.Problem { status, code: "x", title: "Refused", errors: if field == "" { [] } else { [stinger.http.FieldError { field: field.clone(), message: message.clone() }] } }
+}
+fn names(s: FilesPage) -> Vec<str> { [f.name.clone() for f in files_of(s)] }
+fn drawn(s: FilesPage) -> str { stinger.page.Page.draw(s).into_str() }
+fn file(id: u64, name: str, size: u64 = 10) -> Picked { Picked { id, name: name.clone(), size } }
+fn states(s: FilesPage) -> Vec<str> {
+    [match u.state { .Exists => "exists", .Waiting => "waiting", .Sending { sent } => "sent $sent", .Failed { why, again } => "$why $again" } for u in s.uploads]
+}
+
+test "opening a folder, and an answer that comes too late" {
+    let s = docs()
+    s.chosen = ["docs/a.txt"]
+    assert step(mut s, .Open { folder: "docs/2026 é/" }) == ["GET /api/storage/files?folder=docs%2F2026%20%C3%A9%2F&limit=200"]
+    assert s.list is .Loading && s.chosen.is_empty() && drawn(s).contains("Loading")
+    let _ = step(mut s, .Listed { folder: "docs/", reply: stinger.page.Reply.ok(stinger.files.Listing { folder: "docs/", folders: [], files: [info("docs/a.txt")] }) })
+    assert s.list is .Loading
+    let _ = step(mut s, .Listed { folder: "docs/2026 é/", reply: stinger.page.Reply.failed<stinger.files.Listing>(refused(500)) })
+    assert s.list is .Failed { .. } && drawn(s).contains("Could not load the files") && drawn(s).contains("Try again")
+    let _ = step(mut s, .Listed { folder: "docs/2026 é/", reply: stinger.page.Reply.ok(stinger.files.Listing { folder: "docs/2026 é/", folders: [], files: [] }) })
+    assert drawn(s).contains("This folder is empty")
+}
+
+test "a failed reload keeps the files" {
+    let s = docs()
+    assert step(mut s, .Reload).len() == 1
+    let _ = step(mut s, .Listed { folder: "docs/", reply: stinger.page.Reply.failed<stinger.files.Listing>(refused(0)) })
+    assert names(s).len() == 3 && drawn(s).contains("Could not refresh the files")
+}
+
+test "more rows come after those that are there" {
+    let s = docs()
+    assert step(mut s, .More).is_empty() && !drawn(s).contains("Show more")
+    s.list.change({ mut l => l.cursor = .Some("docs/page.html") })
+    assert step(mut s, .More) == ["GET /api/storage/files?folder=docs%2F&cursor=docs%2Fpage.html&limit=200"]
+    assert step(mut s, .More).is_empty()
+    let _ = step(mut s, .Added { folder: "docs/", reply: stinger.page.Reply.failed<stinger.files.Listing>(refused(0)) })
+    assert !s.more && drawn(s).contains("Show more")
+    let _ = step(mut s, .More)
+    let _ = step(mut s, .Added { folder: "docs/", reply: stinger.page.Reply.ok(stinger.files.Listing { folder: "docs/", folders: [], files: [info("docs/page.html"), info("docs/z")] }) })
+    assert names(s) == ["a.txt", "b é%.png", "page.html", "z"] && !drawn(s).contains("Show more")
+}
+
+test "only files on screen are selected and deleted" {
+    let s = docs()
+    let _ = step(mut s, .Choose { path: "docs/a.txt" })
+    let _ = step(mut s, .Choose { path: "docs/page.html" })
+    assert drawn(s).contains("2 selected") && drawn(s).contains("aria-selected=\"true\"")
+    let _ = step(mut s, .Choose { path: "docs/page.html" })
+    assert s.chosen == ["docs/a.txt"]
+    let _ = step(mut s, .ChooseAll)
+    assert s.chosen.len() == 3
+    let _ = step(mut s, .Listed { folder: "docs/", reply: stinger.page.Reply.ok(stinger.files.Listing { folder: "docs/", folders: [], files: [info("docs/a.txt"), info("docs/new")] }) })
+    assert s.chosen == ["docs/a.txt"]
+    let _ = step(mut s, .ChooseNone)
+    assert s.chosen.is_empty()
+}
+
+test "deleting asks first, and a failure is no loss" {
+    let s = docs()
+    assert step(mut s, .Ask { about: .Delete { paths: ["docs/a.txt", "docs/page.html"] } }).is_empty() && drawn(s).contains("Delete 2 files?")
+    let _ = step(mut s, .Close)
+    assert step(mut s, .Confirm).is_empty()
+    let _ = step(mut s, .Ask { about: .Delete { paths: ["docs/a.txt"] } })
+    assert drawn(s).contains("Delete “a.txt”?")
+    assert step(mut s, .Confirm) == ["DELETE /api/storage/files {\"paths\":[\"docs/a.txt\"]}"]
+    // A second click while it is under way does nothing.
+    assert step(mut s, .Confirm).is_empty()
+    let _ = step(mut s, .Deleted { paths: ["docs/a.txt"], reply: stinger.page.Reply.failed<stinger.page.Done>(refused(500)) })
+    assert names(s).len() == 3 && s.ask is .Nothing
+    s.chosen = ["docs/a.txt"]
+    let _ = step(mut s, .Deleted { paths: ["docs/a.txt"], reply: stinger.page.Reply.ok(stinger.page.Done {}) })
+    assert names(s) == ["b é%.png", "page.html"] && s.chosen.is_empty()
+
+    let _ = step(mut s, .Ask { about: .DeleteFolder { path: "docs/2026/" } })
+    assert step(mut s, .Confirm) == ["DELETE /api/storage/folders?path=docs%2F2026%2F"]
+    let _ = step(mut s, .FolderDeleted { path: "docs/2026/", reply: stinger.page.Reply.ok(stinger.files.Deleted { count: 4 }) })
+    assert !drawn(s).contains("2026")
+    // The server takes a thousand at a time.
+    let _ = step(mut s, .Ask { about: .Delete { paths: ["f$i" for i in 0..1001u64] } })
+    assert step(mut s, .Confirm).len() == 2
+}
+
+test "a new folder" {
+    let s = docs()
+    let _ = step(mut s, .Ask { about: .Folder })
+    for (name, wrong) in [("", "must not be empty"), ("a/b", "slash"), ("..", "must not contain"), ("2026", "is taken"), ("a\\b", "backslashes")] {
+        let _ = step(mut s, .Name { text: name.clone() })
+        assert step(mut s, .Confirm).is_empty() && s.name_error.contains(wrong)
+    }
+    let _ = step(mut s, .Name { text: " Ünter \"1\" " })
+    assert step(mut s, .Confirm) == ["POST /api/storage/folders {\"path\":\"docs/Ünter \\\"1\\\"\"}"]
+    let _ = step(mut s, .FolderMade { reply: stinger.page.Reply.failed<stinger.files.FolderInfo>(refused(422, "path", "must be shorter")) })
+    assert s.ask is .Folder && drawn(s).contains("Must be shorter.")
+    let _ = step(mut s, .Confirm)
+    let _ = step(mut s, .FolderMade { reply: stinger.page.Reply.ok(folder("docs/1/")) })
+    assert s.ask is .Nothing
+    let .Ready { value, .. } = s.list else { assert false; return }
+    assert [f.name.clone() for f in value.folders] == ["1", "2026"]
+}
+
+test "renaming" {
+    let s = docs()
+    let _ = step(mut s, .Ask { about: .Rename { path: "docs/a.txt" } })
+    assert s.name == "a.txt"
+    // The same name changes nothing, and that of another file would replace it.
+    assert step(mut s, .Confirm).is_empty() && s.ask is .Nothing
+    let _ = step(mut s, .Ask { about: .Rename { path: "docs/a.txt" } })
+    let _ = step(mut s, .Name { text: "page.html" })
+    assert step(mut s, .Confirm).is_empty() && s.name_error.contains("is taken")
+    let _ = step(mut s, .Name { text: "zz.txt" })
+    assert step(mut s, .Confirm) == ["PUT /api/storage/files/rename {\"from\":\"docs/a.txt\",\"to\":\"docs/zz.txt\"}"]
+    let _ = step(mut s, .Renamed { path: "docs/a.txt", reply: stinger.page.Reply.ok(info("docs/zz.txt")) })
+    assert names(s) == ["b é%.png", "page.html", "zz.txt"]
+    let _ = step(mut s, .Ask { about: .Rename { path: "docs/zz.txt" } })
+    let _ = step(mut s, .Renamed { path: "docs/zz.txt", reply: stinger.page.Reply.failed<stinger.files.FileInfo>(refused(404)) })
+    assert names(s).len() == 2 && s.name_error != ""
+}
+
+test "uploads go two at a time, each by itself" {
+    let s = docs()
+    let sent = step(mut s, .Picked { files: [file(1, "one"), file(2, "two"), file(3, "three"), file(4, "a.txt"), file(5, "bad\\name"), file(6, "huge", 104_857_600), file(7, "one")] })
+    assert sent.len() == 2 && sent[0].starts_with("POST /api/storage/files/upload")
+    assert states(s)[0..4].to_vec() == ["sent 0", "sent 0", "waiting", "exists"] && states(s)[6] == "exists"
+    assert states(s)[4].contains("The name must not contain backslashes") && states(s)[4].ends_with("false")
+    assert states(s)[5].contains("100 MB is the most")
+    let page = drawn(s)
+    assert page.contains("Uploading replaces it") && page.contains("aria-label=\"Skip a.txt\"")
+    // While something is on its way, folders open in this page.
+    assert page.contains("&quot;Open&quot;") && !drawn(docs()).contains("&quot;Open&quot;")
+
+    let _ = step(mut s, .Sent { id: 1, bytes: 5 })
+    assert states(s)[0] == "sent 5" && drawn(s).contains("value=\"50\"")
+    let _ = step(mut s, .Sent { id: 3, bytes: 5 })
+    assert states(s)[2] == "waiting"
+    // The next one starts when one ends, well or not.
+    assert step(mut s, .Uploaded { id: 1, reply: stinger.page.Reply.ok(stinger.files.Uploaded { files: [info("docs/one")], failed: [] }) }).len() == 1
+    assert names(s).contains("one") && s.uploaded == 1 && drawn(s).contains("1 file uploaded")
+    let _ = step(mut s, .Uploaded { id: 2, reply: stinger.page.Reply.failed<stinger.files.Uploaded>(refused(503)) })
+    assert states(s)[0] == "The server is busy. Try again in a moment. true"
+    assert step(mut s, .Send { id: 2 }).len() == 1
+    // Replacing is a choice.
+    let _ = step(mut s, .Uploaded { id: 3, reply: stinger.page.Reply.ok(stinger.files.Uploaded { files: [info("docs/three")], failed: [] }) })
+    assert step(mut s, .Send { id: 4 }).len() == 1
+    let _ = step(mut s, .Uploaded { id: 4, reply: stinger.page.Reply.ok(stinger.files.Uploaded { files: [info("docs/a.txt", 77)], failed: [] }) })
+    assert files_of(s)[0].size == 77
+    // What was cancelled is not missed, and its answer changes nothing.
+    let _ = step(mut s, .Drop { id: 2 })
+    let before = s.uploads.len()
+    let _ = step(mut s, .Uploaded { id: 2, reply: stinger.page.Reply.ok(stinger.files.Uploaded { files: [info("docs/two")], failed: [] }) })
+    assert s.uploads.len() == before && !names(s).contains("two")
+}
+
+test "an upload goes where it was started, wherever the page is" {
+    let s = docs()
+    let _ = step(mut s, .Picked { files: [file(1, "one")] })
+    let _ = step(mut s, .Open { folder: "" })
+    assert drawn(s).contains(" to docs")
+    let _ = step(mut s, .Listed { folder: "", reply: stinger.page.Reply.ok(stinger.files.Listing { folder: "", folders: [folder("docs/")], files: [] }) })
+    let _ = step(mut s, .Uploaded { id: 1, reply: stinger.page.Reply.ok(stinger.files.Uploaded { files: [info("docs/one")], failed: [] }) })
+    assert names(s).is_empty() && s.uploads.is_empty()
+}
+
+test "every failure of an upload has words, and another try where it may help" {
+    for (status, words, again) in [(0u16, "connection", true), (413, "too large", false), (422, "The name must be shorter.", false), (429, "busy", true), (503, "busy", true), (500, "server", true), (403, "may not", true)] {
+        let (done, why, retry) = outcome(.Err(refused(status, if status == 422 { "file" } else { "" }, "must be shorter")))
+        assert done is .None && why.contains(words) && retry == again
+    }
+    let (_, why, again) = outcome(.Ok(stinger.files.Uploaded { files: [], failed: [stinger.files.FailedUpload { path: "a", message: "The name is too long." }] }))
+    assert why == "The name is too long." && again
+}
+
+test "names, sizes and addresses" {
+    let s = docs()
+    assert s.address_of("") == "/files" && s.address_of("docs/2026 &é/") == "/files?folder=docs/2026%20%26%C3%A9/"
+    assert name_in("a/b/") == "b" && name_in("a") == "a" && parent_of("a/b/") == "a/" && parent_of("a/") == "" && parent_of("a/b/c.txt") == "a/b/"
+    for (bytes, words) in [(0u64, "0 B"), (1023, "1023 B"), (1024, "1.0 KB"), (1_500_000, "1.4 MB"), (31_457_280, "30 MB"), (5_368_709_120, "5.0 GB")] { assert size_of(bytes) == words }
+    assert time_of("2027-01-02T14:05:09.5Z") == "2 Jan 2027, 14:05" && time_of("?") == "?"
+}
+
+test "the page links to what it shows, and runs nothing it is given" {
+    let s = docs()
+    s.list.change({ mut l => l.files.push(info("docs/<script>x</script>", 1)) })
+    let page = drawn(s)
+    assert !page.contains("<script>")
+    for part in ["/api/storage/files/download?path=docs%2Fb%20%C3%A9%25.png", "/api/storage/folders/download?path=docs%2F2026%2F", "href=\"/files?folder=docs/2026/\"", "Files</a>", "1.4 MB", "2 Jan 2027, 14:05"] { assert page.contains(part) }
+    // A picture is looked at here, text in a tab, and a page is only saved.
+    assert page.contains("target=\"_blank\"") && page.contains("path=docs%2Fa.txt&amp;inline=true") && !page.contains("page.html&amp;inline")
+    let _ = step(mut s, .Ask { about: .Look { path: "docs/b é%.png" } })
+    assert drawn(s).contains("<img class=\"picture\"") && !page.contains("<img")
+}
+
+test "the state goes to the browser and back" {
+    let s = docs()
+    let _ = step(mut s, .Picked { files: [file(1, "one")] })
+    assert drawn(std.json.decode<FilesPage>(std.json.encode(s))?) == drawn(s)
+}

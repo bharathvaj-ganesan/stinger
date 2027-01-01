@@ -1,0 +1,30 @@
+/// The page on the server: what it starts from.
+namespace stinger.files_page
+
+/// The page with what is in `folder`, for a handler to open. `api` is where the app mounted
+/// `stinger.files.Api`, and `home` the address of this page:
+///
+///     @http.get(path: "/files") @stinger.http.session
+///     @http.query_params(folder)
+///     @stinger.shell.page(label: "Files", icon: .Folder, primary)
+///     fn files(folder: Option<str>) -> http.Response fails { http.Answered }
+///
+///     stinger.shell.open_from<Shop, stinger.files_page.FilesPage>("/files", stinger.shell.person()?,
+///         stinger.files_page.load("/api", "/files", folder ?? ""), stinger.files_page.PROGRAM)
+///
+/// A folder that cannot be listed opens the page too, and it says why.
+pub fn load(api: str, home: str, folder: str) -> FilesPage needs { stinger.files.Api } {
+    let s = FilesPage { api: api.clone(), home: home.clone(), folder: folder.clone(), list: .Loading }
+    match try stinger.files.Api.list(.Some(folder.clone()), .None, .Some(PAGE)) {
+        .Ok(listing) => { s.folder = listing.folder.clone(); s.list = stinger.ui.Loaded.ready(listing) },
+        .Err(refused) => {
+            let text = match refused.answer.body { .Text(t) => t.clone(), _ => "" }
+            let problem = std.json.decode<stinger.http.Problem>(text) ?? stinger.http.Problem { status: refused.answer.status, code: "failed", title: http.reason(refused.answer.status) }
+            s.list.take(.Err(problem))
+        },
+    }
+    s
+}
+
+/// The WebAssembly that has the page, for `stinger.shell.open_from`.
+pub const PROGRAM: str = "files.wasm"
