@@ -1,0 +1,76 @@
+/// Dialogs. The browser's own `<dialog>` keeps the focus inside, closes with Escape and gives the
+/// focus back.
+///
+/// There are two ways to open one. A button with [[opens]] needs nothing from the page. A page that
+/// has to know sets `open` from its state, and `close` is the message that says it should be false.
+/// Draw the dialog in both cases: one that comes and goes cannot give the focus back.
+namespace stinger.ui
+
+pub struct Dialog {
+    pub text: str = "",
+    /// Its buttons. The last one is the main one.
+    pub footer: html.Html = html.Html.empty(),
+    pub wide: bool = false,
+    pub open: bool = false,
+    /// What to do when the person closes it. Set it whenever `open` comes from the page's state.
+    pub close: Option<html.Attr> = .None,
+    /// Stays open on a click beside it, for a form that would be a pity to lose.
+    pub keep: bool = false,
+}
+
+/// `id` is unique on the page.
+pub fn dialog(id: str, title: str, content: html.Html, o: Dialog = .{}) -> html.Html {
+    html"""
+        <dialog id="$id" data-key="$id" class="dialog ${if o.wide { "wide" } else { "" }}" aria-labelledby="$id-title" ${read_with(id, o.text)} ${o.state()} ${html.flag("data-keep", o.keep)}>
+        <header class="dialog-head"><h2 id="$id-title">$title</h2>${html.when(o.text != "") { html"<p id=\"$id-text\">${o.text}</p>" }}</header>
+        <div class="dialog-body">$content</div>
+        ${html.when(!o.footer.is_empty()) { html"<footer class=\"dialog-foot\">${o.footer}</footer>" }}
+        ${closer("Close", id, o.close, .{ look: .Quiet, size: .Small, icon: .X, icon_only: true, more: html.Attrs.new().class("dialog-x") })}</dialog>
+        """
+}
+
+/// Opens the dialog `id` from a button or a menu item: `stinger.ui.button("Edit", stinger.ui.opens("edit"))`.
+pub fn opens(id: str) -> html.Attrs { html.Attrs.new().set("commandfor", id).set("command", "show-modal").set("aria-haspopup", "dialog") }
+
+/// Closes the dialog `id` from a button, such as "Cancel".
+pub fn closes(id: str) -> html.Attrs { html.Attrs.new().set("commandfor", id).set("command", "close") }
+
+pub struct Confirm {
+    pub text: str = "",
+    /// For what cannot be undone.
+    pub danger: bool = false,
+    pub busy: bool = false,
+    /// Like those of [[Dialog]].
+    pub open: bool = false,
+    pub close: Option<html.Attr> = .None,
+}
+
+/// Asks before something happens. It closes only with its buttons and Escape. `action` names what
+/// happens, such as "Delete job", and `on` does it.
+///
+///     stinger.ui.confirm("delete", "Delete this job?", "Delete job", stinger.page.click(Msg.Delete), danger: true)
+pub fn confirm(id: str, title: str, action: str, on: html.Attr, o: Confirm = .{}) -> html.Html {
+    let d = Dialog { open: o.open, close: o.close.clone() }
+    html"""
+        <dialog id="$id" data-key="$id" class="dialog" role="alertdialog" aria-labelledby="$id-title" ${read_with(id, o.text)} ${d.state()} data-keep>
+        <header class="dialog-head"><h2 id="$id-title">$title</h2>${html.when(o.text != "") { html"<p id=\"$id-text\">${o.text}</p>" }}</header>
+        <footer class="dialog-foot">${closer("Cancel", id, o.close, .{ look: .Outline })}
+        ${button(action, on, look: if o.danger { .Danger } else { .Solid }, busy: o.busy, more: html.Attrs.new().flag("data-closes", o.close is .None))}</footer></dialog>
+        """
+}
+
+priv fn read_with(id: str, text: str) -> Option<html.Attr> { html.attr_if("aria-describedby", "$id-text", text != "") }
+
+/// `open` alone would not make it modal, so `ui.js` reads `data-open`. Without scripts a dialog that
+/// is open stands in the page.
+priv fn Dialog.state(o: Dialog) -> html.Attrs {
+    if o.close is .None { return html.Attrs.new() }
+    html.Attrs.new().set("data-open", "${o.open}").flag("open", o.open)
+}
+
+/// `ui.js` presses this button for Escape and for a click beside the dialog, so the page hears of
+/// every way out.
+priv fn closer(label: str, id: str, close: Option<html.Attr>, move o: Button) -> html.Html {
+    o.more = o.more.clone().flag("data-closer")
+    match close { .Some(on) => button(label, on, o), .None => button(label, closes(id), o) }
+}

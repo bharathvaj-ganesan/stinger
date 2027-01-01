@@ -1,0 +1,166 @@
+/// Labelled fields with a name, which a form sends with it. All of them take the attributes of the
+/// control: its `name`, its limits from `stinger.page.limits`, `placeholder`, `autocomplete`.
+namespace stinger.ui
+
+pub struct Field {
+    /// A sentence under the label.
+    pub about: str = "",
+    /// Hides the label from sight, for a field that explains itself. Screen readers still read it.
+    pub hide_label: bool = false,
+    /// In the box of the field, before and after the text: an icon, a unit or a small button.
+    pub before: html.Html = html.Html.empty(),
+    pub after: html.Html = html.Html.empty(),
+    /// Hears what is typed or chosen: `.Some(stinger.page.input({ text => Msg.Draft { text: text.clone() } }))`.
+    pub on: Option<html.Attr> = .None,
+}
+
+/// A line of text, or with `type` in its attributes a password, a number or a date. `error` may be
+/// empty. See [[error_of]].
+///
+///     stinger.ui.field("Email", stinger.page.limits(fields.email).set("value", input.email), stinger.ui.error_of(errors, "email"))
+pub fn field(label: str, input: html.Attrs, error: str, o: Field = .{}) -> html.Html {
+    let id = id_of(input)
+    let line = html"<input class=\"input\" ${told(id, input, error, o)} ${o.on}>"
+    if !o.before.is_empty() || !o.after.is_empty() { line = html"<div class=\"input-group\">${o.before}$line${o.after}</div>" }
+    around(id, label, line, error, o)
+}
+
+/// Several lines of text. It grows with what is written.
+pub fn area(label: str, input: html.Attrs, text: str, error: str, o: Field = .{}) -> html.Html {
+    let id = id_of(input)
+    // A browser drops the first line break in a textarea, so this one is not the text's own.
+    around(id, label, html"<textarea class=\"input\" rows=\"3\" ${told(id, input, error, o)} ${o.on}>\n$text</textarea>", error, o)
+}
+
+/// The browser's own select, with its options as `(value, label)`.
+///
+///     stinger.ui.select("Due", html.Attrs.new().set("name", "due"), [("day", "Today"), ("week", "This week")], s.due, "")
+pub fn select(label: str, input: html.Attrs, options: [(str, str)], value: str, error: str, o: Field = .{}) -> html.Html {
+    let id = id_of(input)
+    let a = told(id, input, error, o)
+    // `app.js` takes what a control that listens should show from `value`.
+    if o.on is .Some(on) { a = and_hears(a.set("value", value), on) }
+    // `html"..."` takes no markup within <select>, so this is built.
+    let control = html.build() { mut b =>
+        b.element_with("select", { mut tag => tag.attr("class", "input"); tag.attrs(a) }) { mut b =>
+            for (v, text) in options {
+                if v == value { b.element("option", [("value", v.clone()), ("selected", "")], text) } else { b.element("option", [("value", v.clone())], text) }
+            }
+        }
+    }
+    around(id, label, html"<span class=\"select\">$control${icon(.ChevronDown)}</span>", error, o)
+}
+
+/// A checkbox that is sent as `name=on`. A page that keeps the choice in its state uses [[checkbox]].
+pub fn check_field(label: str, input: html.Attrs, checked: bool, error: str, o: Field = .{}) -> html.Html {
+    on_or_off(html.Attrs.new().class("check"), label, input, checked, error, o)
+}
+
+/// A switch that is sent as `name=on`. A page that keeps the choice in its state uses [[toggle]].
+pub fn toggle_field(label: str, input: html.Attrs, checked: bool, error: str, o: Field = .{}) -> html.Html {
+    on_or_off(html.Attrs.new().class("switch").set("role", "switch"), label, input, checked, error, o)
+}
+
+priv fn on_or_off(kind: html.Attrs, label: str, input: html.Attrs, checked: bool, error: str, o: Field) -> html.Html {
+    let id = id_of(input)
+    html"<div class=\"field\"><label class=\"choice\"><input type=\"checkbox\" $kind ${told(id, input, error, o)} ${html.flag("checked", checked)}><span>$label</span></label>${about(id, o)}${complaint(id, error)}</div>"
+}
+
+/// One of a few options, each `(value, label)`, that is sent as `name=value`. A page that keeps the
+/// choice in its state uses [[radios]].
+pub fn radio_field(label: str, name: str, options: [(str, str)], value: str, error: str, o: Field = .{}) -> html.Html {
+    let id = "field-$name"
+    html"""
+        <fieldset class="field" ${described(id, error, o)}><legend class="${label_class(o)}">$label</legend>${about(id, o)}
+        ${[html"<label class=\"choice\"><input type=\"radio\" class=\"radio\" name=\"$name\" value=\"$v\" ${html.flag("checked", v == value)}><span>$text</span></label>" for (v, text) in options]}${complaint(id, error)}</fieldset>
+        """
+}
+
+/// The message for the field `name`, or "".
+pub fn error_of(errors: [stinger.http.FieldError], name: str) -> str {
+    for e in errors { if e.field == name { return e.message.clone() } }
+    ""
+}
+
+/// "must not be empty" becomes "Must not be empty."
+pub fn sentence(text: str) -> str {
+    if text.is_empty() || text.byte(0) >= 128 { return text.clone() }
+    "${std.text.upper(text[0..1])}${text[1..]}${if text.ends_with(".") { "" } else { "." }}"
+}
+
+/// Something went wrong. Screen readers say it at once. Nothing for an empty text.
+pub fn problem(text: str) -> html.Html { html.when(text != "") { html"<div class=\"notice\" role=\"alert\">${icon(.Alert)}<p class=\"grow\">$text</p></div>" } }
+
+/// What the server did not like about a form, without the messages that the fields in `shown` show.
+///
+///     ${stinger.ui.form_problem(p, ["title", "due"])}
+pub fn form_problem(p: stinger.http.Problem, shown: [str]) -> html.Html {
+    let lost = [html"<li>${sentence("${e.field} ${e.message}")}</li>" for e in p.errors if !shown.any({ name => name == e.field })]
+    // The fields say it all.
+    if lost.is_empty() && !p.errors.is_empty() { return html.Html.empty() }
+    html"<div class=\"alert danger\" role=\"alert\">${icon(.Alert)}<div class=\"grow\"><p class=\"strong\">${reason(p)}</p>${html.when(!lost.is_empty()) { html"<ul>$lost</ul>" }}</div></div>"
+}
+
+/// Why something did not work, for a person.
+pub fn reason(p: stinger.http.Problem) -> str {
+    if p.detail != "" { return p.detail.clone() }
+    match p.status {
+        0 => "The server could not be reached.",
+        401 => "You are signed out.",
+        403 => "You may not do this.",
+        404 => "It is not there any more.",
+        429 => "That was too often. Wait a moment.",
+        _ => if p.status >= 500 { "Something went wrong on the server. Try again." } else { p.title.clone() },
+    }
+}
+
+priv fn around(id: str, label: str, control: html.Html, error: str, o: Field) -> html.Html {
+    html"<div class=\"field\"><label class=\"${label_class(o)}\" for=\"$id\">$label</label>${about(id, o)}$control${complaint(id, error)}</div>"
+}
+
+priv fn label_class(o: Field) -> str { if o.hide_label { "unseen" } else { "label" } }
+
+priv fn about(id: str, o: Field) -> html.Html { html.when(o.about != "") { html"<p class=\"meta\" id=\"$id-about\">${o.about}</p>" } }
+
+priv fn complaint(id: str, error: str) -> html.Html { html.when(error != "") { html"<p class=\"error\" id=\"$id-error\" role=\"alert\">${sentence(error)}</p>" } }
+
+/// The attributes of a control, with what ties it to its label, its text and its error.
+priv fn told(id: str, input: html.Attrs, error: str, o: Field) -> html.Attrs {
+    let a = input.clone().set("id", id).merge(described(id, error, o))
+    if error != "" { a.set("aria-invalid", "true") } else { a }
+}
+
+priv fn described(id: str, error: str, o: Field) -> html.Attrs {
+    let by = html.Attrs.new()
+    match (o.about != "", error != "") {
+        (true, true) => by.set("aria-describedby", "$id-about $id-error"),
+        (true, false) => by.set("aria-describedby", "$id-about"),
+        (false, true) => by.set("aria-describedby", "$id-error"),
+        (false, false) => by,
+    }
+}
+
+/// The ID of a control: its own, or one made from its name. Set `id` where a page has two fields of
+/// one name.
+priv fn id_of(input: html.Attrs) -> str {
+    let own = written(input, "id")
+    if own != "" { own } else { "field-${written(input, "name")}" }
+}
+
+/// Adds one attribute, which `html.Attrs` only takes as a name and a value.
+priv fn and_hears(move a: html.Attrs, on: html.Attr) -> html.Attrs {
+    let tag = (html"<i $on>").as_str().to_owned()
+    let name = tag.split("=\"")[0].replace("<i", "").trim()
+    a.set(name, value_in(tag, name))
+}
+
+/// The value of an attribute, or "". `html.Attrs` does not tell.
+priv fn written(a: html.Attrs, name: str) -> str { value_in((html"<i $a>").as_str().to_owned(), name) }
+
+/// Reads a tag that `html` wrote: it escapes a quote within a value, so the next quote ends it.
+/// `html.decode_entities` knows every name there is, which costs each page 30 KB.
+priv fn value_in(tag: str, name: str) -> str {
+    let parts = tag.split(" $name=\"")
+    if parts.len() < 2 { return "" }
+    parts[1].split("\"")[0].replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}

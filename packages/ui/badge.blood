@@ -1,0 +1,42 @@
+/// Short words about a thing: a tag, or the state it is in.
+namespace stinger.ui
+
+/// What a color says. Always say it in words too.
+@derive(Copy, Eq, std.Json)
+pub enum Tone { Neutral, Info, Success, Warning, Danger }
+
+pub struct Badge { pub tone: Tone = .Neutral, pub icon: Icon = .None, pub outline: bool = false }
+
+/// A tag, such as "Beta".
+pub fn badge(text: str, o: Badge = .{}) -> html.Html {
+    let class = html.classes([("badge", true), (tone_class(o.tone), true), ("outline", o.outline)])
+    html"<span class=\"$class\">${icon(o.icon)}$text</span>"
+}
+
+/// The state of a job, a payment or a server, in the color that belongs to the word. A word it does
+/// not know is neutral.
+///
+///     stinger.ui.status(job.state)
+pub fn status(word: str) -> html.Html {
+    let known = std.text.lower(word)
+    let tone: Tone = match known {
+        "active" | "running" | "info" => .Info,
+        "completed" | "success" | "succeeded" | "done" | "healthy" | "paid" => .Success,
+        "retry" | "retrying" | "warning" | "degraded" | "expiring" => .Warning,
+        "failed" | "error" | "expired" | "down" | "blocked" => .Danger,
+        _ => .Neutral,
+    }
+    status_as(word, tone)
+}
+
+/// The icon that goes with a tone.
+priv fn sign_of(t: Tone) -> Icon { match t { .Neutral | .Info => .Info, .Success => .Done, .Warning => .Warning, .Danger => .Alert } }
+
+/// Like [[status]], for words of your own.
+pub fn status_as(word: str, tone: Tone) -> html.Html {
+    html"<span class=\"badge status ${tone_class(tone)}\"><span class=\"dot\"></span><span class=\"word\">$word</span></span>"
+}
+
+priv fn tone_class(t: Tone) -> str {
+    match t { .Neutral => "", .Info => "info", .Success => "success", .Warning => "warning", .Danger => "danger" }
+}
