@@ -1,0 +1,69 @@
+/// The page where somebody lets an AI client in, or not. It must say who asks, as far as that is
+/// known, and where the answer goes.
+namespace stinger.settings
+
+@derive(std.Json)
+pub struct ConnectPage {
+    priv brand: str, priv email: str,
+    priv ask: Option<stinger.mcp.Consent> = .None,
+    /// Why there is nothing to answer. `text` may come from the address, so anybody can have chosen it.
+    priv problem: str = "", priv text: str = "",
+    /// "allow" or "deny" while the answer is on its way, and after.
+    priv answer: str = "",
+}
+
+priv const OUTDATED: str = "This request is no longer valid"
+priv const START_AGAIN: str = "Start connecting again from your AI client."
+
+@derive(std.Json)
+pub enum ConnectPage.Msg { Decide { approve: bool }, Decided { reply: stinger.page.Reply<stinger.mcp.Redirect> } }
+
+pub fn ConnectPage.on(mut s: ConnectPage, move msg: ConnectPage.Msg, mut cmds: stinger.page.Commands<ConnectPage.Msg>) {
+    match move msg {
+        .Decide { approve } => {
+            let .Some(ask) = s.ask else { return }
+            if s.answer != "" { return }
+            s.answer = if approve { "allow" } else { "deny" }
+            s.text = ""
+            cmds.call(MCP.decide(ask.id, .{ approve }), { move reply => ConnectPage.Msg.Decided { reply } })
+        },
+        // The buttons stay busy while the browser leaves.
+        .Decided { reply } => match reply.result() {
+            .Ok(to) => cmds.leave(to.redirect_to),
+            .Err(p) => {
+                s.answer = ""
+                // Nothing may be allowed any more that the server does not know.
+                if p.status == 404 { s.ask = .None; s.problem = OUTDATED; s.text = START_AGAIN }
+                else { s.text = stinger.ui.reason(p) }
+            },
+        },
+    }
+}
+
+impl stinger.page.Page for ConnectPage {
+    fn name() -> str { "stinger.connect" }
+    fn title(s: Self) -> str { if s.ask is .Some(a) { "Connect ${a.client_name}?" } else { "Connect" } }
+    fn draw(s: Self) -> html.Html {
+        let .Some(a) = s.ask else {
+            return stinger.ui.focus(s.brand, s.problem, s.text, html"<p>${stinger.ui.link_button("Go to ${s.brand}", "/", look: .Outline)}</p>")
+        }
+        let who = match a.publisher {
+            .Some(host) => "Published by $host.",
+            .None => "This app registered itself. Its name is not verified.",
+        }
+        let content = html"""
+            <div class="stack">
+            ${stinger.ui.card(html"""
+                <ul class="allows">${[html"<li>${stinger.ui.icon(.Check)}<span>${x.description}</span></li>" for x in a.scopes]}</ul>
+                <p class="meta">You are signed in as <strong>${s.email}</strong>.</p>
+                """, title: "It will be able to")}
+            <p>After you answer, you go to <strong class="host">${a.return_host}</strong>.</p>
+            ${html.when(a.loopback) { stinger.ui.alert("A program on this computer is asking", tone: .Warning, text: "Any program here can ask like this. Allow it only if you have just started to connect it yourself.") }}
+            ${stinger.ui.problem(s.text)}
+            <div class="answers">
+            ${stinger.ui.button("Deny", stinger.page.click(ConnectPage.Msg.Decide { approve: false }), look: .Outline, size: .Large, busy: s.answer == "deny", disabled: s.answer == "allow")}
+            ${stinger.ui.button("Allow", stinger.page.click(ConnectPage.Msg.Decide { approve: true }), size: .Large, busy: s.answer == "allow", disabled: s.answer == "deny")}</div></div>
+            """
+        stinger.ui.focus(s.brand, "Connect ${a.client_name}?", who, content)
+    }
+}

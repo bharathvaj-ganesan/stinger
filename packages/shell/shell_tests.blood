@@ -1,59 +1,37 @@
 namespace stinger.shell
 
-struct Demo {}
-
-impl App for Demo {
-    fn shell() -> Config {
-        .{
-            brand: "Demo", pages: Places.pages(""), sections: Places.sections(""),
-            commands: [Command { label: "New job", path: "/jobs?new", group: "Jobs", words: "add create", suggested: true, admin: true }],
-        }
+fn demo() -> Config {
+    .{
+        brand: "Demo", pages: Places.pages(""), sections: Places.sections(""),
+        commands: [Command { label: "New job", path: "/jobs?new", group: "Jobs", words: "add create", suggested: true, admin: true }],
     }
 }
 
-@derive(std.Json)
-struct Count { n: u64 = 0 }
-
-@derive(std.Json)
-enum Count.Msg { Up }
-
-impl stinger.page.Page for Count {
-    fn name() -> str { "count" }
-    fn title(s: Self) -> str { "Count" }
-    fn draw(s: Self) -> html.Html { html"<p>${s.n}</p>" }
-}
-
-fn opened(path: str, admin: bool = false) -> str needs { stinger.page.Assets } {
-    match open<Demo, Count>(path, Person { email: "ada@example.com", admin }, Count { n: 7 }).body { .Text(t) => t.clone(), _ => "" }
+fn opened(path: str, admin: bool = false) -> str {
+    provide { stinger.page.Assets.None } { frame(path, Person { email: "ada@example.com", admin }, demo(), html.Attrs.new().set("data-page", "count"), html"<p>7</p>").into_str() }
 }
 
 test "a page stands in the frame with a state of its own" {
-    provide { stinger.page.Assets.None } {
-        let page = opened("/")
-        for part in ["<title>Count · Demo</title>", "data-page=\"count\" data-wasm=\"/assets/app.wasm\"", "<p>7</p></main>", "data-page=\"stinger.commands\" data-wasm=\"/assets/shell.wasm\"", "data-later", "<div hidden data-news=\"failed\"><div class=\"toast danger\""] { assert page.contains(part) }
-    }
+    let page = opened("/")
+    for part in ["data-page=\"count\"><p>7</p></main>", "data-page=\"stinger.commands\" data-wasm=\"/assets/shell.wasm\"", "data-later", "<div hidden data-news=\"failed\"><div class=\"toast danger\""] { assert page.contains(part) }
 }
 
 test "everyone sees their own pages, and the one they are on" {
-    provide { stinger.page.Assets.None } {
-        let member = opened("/")
-        let admin = opened("/jobs/7", true)
-        // Not even what the browser gets for the command menu names a page that is not for them.
-        assert !member.contains("Jobs") && !member.contains("New job") && admin.contains("href=\"/jobs\"") && admin.contains("New job")
-        assert member.contains("href=\"/\" aria-current=\"page\"") && !admin.contains("href=\"/\" aria-current=\"page\"")
-        // Signing out is the first thing in the account menu.
-        let menu = member.split("role=\"menu\"")[1]
-        assert (menu.find("Sign out") ?? 999999) < (menu.find("Commands") ?? 0) && (menu.find("Commands") ?? 999999) < (menu.find("Settings") ?? 0)
-    }
+    let member = opened("/")
+    let admin = opened("/jobs/7", true)
+    // Not even what the browser gets for the command menu names a page that is not for them.
+    assert !member.contains("Jobs") && !member.contains("New job") && admin.contains("href=\"/jobs\"") && admin.contains("New job")
+    assert member.contains("href=\"/\" aria-current=\"page\"") && !admin.contains("href=\"/\" aria-current=\"page\"")
+    // Signing out is the first thing in the account menu.
+    let menu = member.split("role=\"menu\"")[1]
+    assert (menu.find("Sign out") ?? 999999) < (menu.find("Commands") ?? 0) && (menu.find("Commands") ?? 999999) < (menu.find("Settings") ?? 0)
 }
 
 test "a page that is full has no sidebar, and a section has that of the settings" {
-    provide { stinger.page.Assets.None } {
-        let full = opened("/settings")
-        assert !full.contains("id=\"side\"") && full.contains("id=\"commands\"")
-        let section = opened("/settings/billing")
-        for part in ["Back to Demo", "<h1>Billing</h1>", "What you pay.", "href=\"/settings/billing\" aria-current=\"page\"", "data-page=\"stinger.find\""] { assert section.contains(part) }
-    }
+    let full = opened("/settings")
+    assert !full.contains("id=\"side\"") && full.contains("id=\"commands\"")
+    let section = opened("/settings/billing")
+    for part in ["Back to Demo", "<h1>Billing</h1>", "What you pay.", "href=\"/settings/billing\" aria-current=\"page\"", "data-page=\"stinger.find\""] { assert section.contains(part) }
 }
 
 test "the settings are searched by name, by single setting and by other words" {
@@ -68,7 +46,7 @@ test "the settings are searched by name, by single setting and by other words" {
 
 fn menu(admin: bool = false) -> Commands {
     let pages: Vec<Destination> = [p.clone() for p in Places.pages("") if !p.admin || admin]
-    let s = Commands { entries: entries(Demo.shell(), pages, Places.sections(""), admin) }
+    let s = Commands { entries: entries(demo(), pages, Places.sections(""), admin) }
     hear(mut s, .Open { open: true })
     s
 }
@@ -126,9 +104,12 @@ test "the arrow keys go around, and opening again starts anew" {
     assert s.query == ""
 }
 
+@derive(std.Json)
+enum Nothing { None }
+
 test "an action runs once at a time and says how it went" {
     let d = Doing.none()
-    let cmds = stinger.page.Commands.none<Count.Msg>()
+    let cmds = stinger.page.Commands.none<Nothing>()
     assert d.start("a") && !d.start("a") && d.start("b") && d.is("a")
     assert d.end("a", stinger.page.Reply.ok(5u64), mut cmds, done: "Saved") == .Some(5)
     assert !d.is("a") && d.is("b") && d.start("a")

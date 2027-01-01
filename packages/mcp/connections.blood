@@ -65,7 +65,7 @@ pub struct Redirect { pub redirect_to: str }
 
 /// Mount it anywhere, for example at `/api/mcp`. What changes something takes the request, to
 /// refuse one that another site made the browser send.
-@derive(http.Api, stinger.http.Declared)
+@derive(http.Api, stinger.http.Declared, stinger.page.Calls)
 pub service Connections {
     @http.get(path: "/server") @stinger.http.session
     fn server() -> ServerInfo

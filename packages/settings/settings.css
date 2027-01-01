@@ -1,0 +1,22 @@
+/* The sections of the settings and the consent page. */
+@layer stinger {
+  /* Settings */
+  .facts-line { display: flex; flex-wrap: wrap; gap: 0 0.875rem; }
+  .item:has(> .grow > .facts-line) { padding-block: 0.25rem; }
+  .item > .icon { color: var(--muted-foreground); }
+  .initial.large { width: 2.5rem; height: 2.5rem; font-size: var(--text-title); }
+  .themes { padding: 0.1875rem; border-radius: var(--radius-control); background: var(--muted); }
+  .themes > button { gap: 0.375rem; }
+  .themes > [aria-pressed="true"] { background: var(--float); box-shadow: 0 0 0 1px var(--border); }
+  .add-passkey { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.75rem; }
+  .add-passkey > .field { flex: 1 1 14rem; }
+  .copy { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+  .copy > code { flex: 1 1 14rem; padding: 0.5rem 0.75rem; border-radius: var(--radius-control); background: var(--muted); user-select: all; }
+
+  /* Letting an AI client in */
+  .allows { display: grid; gap: 0.5rem; margin-bottom: 1rem; }
+  .allows > li { display: flex; gap: 0.5rem; }
+  .allows .icon { margin-top: 0.155rem; color: var(--success); }
+  .host { overflow-wrap: anywhere; }
+  .answers { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+}

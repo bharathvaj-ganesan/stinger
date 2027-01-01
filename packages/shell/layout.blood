@@ -57,7 +57,7 @@ priv fn keys_for(d: Destination) -> html.Attrs { if d.shortcut == "" { html.Attr
 
 /// Signing out is first and so the farthest from the button, which is below.
 priv fn account_menu(person: Person, pages: [Destination]) -> html.Html {
-    let name = person.called()
+    let name = called(person)
     let others: Vec<html.Html> = [html"<a role=\"menuitem\" class=\"float-row\" href=\"${p.path}\" ${keys_for(p)}>${stinger.ui.icon(p.icon)}<span class=\"grow\">${p.label}</span>${html.when(p.shortcut != "") { keys_of(p.shortcut) }}</a>" for p in pages if !p.primary]
     html"""
         <button type="button" class="float-row account" popovertarget="account" aria-haspopup="menu" aria-label="Account of $name"><span class="initial" aria-hidden="true">${initial(name)}</span><span class="grow">$name</span>${stinger.ui.icon(.More)}</button>
@@ -70,7 +70,7 @@ priv fn account_menu(person: Person, pages: [Destination]) -> html.Html {
 }
 
 /// The first letter of a name.
-priv fn initial(name: str) -> str {
+pub fn initial(name: str) -> str {
     let first = ""
     for c in name.chars() { first.push_char(c); break }
     if first == "" { "?" } else { std.text.upper(first) }

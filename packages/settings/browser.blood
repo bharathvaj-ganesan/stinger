@@ -1,0 +1,13 @@
+/// What the browser runs of this package, as WebAssembly beside that of the app.
+namespace stinger.settings
+
+fn route(t: stinger.page.Turn) -> str {
+    if t.is<AccountPage>() { return t.run<AccountPage, AccountPage.Msg>(AccountPage.on) }
+    if t.is<SecurityPage>() { return t.run<SecurityPage, SecurityPage.Msg>(SecurityPage.on) }
+    if t.is<McpPage>() { return t.run<McpPage, McpPage.Msg>(McpPage.on) }
+    if t.is<ConnectPage>() { return t.run<ConnectPage, ConnectPage.Msg>(ConnectPage.on) }
+    t.unknown()
+}
+
+@export("stinger_turn")
+pub fn turn(input: [u8], mut out: [u8]) -> u32 { stinger.page.answer(input, mut out, route) }

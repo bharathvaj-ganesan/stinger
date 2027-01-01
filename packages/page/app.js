@@ -55,6 +55,7 @@ function begin(kept) {
     if (!('later' in element.dataset)) start(part, part === main() && kept)
   }
   listen()
+  localize()
 }
 
 async function start(part, kept) {
@@ -135,6 +136,7 @@ function show(part, { title, html }) {
   const range = active && 'selectionStart' in active && active.selectionStart !== null ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null
   children(part.element, next)
   listen()
+  localize()
   if (!active || active === document.body || document.activeElement === active) return
   if (active.isConnected) {
     // Moving an element takes the focus away from it.
@@ -179,6 +181,15 @@ function children(parent, source) {
   while (at) { const rest = at.nextSibling; at.remove(); at = rest }
 }
 
+/** Writes moments in the language and the time zone of the person. */
+const moment = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+function localize() {
+  for (const time of document.querySelectorAll('time[datetime]')) {
+    const date = new Date(time.dateTime)
+    if (!isNaN(date)) time.textContent = moment.format(date)
+  }
+}
+
 /* Events */
 
 let composing = null
@@ -200,6 +211,8 @@ addEventListener('click', event => {
   const control = closest(event, 'data-click')
   const part = control && ('to' in control.dataset ? partNamed(control.dataset.to) : partOf(control))
   if (part && !part.broken) { event.preventDefault(); return send(part, control.dataset.click) }
+  const copy = closest(event, 'data-copy')
+  if (copy) return navigator.clipboard.writeText(copy.dataset.copy).then(() => tell({ title: 'Copied' }), () => tell({ title: 'Not copied', text: 'The browser did not allow it. Select the text and copy it.', failed: true }))
   if (closest(event, 'data-gone')) return closest(event, 'data-gone').closest('[data-news-here] > *')?.remove()
   const link = closest(event, 'href')
   if (!link || event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return

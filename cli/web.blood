@@ -42,15 +42,15 @@ fn first_that(programs: Vec<str>, argument: str, says: str) -> str needs { std.s
 }
 
 /// Those that `stinger.page.Assets` knows.
-const WEB_FILES: [str; 4] = ["app.css", "app.js", "app.wasm", "shell.wasm"]
+const WEB_FILES: [str; 5] = ["app.css", "app.js", "app.wasm", "shell.wasm", "settings.wasm"]
 
 /// Writes [[WEB_FILES]] of the project at `root` into `folder`.
 fn build_web(root: str, folder: str, tools: WasmTools, release: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/$folder")?
-    for (entry, file) in [("app.turn", "app.wasm"), ("stinger.shell.turn", "shell.wasm")] { build_wasm(root, entry, "$folder/$file", tools, release)? }
+    for (entry, file) in [("app.turn", "app.wasm"), ("stinger.shell.turn", "shell.wasm"), ("stinger.settings.turn", "settings.wasm")] { build_wasm(root, entry, "$folder/$file", tools, release)? }
     let parts = "$root/vendor/stinger"
     std.sys.write_text("$root/$folder/app.js", "${read("$parts/page/app.js")?}\n${read("$parts/ui/ui.js")?}")?
-    std.sys.write_text("$root/$folder/app.css", "${read("$parts/ui/stinger.css")?}\n${read("$parts/shell/shell.css")?}\n${read("$root/app/app.css")?}")?
+    std.sys.write_text("$root/$folder/app.css", "${read("$parts/ui/stinger.css")?}\n${read("$parts/shell/shell.css")?}\n${read("$parts/settings/settings.css")?}\n${read("$root/app/app.css")?}")?
 }
 
 /// Builds the program behind some pages from the function that the browser calls.

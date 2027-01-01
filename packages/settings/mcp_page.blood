@@ -1,0 +1,135 @@
+/// Settings › MCP: the address of the server, API keys and connected apps.
+namespace stinger.settings
+
+@derive(std.Json)
+pub struct McpPage {
+    priv address: str,
+    priv keys: stinger.ui.Loaded<Vec<stinger.mcp.Key>>,
+    priv apps: stinger.ui.Loaded<Vec<stinger.mcp.Connection>>,
+    /// The dialog for a new key is open.
+    priv making: bool = false,
+    priv name: str = "",
+    priv days: str = "",
+    priv errors: Vec<stinger.http.FieldError> = [],
+    /// The new key, until the person has copied it.
+    priv secret: str = "",
+    priv doing: stinger.shell.Doing = stinger.shell.Doing.none(),
+}
+
+@derive(std.Json)
+pub enum McpPage.Msg {
+    Making { open: bool },
+    Name { text: str },
+    Days { text: str },
+    Make,
+    Made { reply: stinger.page.Reply<stinger.mcp.NewKey> },
+    /// The secret was copied, or is not wanted.
+    Hide,
+    Revoke { id: str },
+    Revoked { id: str, reply: stinger.page.Reply<stinger.page.Done> },
+    Disconnect { id: str },
+    Disconnected { id: str, reply: stinger.page.Reply<stinger.page.Done> },
+    Reload,
+    Keys { reply: stinger.page.Reply<Vec<stinger.mcp.Key>> },
+    Apps { reply: stinger.page.Reply<Vec<stinger.mcp.Connection>> },
+}
+
+priv const MCP: stinger.mcp.Connections.Calls = stinger.mcp.Connections.Calls { base: "/api/mcp" }
+
+pub fn McpPage.on(mut s: McpPage, move msg: McpPage.Msg, mut cmds: stinger.page.Commands<McpPage.Msg>) {
+    match move msg {
+        .Making { open } => { s.making = open; s.name = ""; s.days = ""; s.errors = [] },
+        .Name { text } => { s.name = text; s.errors.retain({ e => e.field != "name" }) },
+        .Days { text } => { s.days = text; s.errors.retain({ e => e.field != "expires_in_days" }) },
+        .Make => {
+            s.errors = []
+            if s.name.trim() == "" { s.errors.push(.{ field: "name", message: "must not be empty" }) }
+            let days: Option<u64> = .None
+            if s.days.trim() != "" {
+                let n = std.num.parse_u64(s.days.trim()) ?? 0
+                if n == 0 { s.errors.push(.{ field: "expires_in_days", message: "must be a number of days, or empty" }) } else { days = .Some(n) }
+            }
+            if s.errors.is_empty() && s.doing.start("make") { cmds.call(MCP.create_key(.{ name: s.name.clone(), expires_in_days: days }), { move reply => McpPage.Msg.Made { reply } }) }
+        },
+        .Made { reply } => match s.doing.settle("make", reply) {
+            .Ok(new) => {
+                s.making = false
+                s.secret = new.secret.clone()
+                s.keys.change({ mut list => list.insert(0, new.key.clone()) ?? () })
+            },
+            .Err(p) => if p.errors.is_empty() { s.making = false; cmds.say(.{ title: "No key was made", text: stinger.ui.reason(p), failed: true }) } else { s.errors = p.errors },
+        },
+        .Hide => s.secret = "",
+        .Revoke { id } => if s.doing.start(id) { cmds.call(MCP.revoke_key(id), { move reply => McpPage.Msg.Revoked { id: id.clone(), reply } }) },
+        .Revoked { id, reply } => if s.doing.end(id, reply, mut cmds, done: "Key deleted", failed: "The key was not deleted").is_some() { s.keys.change({ mut list => list.retain({ k => k.id != id }) }) },
+        .Disconnect { id } => if s.doing.start(id) { cmds.call(MCP.disconnect(id), { move reply => McpPage.Msg.Disconnected { id: id.clone(), reply } }) },
+        .Disconnected { id, reply } => if s.doing.end(id, reply, mut cmds, done: "App disconnected", failed: "The app is still connected").is_some() { s.apps.change({ mut list => list.retain({ a => a.id != id }) }) },
+        .Reload => {
+            s.keys.ask()
+            s.apps.ask()
+            cmds.call(MCP.list_keys(), { move reply => McpPage.Msg.Keys { reply } })
+            cmds.call(MCP.list_connections(), { move reply => McpPage.Msg.Apps { reply } })
+        },
+        .Keys { reply } => s.keys.take(reply.result()),
+        .Apps { reply } => s.apps.take(reply.result()),
+    }
+}
+
+impl stinger.page.Page for McpPage {
+    fn name() -> str { "stinger.mcp" }
+    fn title(s: Self) -> str { "MCP" }
+    fn draw(s: Self) -> html.Html {
+        let again = stinger.page.click(McpPage.Msg.Reload)
+        let keys = stinger.ui.loaded_list(s.keys, "the API keys", stinger.ui.empty("No API keys", "Make one for a client that cannot sign in through the browser.", icon: .Key),
+            loading: stinger.ui.skeleton_list(2), retry: again.clone()) { all => html"${stinger.ui.list("API keys", [key_row(k, s.doing.is(k.id)) for k in all])}${[delete_key(k) for k in all]}" }
+        let apps = stinger.ui.loaded_list(s.apps, "the connected apps", stinger.ui.empty("No connected apps", "An AI client that you let in appears here.", icon: .Link),
+            loading: stinger.ui.skeleton_list(1), retry: again) { all => html"${stinger.ui.list("Connected apps", [app_row(a, s.doing.is(a.id)) for a in all])}${[disconnect_app(a) for a in all]}" }
+        html"""
+            ${stinger.ui.card(copied("The address of the MCP server", s.address), title: "Server address", text: "Add it to an AI client. Most of them then sign you in through the browser.")}
+            <div ${stinger.page.on_return(McpPage.Msg.Reload)}>${stinger.ui.card(keys, title: "API keys", text: "For clients that cannot sign in through the browser. They send the key as a bearer token.", flush: true,
+                actions: stinger.ui.button("New key", stinger.page.click(McpPage.Msg.Making { open: true }), look: .Outline, size: .Small, icon: .Plus))}</div>
+            ${stinger.ui.card(apps, title: "Connected apps", flush: true)}
+            ${stinger.ui.alert("An AI client does everything as you", tone: .Info, text: "Delete a key or disconnect an app as soon as you stop using it.")}
+            ${new_key(s)}
+            ${stinger.ui.dialog("secret", "Copy your API key", copied("The new API key", s.secret), text: "It is shown only this once. Put it into your AI client now.", open: s.secret != "", close: .Some(stinger.page.click(McpPage.Msg.Hide)), keep: true,
+                footer: stinger.ui.button("Done", stinger.page.click(McpPage.Msg.Hide)))}
+            """
+    }
+}
+
+priv fn new_key(s: McpPage) -> html.Html {
+    let form = html"""
+        <form id="key-form" class="stack" ${stinger.page.submit(McpPage.Msg.Make)}>
+        ${stinger.ui.field("Name", html.Attrs.new().set("name", "key-name").set("maxlength", "100").set("placeholder", "Cursor on my laptop").set("autocomplete", "off").set("value", s.name), stinger.ui.error_of(s.errors, "name"),
+            on: .Some(stinger.page.input({ text => McpPage.Msg.Name { text: text.clone() } })))}
+        ${stinger.ui.field("Expires after", html.Attrs.new().set("name", "key-days").set("inputmode", "numeric").set("placeholder", "Never").set("autocomplete", "off").set("value", s.days), stinger.ui.error_of(s.errors, "expires_in_days"),
+            about: "In days. Leave it empty for a key that does not expire.", on: .Some(stinger.page.input({ text => McpPage.Msg.Days { text: text.clone() } })))}
+        </form>
+        """
+    let close = stinger.page.click(McpPage.Msg.Making { open: false })
+    stinger.ui.dialog("new-key", "New API key", form, text: "Name it after the client or the computer that uses it.", open: s.making, close: .Some(close.clone()), keep: true,
+        footer: html"${stinger.ui.button("Cancel", close, look: .Outline)}${stinger.ui.submit("Make key", busy: s.doing.is("make"), more: html.Attrs.new().set("form", "key-form"))}")
+}
+
+/// A text to copy.
+priv fn copied(label: str, text: str) -> html.Html {
+    html"<div class=\"copy\"><code class=\"grow\" tabindex=\"0\" role=\"group\" aria-label=\"$label\">$text</code>${stinger.ui.button("Copy", stinger.page.copies(text), look: .Outline, icon: .Copy)}</div>"
+}
+
+priv fn key_row(k: stinger.mcp.Key, busy: bool) -> html.Html {
+    let about: Vec<html.Html> = [html"<code>${k.prefix}…</code>", html"Made ${stinger.shell.time(k.created_at)}", last_used(k.last_used_at)]
+    if k.expires_at is .Some(at) { about.push(html"Expires ${stinger.shell.time(at)}") }
+    fact_row(k.id, .Key, k.name, about, stinger.ui.button("Delete ${k.name}", stinger.ui.opens("delete-${k.id}"), look: .Quiet, size: .Small, icon: .Trash, icon_only: true, busy: busy), busy)
+}
+
+priv fn delete_key(k: stinger.mcp.Key) -> html.Html {
+    stinger.ui.confirm("delete-${k.id}", "Delete “${k.name}”?", "Delete key", stinger.page.click(McpPage.Msg.Revoke { id: k.id.clone() }), text: "Clients that use it lose access at once.", danger: true)
+}
+
+priv fn app_row(a: stinger.mcp.Connection, busy: bool) -> html.Html {
+    fact_row(a.id, .Link, a.client_name, [html"Connected ${stinger.shell.time(a.created_at)}", last_used(a.last_used_at)], stinger.ui.button("Disconnect", stinger.ui.opens("leave-${a.id}"), look: .Outline, size: .Small, busy: busy, more: html.Attrs.new().set("aria-label", "Disconnect ${a.client_name}")), busy)
+}
+
+priv fn disconnect_app(a: stinger.mcp.Connection) -> html.Html {
+    stinger.ui.confirm("leave-${a.id}", "Disconnect “${a.client_name}”?", "Disconnect", stinger.page.click(McpPage.Msg.Disconnect { id: a.id.clone() }), text: "It loses access at once. It can ask to connect again.", danger: true)
+}

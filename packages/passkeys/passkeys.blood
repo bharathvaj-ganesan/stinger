@@ -23,7 +23,7 @@ pub enum Kind { SecurityKey, Synced, Device }
 pub struct Passkey.Input { pub name: str }
 
 /// Mount it where pages can call it, such as `/api/passkeys`.
-@derive(http.Api, stinger.http.Declared)
+@derive(http.Api, stinger.http.Declared, stinger.page.Calls)
 pub service Passkeys {
     /// The caller's passkeys, newest first.
     @http.get(path: "/") @stinger.http.session

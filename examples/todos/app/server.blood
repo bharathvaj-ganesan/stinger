@@ -33,8 +33,8 @@ fn serve(settings: Settings)
         stinger.page.Assets.Live(built_assets(), ".stinger/web"), stinger.page.Files.Live,
         stinger.http.Streams.None, stinger.http.Current.Live, stinger.ui.ErrorPages("Todos", "/login"),
         // Two hashes at once keep memory and other requests safe when many people sign in.
-        stinger.auth.Passwords.Argon2(stinger.auth.STRONG, 2), stinger.auth.Sessions, stinger.auth.Pages.Live("Todos"),
-        Todos.Sql, Screens.Live, Site.Live, Site.Http.App, stinger.http.Stack(access_rules(), .{ quiet: ["/assets/news"] }),
+        stinger.auth.Passwords.Argon2(stinger.auth.STRONG, 2), stinger.auth.Sessions, stinger.auth.Pages.Live("Todos", ""),
+        Todos.Sql, stinger.shell.Shell.Of(shell()), Screens.Live, Site.Live, Site.Http.App, stinger.http.Stack(access_rules(), .{ quiet: ["/assets/news"] }),
     } { stinger.http.serve(settings.port)? }
 }
 

@@ -37,6 +37,9 @@ pub fn shortcut(keys: str, always: bool = false) -> html.Attrs { html.Attrs.new(
 /// Sends `msg` when the person comes back to this page after a while, to load what may have changed.
 pub fn on_return<M: std.Json>(msg: M) -> html.Attr { html.attr("data-return", std.json.encode(msg)) }
 
+/// Copies `text` when the element is clicked, and says so.
+pub fn copies(text: str) -> html.Attrs { html.Attrs.new().set("data-copy", text) }
+
 /// Hears the event `name` of another script on the document. `to` makes a message of its `detail`,
 /// which arrives as JSON.
 pub fn hear<M: std.Json>(name: str, to: (str) -> M) -> html.Attrs {

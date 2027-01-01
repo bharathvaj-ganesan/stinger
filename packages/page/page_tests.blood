@@ -11,8 +11,8 @@ service Items {
     fn list(after: Option<u64>, limit: u64) -> Vec<Item>
     @http.post(path: "/") @http.body(input)
     fn add(input: Item.Input) -> Item fails { http.Answered }
-    @http.delete(path: "/{name}", status: 204)
-    fn remove(name: str)
+    @http.delete(path: "/{name}", status: 204) @http.request(req)
+    fn remove(req: http.Request, name: str)
 }
 
 @derive(std.Json)

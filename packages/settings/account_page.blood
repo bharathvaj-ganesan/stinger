@@ -1,0 +1,104 @@
+/// Settings › Account: who one is, the password and the sessions.
+namespace stinger.settings
+
+@derive(std.Json)
+pub struct AccountPage {
+    priv me: stinger.auth.Me.Info,
+    priv sessions: stinger.ui.Loaded<Vec<stinger.auth.Session>>,
+    priv current: str = "",
+    priv new: str = "",
+    priv errors: Vec<stinger.http.FieldError> = [],
+    priv doing: stinger.shell.Doing = stinger.shell.Doing.none(),
+}
+
+@derive(std.Json)
+pub enum AccountPage.Msg {
+    Current { text: str },
+    New { text: str },
+    Change,
+    Changed { reply: stinger.page.Reply<stinger.page.Done> },
+    End { id: str },
+    Ended { id: str, reply: stinger.page.Reply<stinger.page.Done> },
+    EndAll,
+    EndedAll { reply: stinger.page.Reply<stinger.page.Done> },
+    Reload,
+    Loaded { reply: stinger.page.Reply<Vec<stinger.auth.Session>> },
+}
+
+priv const ME: stinger.auth.Me.Calls = stinger.auth.Me.Calls { base: "/api/me" }
+
+pub fn AccountPage.on(mut s: AccountPage, move msg: AccountPage.Msg, mut cmds: stinger.page.Commands<AccountPage.Msg>) {
+    match move msg {
+        .Current { text } => { s.current = text; s.errors.retain({ e => e.field != "current" }) },
+        .New { text } => { s.new = text; s.errors.retain({ e => e.field != "new" }) },
+        .Change => {
+            let input = stinger.auth.NewPassword { current: s.current.clone(), new: s.new.clone() }
+            s.errors = stinger.http.Input.problems(input)
+            if s.errors.is_empty() && s.doing.start("password") { cmds.call(ME.change_password(input), { move reply => AccountPage.Msg.Changed { reply } }) }
+        },
+        .Changed { reply } => match s.doing.settle("password", reply) {
+            .Ok(_) => {
+                s.current = ""
+                s.new = ""
+                cmds.say(.{ title: "Password changed", text: "You are signed out everywhere else." })
+                cmds.call(ME.sessions(), { move reply => AccountPage.Msg.Loaded { reply } })
+            },
+            .Err(p) => if p.errors.is_empty() { cmds.say(.{ title: "The password was not changed", text: stinger.ui.reason(p), failed: true }) } else { s.errors = p.errors },
+        },
+        .End { id } => if s.doing.start(id) { cmds.call(ME.end_session(id), { move reply => AccountPage.Msg.Ended { id: id.clone(), reply } }) },
+        .Ended { id, reply } => if s.doing.end(id, reply, mut cmds, done: "Session ended", failed: "The session goes on").is_some() {
+            s.sessions.change({ mut list => list.retain({ x => x.id != id }) })
+        },
+        .EndAll => if s.doing.start("all") { cmds.call(ME.end_sessions(), { move reply => AccountPage.Msg.EndedAll { reply } }) },
+        .EndedAll { reply } => if s.doing.end("all", reply, mut cmds, failed: "You are still signed in").is_some() { cmds.leave("/login") },
+        .Reload => { s.sessions.ask(); cmds.call(ME.sessions(), { move reply => AccountPage.Msg.Loaded { reply } }) },
+        .Loaded { reply } => s.sessions.take(reply.result()),
+    }
+}
+
+impl stinger.page.Page for AccountPage {
+    fn name() -> str { "stinger.account" }
+    fn title(s: Self) -> str { "Account" }
+    fn draw(s: Self) -> html.Html {
+        let limits = stinger.auth.NewPassword.fields()
+        let password = html"""
+            <form class="stack" ${stinger.page.submit(AccountPage.Msg.Change)}>
+            <input type="text" class="unseen" name="username" value="${s.me.email}" autocomplete="username" tabindex="-1" aria-hidden="true" readonly>
+            ${stinger.ui.field("Current password", stinger.page.limits(limits.current).set("type", "password").set("autocomplete", "current-password").set("value", s.current), stinger.ui.error_of(s.errors, "current"),
+                on: .Some(stinger.page.input({ text => AccountPage.Msg.Current { text: text.clone() } })))}
+            ${stinger.ui.field("New password", stinger.page.limits(limits.new).set("type", "password").set("autocomplete", "new-password").set("value", s.new), stinger.ui.error_of(s.errors, "new"),
+                about: "At least 8 characters.", on: .Some(stinger.page.input({ text => AccountPage.Msg.New { text: text.clone() } })))}
+            <div>${stinger.ui.submit("Change password", busy: s.doing.is("password"))}</div>
+            </form>
+            """
+        let sessions = stinger.ui.loaded_list(s.sessions, "the sessions", stinger.ui.empty("No sessions", ""),
+            loading: stinger.ui.skeleton_list(2), retry: stinger.page.click(AccountPage.Msg.Reload)) { list => stinger.ui.list("Sessions", [session_row(x, s.doing.is(x.id)) for x in list]) }
+        html"""
+            ${stinger.ui.card(stinger.ui.item(s.me.email, text: if s.me.super_admin { "Super admin" } else { "Member" }, start: html"<span class=\"initial large\" aria-hidden=\"true\">${stinger.shell.initial(s.me.email)}</span>"))}
+            ${stinger.ui.card(password, title: "Change password", text: "This signs you out everywhere else.")}
+            <div ${stinger.page.on_return(AccountPage.Msg.Reload)}>${stinger.ui.card(sessions, title: "Sessions", text: "Where you are signed in.", flush: true,
+                actions: stinger.ui.button("Sign out everywhere", stinger.ui.opens("end-all"), look: .Outline, size: .Small))}</div>
+            ${stinger.ui.confirm("end-all", "Sign out everywhere?", "Sign out everywhere", stinger.page.click(AccountPage.Msg.EndAll), text: "All sessions end, and this one too. You then sign in again.", danger: true, busy: s.doing.is("all"))}
+            """
+    }
+}
+
+priv fn session_row(x: stinger.auth.Session, busy: bool) -> html.Html {
+    let end = if x.current { stinger.ui.badge("This one", tone: .Success) }
+        else { stinger.ui.button("End", stinger.page.click(AccountPage.Msg.End { id: x.id.clone() }), look: .Outline, size: .Small, busy: busy, more: html.Attrs.new().set("aria-label", "End the session on ${device_name(x.device)}")) }
+    fact_row(x.id, .Monitor, device_name(x.device), [html"Signed in ${stinger.shell.time(x.created_at)}", html"Last seen ${stinger.shell.time(x.last_seen_at)}"], end, busy)
+}
+
+/// A browser and its system in words, from what it calls itself. Each name also stands in those of
+/// browsers that came later, so the order matters.
+priv fn device_name(agent: str) -> str {
+    let browser = first_in(agent, [("Edg", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("FxiOS", "Firefox"), ("CriOS", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari")])
+    let system = first_in(agent, [("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Mac OS X", "macOS"), ("Windows", "Windows"), ("CrOS", "ChromeOS"), ("Linux", "Linux")])
+    if browser == "" { return if system == "" { "Unknown device" } else { system } }
+    if system == "" { browser } else { "$browser on $system" }
+}
+
+priv fn first_in(text: str, names: [(str, str)]) -> str {
+    for (mark, name) in names { if text.contains(mark) { return name.clone() } }
+    ""
+}
