@@ -160,6 +160,8 @@ try {
     await t.shot('account-menu')
     await key('End', 'End', 0, 35)
     await t.until(`document.activeElement.innerText.startsWith('Admin')`)
+    assert.ok(!await t.run(`performance.getEntriesByType('resource').some(e => e.name.includes('/assets/admin'))`), 'the program of /admin is not for other pages')
+    assert.equal(await t.run(`document.querySelector('#account [aria-current]')`), null)
     await key('Escape', 'Escape', 0, 27)
     await t.until(`document.activeElement.matches('.account')`)
     assert.ok(await t.run(`'same' in document.body.dataset`), 'skipping to the content does not load the page again')

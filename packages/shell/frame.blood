@@ -71,7 +71,7 @@ pub fn open_plain(at: str, title: str, content: html.Html) -> http.Response
 /// Who is calling.
 priv fn person() -> Person needs { sql.Db, stinger.http.Current } fails { http.Answered } {
     let account = stinger.auth.current_account()?
-    Person { email: account.email, admin: account.role == stinger.auth.SUPER_ADMIN }
+    Person { email: account.email, name: account.name, admin: account.role == stinger.auth.SUPER_ADMIN }
 }
 
 /// A moment in the words and the time zone of the person, which `app.js` knows. Without scripts it is

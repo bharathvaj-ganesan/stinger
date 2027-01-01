@@ -12,10 +12,21 @@ fn session(id: str, current: bool = false) -> stinger.auth.Session {
 }
 
 fn account() -> AccountPage {
-    AccountPage { me: .{ id: "1", email: "ada@example.com", super_admin: true, created_at: "" }, sessions: stinger.ui.Loaded.ready([session("here", true), session("there")]) }
+    AccountPage { me: .{ id: "1", email: "ada@example.com", name: "", super_admin: true, created_at: "" }, name: "", sessions: stinger.ui.Loaded.ready([session("here", true), session("there")]) }
 }
 
 fn shown<S: stinger.page.Page>(s: S) -> str { stinger.page.Page.draw<S>(s).into_str() }
+
+test "a name is saved, and without one the email stands there" {
+    let s = account()
+    let cmds = stinger.page.Commands.none<AccountPage.Msg>()
+    assert shown(s).contains("<span class=\"initial large\" aria-hidden=\"true\">A</span>")
+    AccountPage.on(mut s, .Name { text: "Grace" }, mut cmds)
+    AccountPage.on(mut s, .Rename, mut cmds)
+    assert cmds.sent() == ["PUT /api/me/name {\"name\":\"Grace\"}"]
+    AccountPage.on(mut s, .Renamed { reply: stinger.page.Reply.ok(stinger.auth.Me.Info { name: "Grace", ..s.me.clone() }) }, mut cmds)
+    assert cmds.said() == ["Name saved"] && shown(s).contains("aria-hidden=\"true\">G</span>") && shown(s).contains("ada@example.com · Super admin")
+}
 
 test "the password is checked here first, and what the server refuses stands at its field" {
     let s = account()

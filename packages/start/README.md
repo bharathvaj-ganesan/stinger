@@ -85,7 +85,8 @@ wait longer and longer, as `stinger.auth` describes. `limits` in the `Config` re
 
 ## Tables and cleanup
 
-An app's migrations begin with `stinger.start.migrations()`, versions 1 to 7. Its own start at 8. The job `stinger.cleanup` deletes
+An app's migrations begin with `stinger.start.migrations()`, versions 1 to 7. Its own start at 8. Names of accounts came later, so an app adds
+`.{ version: N, name: "account_names", up: stinger.auth.schema_3() }` with its next version. A new project has it. The job `stinger.cleanup` deletes
 what has expired in every package, once an hour.
 
 ## Not joined

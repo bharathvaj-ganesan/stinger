@@ -11,6 +11,7 @@ pub struct SignIn {
 @derive(http.Query, stinger.http.Input)
 pub struct Setup {
     @stinger.http.Input(required: true, max: 64) code: str = "",
+    @stinger.http.Input(max: 100) name: str = "",
     @stinger.http.Input(required: true, max: 254, email: true) email: str = "",
     @stinger.http.Input(required: true, min: 8, max: 200) password: str = "",
 }
@@ -71,7 +72,7 @@ pub layer Pages.Live(brand: str, passkeys: str): Pages
         only_from_here(req)?
         let errors = stinger.http.Input.problems(input)
         if !errors.is_empty() { return setup_form(422, brand, input, errors) }
-        match set_up(input.code, input.email, input.password)? {
+        match set_up(input.code, input.name, input.email, input.password)? {
             .Done { account_id } => go("/").with_added_header("Set-Cookie", session_cookie(req, start_session(account_id, req.header("User-Agent") ?? "")?, SESSION_MS / 1000)),
             .WrongCode => setup_form(422, brand, input, [.{ field: "code", message: "must be the code that the server printed" }]),
             .Closed => go("/login"),
@@ -116,6 +117,7 @@ priv fn setup_form(status: u16, brand: str, input: Setup, errors: Vec<stinger.ht
     let content = html"""
         <form class="stack" method="post" action="/setup">
         ${stinger.ui.field("Setup code", stinger.page.limits(fields.code).set("autocomplete", "off").set("value", input.code), stinger.ui.error_of(errors, "code"))}
+        ${stinger.ui.field("Name", stinger.page.limits(fields.name).set("autocomplete", "name").set("value", input.name), stinger.ui.error_of(errors, "name"), about: "Optional.")}
         ${stinger.ui.field("Email", stinger.page.limits(fields.email).set("autocomplete", "username").set("value", input.email), stinger.ui.error_of(errors, "email"))}
         ${stinger.ui.field("Password", stinger.page.limits(fields.password).set("type", "password").set("autocomplete", "new-password"), stinger.ui.error_of(errors, "password"))}
         <button class="button large">Create account</button>

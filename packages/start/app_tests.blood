@@ -61,7 +61,8 @@ layer NoteTools.Live: NoteTools needs { Notes } { fn add_note(title: str) -> Not
 
 fn all_tables() -> Vec<sql.Migration> {
     let all = migrations()
-    all.push(.{ version: 8, name: "notes", up: "CREATE TABLE notes (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE, title TEXT NOT NULL)" })
+    all.push(.{ version: 8, name: "account_names", up: stinger.auth.schema_3() })
+    all.push(.{ version: 9, name: "notes", up: "CREATE TABLE notes (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE, title TEXT NOT NULL)" })
     all
 }
 
