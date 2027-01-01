@@ -38,6 +38,8 @@ priv shareable service Bodies {
     fn answered(conn: http.ConnId, now: u64)
     fn release(request: u64)
 
+    /// Whether a new connection may come in. Not while others still have to end: it waits for their places.
+    fn has_place() -> bool
     /// The connections to end, and when to ask again. `None` when nobody is connected.
     fn overdue(now: u64) -> (Vec<http.ConnId>, Option<u64>)
 }
@@ -98,6 +100,7 @@ priv layer TrackedBodies(limits: Limits): Bodies {
         }
     }
     fn closed(fd: i32) { lines.with { mut l => forget(mut l, fd) } }
+    fn has_place() -> bool { lines.with { mut l => !l.tell } }
 
     fn received(fd: i32, n: u64, now: u64) -> bool {
         lines.with { mut l =>
@@ -276,6 +279,11 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_00
 
 /// Counts what arrives. A connection that may not stay fails to read, and the server closes it.
 priv layer Counted: std.sys.Net needs { std.sys.Net, std.sys.Clock, Bodies } {
+    /// The server takes all who wait at once, and turns away those for whom it has no place.
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if !Bodies.has_place() { fail std.sys.io(.WouldBlock, "listener") }
+        move std.sys.Net.accept_nonblocking(listener)?
+    }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
         if !Bodies.received(fd.borrow().raw_fd(), 0, now_ms()) { fail std.sys.io(.TimedOut, "connection") }
         let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
