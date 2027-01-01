@@ -1,0 +1,49 @@
+# How a project is laid out
+
+```
+app/                     what your app is
+  routes.blood           every page and address, who may use it, and the menus
+  migrations.blood       the tables, in order
+  todos.blood            an example resource: its API and its queries
+  todos_page.blood       its page
+  todo_jobs.blood        its background job
+  todo_tools.blood       what AI clients can do with it
+  browser.blood          the pages that run in the browser
+  testing.blood          what the app must do on any database
+  name.blood, app.css    the name people see, and your styles
+server/                  the program around it
+  app.blood              which parts are used, and the settings of the framework
+  main.blood             opens the database and starts
+vendor/stinger/          the framework, as source
+.env                     settings of this computer. Not committed
+```
+
+Three rules explain most of it:
+
+- **`app/` also runs in the browser.** It is compiled twice, for the server and to WebAssembly. So it must not use a database
+  driver or native code. Those belong to `server/`.
+- **Everything is listed.** There is no folder that is scanned for routes or jobs. A resource works once it is in `routes.blood` and in the
+  list in `server/app.blood`. A mistake is found when you build, or when the server starts.
+- **The framework is in your project.** `stinger new` copies it into `vendor/stinger`, so the project builds anywhere. Do not edit it.
+
+## Updating the framework
+
+There are no releases yet. To update, pull the newest Stinger and rebuild its `stinger` command. Make a new project with it
+elsewhere, and replace your `vendor/stinger` with the one of that project. Then run `blood pkg lock`, `stinger check`, `stinger test` and
+`stinger db plan`, and compare `app/` and `server/` with the new project for changes you need to make by hand.
+
+## Commands
+
+| | |
+| --- | --- |
+| `stinger dev` | Builds, migrates and serves, again after each change |
+| `stinger check` | Types, ownership and lint |
+| `stinger test` | The tests. Takes the arguments of `blood test`, such as `-k todos` |
+| `stinger db status`, `plan`, `migrate` | See [Resources and migrations](resources-and-migrations.md) |
+| `stinger admin list`, `add EMAIL`, `remove EMAIL` | Who is a super admin |
+| `stinger build` | `bin/server`, one program for a server |
+
+`check`, `build` and the `db` commands take `--json`, which prints one object with `ok`, `code`, `message` and `data`. They exit
+with 0 for success, 1 for a problem and 2 for a command that makes no sense.
+
+`AGENTS.md` in the project tells coding agents the same rules.
