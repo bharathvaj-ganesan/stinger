@@ -32,8 +32,8 @@ pub fn main() -> u8 {
         for rule in stinger.http.rules("/assets", stinger.page.Files.Http.contract(), stinger.page.Files.access()) { rules.push(rule.clone()) }
         try {
             provide {
-                stinger.page.Assets.Live([], ".stinger/gallery"), stinger.page.Files.Live,
-                stinger.http.Auth.Nobody, stinger.http.Streams.None, stinger.http.Current.Live, stinger.http.ErrorPages.None,
+                stinger.page.Assets.Live([], ".stinger/gallery"), stinger.page.Files.Live, stinger.http.Streams.None,
+                stinger.http.Auth.Nobody, stinger.http.Current.Live, stinger.http.ErrorPages.None,
                 Site.Live, Site.Http.App, stinger.http.Stack(rules, .{}),
             } { stinger.http.serve(port)? }
             0
