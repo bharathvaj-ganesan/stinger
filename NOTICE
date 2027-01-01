@@ -2,6 +2,7 @@ Stinger contains work adapted from other projects.
 
 Groot (https://github.com/AshikNesin/groot)
 packages/ui/stinger.css adapts its color, radius and size tokens and its design rules.
+docs/ adapts parts of its documentation.
 
     MIT License
 
