@@ -1,0 +1,150 @@
+/// A ZIP archive written as it is sent, because Blood's `zip` package holds whole archives in
+/// memory. Files are stored without compression, and nothing but the list of files is kept.
+///
+/// The layout follows Groot's `packages/core/src/storage/zip.ts` (MIT, Ashik Nesin): each checksum
+/// comes after its file, in a data descriptor. Without ZIP64, an archive is limited to 65,534 files
+/// and 4 GiB.
+namespace stinger.files
+
+priv const MAX_MEMBERS: u64 = 65_534
+priv const MAX_ARCHIVE_BYTES: u64 = 0xffff_fffe
+/// The file that keeps an empty folder in existence. An archive has the folder instead.
+priv const FOLDER_MARK: str = ".keep"
+
+priv struct Member { object: Object, name: str, size: u64, offset: u64 = 0, crc: u32 = 0 }
+
+priv struct Archive {
+    members: Vec<Member>,
+    /// How many members are complete.
+    sent: u64 = 0,
+    /// Bytes sent of the next member. `None` before its header.
+    at: Option<u64> = .None,
+    /// Entries of the directory at the end that are sent.
+    listed: u64 = 0,
+    offset: u64 = 0,
+    directory: u64 = 0,
+}
+
+/// An archive of `objects`, named without the first `strip` bytes of their keys.
+priv fn new_archive(objects: Vec<Object>, strip: u64) -> Archive {
+    let members: Vec<Member> = []
+    for object in objects {
+        let name = object.key.text[strip..].clone()
+        let is_mark = object.key.name() == FOLDER_MARK
+        if is_mark { name = name[..name.len() - FOLDER_MARK.len()].clone() }
+        if name == "" { continue }
+        members.push(Member { object: object.clone(), name, size: if is_mark { 0 } else { object.size } })
+    }
+    Archive { members }
+}
+
+/// The exact size of the archive, or `None` when the format cannot hold it.
+priv fn archive_size(a: Archive) -> Option<u64> {
+    if a.members.len() > MAX_MEMBERS { return .None }
+    let total = 22u64
+    for m in a.members {
+        if m.size > MAX_ARCHIVE_BYTES { return .None }
+        total += 30 + 16 + 46 + 2 * m.name.len() + m.size
+        if total > MAX_ARCHIVE_BYTES { return .None }
+    }
+    .Some(total)
+}
+
+/// Appends about `CHUNK` bytes of the archive. Returns whether there is more. Fails with `Changed`
+/// when a file is not the one that was listed, since the sizes sent before would be wrong.
+priv fn write_archive(mut a: Archive, mut out: std.bytes.Bytes) -> bool needs { Files } fails { Fault } {
+    let start = out.len()
+    while out.len() - start < CHUNK {
+        let before = out.len()
+        if a.sent < a.members.len() { write_member(mut a, mut out)? }
+        else if a.listed < a.members.len() {
+            if a.listed == 0 { a.directory = a.offset }
+            write_entry(mut out, a.members[a.listed])
+            a.listed += 1
+        } else {
+            write_end(mut out, a.members.len().to_u16(), (a.offset - a.directory).to_u32(), a.directory.to_u32())
+            return false
+        }
+        a.offset += out.len() - before
+    }
+    true
+}
+
+priv fn write_member(mut a: Archive, mut out: std.bytes.Bytes) needs { Files } fails { Fault } {
+    let m = a.sent
+    let .Some(at) = a.at else {
+        a.members[m].offset = a.offset
+        write_local(mut out, a.members[m])
+        a.at = .Some(0)
+        return
+    }
+    let size = a.members[m].size
+    if at < size {
+        let before = out.len()
+        Files.read(a.members[m].object, at, std.num.min(CHUNK, size - at), mut out)?
+        a.members[m].crc = std.hash.crc32_from(a.members[m].crc, out.view_range(before, out.len()))
+        a.at = .Some(at + out.len() - before)
+        return
+    }
+    out.push_u32_le(0x08074b50)
+    out.push_u32_le(a.members[m].crc)
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(size.to_u32())
+    a.sent += 1
+    a.at = .None
+}
+
+/// Version 2.0, checksum after the data, name in UTF-8, stored, time.
+priv fn write_common(mut out: std.bytes.Bytes, m: Member) {
+    let (time, date) = dos_time(m.object.modified)
+    out.push_u16_le(20)
+    out.push_u16_le(0x0808)
+    out.push_u16_le(0)
+    out.push_u16_le(time)
+    out.push_u16_le(date)
+}
+
+priv fn write_local(mut out: std.bytes.Bytes, m: Member) {
+    out.push_u32_le(0x04034b50)
+    write_common(mut out, m)
+    for _ in 0..3 { out.push_u32_le(0) }
+    out.push_u16_le(m.name.len().to_u16())
+    out.push_u16_le(0)
+    out.push_str(m.name)
+}
+
+priv fn write_entry(mut out: std.bytes.Bytes, m: Member) {
+    out.push_u32_le(0x02014b50)
+    // Made on Unix, so the permissions below count.
+    out.push_u16_le(0x0314)
+    write_common(mut out, m)
+    out.push_u32_le(m.crc)
+    out.push_u32_le(m.size.to_u32())
+    out.push_u32_le(m.size.to_u32())
+    out.push_u16_le(m.name.len().to_u16())
+    // No extra field, comment, disk number or internal attributes.
+    out.push_u64_le(0)
+    out.push_u32_le(if m.name.ends_with("/") { 0x41ed_0010 } else { 0x81a4_0000 })
+    out.push_u32_le(m.offset.to_u32())
+    out.push_str(m.name)
+}
+
+priv fn write_end(mut out: std.bytes.Bytes, count: u16, size: u32, offset: u32) {
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(size)
+    out.push_u32_le(offset)
+    out.push_u16_le(0)
+}
+
+/// UTC in the format of MS-DOS, which starts in 1980 and counts two seconds at a time.
+priv fn dos_time(t: std.time.Timestamp) -> (u16, u16) {
+    let u = std.time.utc(t)
+    let year = u.date.year.to_i64()
+    if year < 1980 || year > 2107 { return (0, 33) }
+    let time = u.time.hour.to_u64() * 2048 + u.time.minute.to_u64() * 32 + u.time.second.to_u64() / 2
+    let date = (year - 1980).to_u64() * 512 + u.date.month.to_u64() * 32 + u.date.day.to_u64()
+    (time.to_u16(), date.to_u16())
+}

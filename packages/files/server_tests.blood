@@ -1,0 +1,131 @@
+/// The storage API on the real server: a disk, sockets and files of 100 MB.
+namespace stinger.files
+
+/// A little less than the limit, which counts the form around the file.
+const HUGE: u64 = MAX_UPLOAD_BYTES - 1000
+const PIECE: u64 = 1_048_576
+
+/// Bytes `at..at + PIECE` of a file that is nowhere whole in memory.
+fn piece(at: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(PIECE)
+    for i in 0..PIECE / 8 { out.push_u64_le((at + i * 8) * 0x1_0001) }
+    out
+}
+
+fn huge_check() -> u32 {
+    let crc = 0u32
+    for i in 0..(HUGE + PIECE - 1) / PIECE { crc = std.hash.crc32_from(crc, piece(i * PIECE).view_range(0, std.num.min(PIECE, HUGE - i * PIECE))) }
+    crc
+}
+
+fn put_huge(name: Key) needs { Files } fails { Fault } {
+    let upload = Files.begin(name, "application/zip")?
+    for i in 0..(HUGE + PIECE - 1) / PIECE {
+        Files.append(mut upload, piece(i * PIECE).view_range(0, std.num.min(PIECE, HUGE - i * PIECE))) catch { e => { Files.abort(move upload); fail e } }
+    }
+    let _ = Files.finish(move upload)?
+}
+
+fn dial(port: u16, head: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$head\r\nHost: app.example\r\nAuthorization: Bearer member\r\n\r\n")?
+    move fd
+}
+
+/// The size and checksum of a download. HTTP/1.0 has no chunks, so what comes is the file.
+fn download_huge(port: u16) -> (u64, u32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = dial(port, "GET /files/download?path=stored HTTP/1.0")?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    let (size, crc, in_body) = (0u64, 0u32, false)
+    while std.sys.Net.recv_upto(fd, mut got, 262_144)? > 0 {
+        let from = 0u64
+        if !in_body {
+            let end = std.bytes.find(got.view_of(), 0, got.len(), "\r\n\r\n")
+            if end == got.len() { continue }
+            from = end + 4
+            in_body = true
+        }
+        size += got.len() - from
+        crc = std.hash.crc32_from(crc, got.view_range(from, got.len()))
+        got.clear()
+    }
+    (size, crc)
+}
+
+fn upload_huge(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let before = "--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sent\"\r\n\r\n"
+    let after = "\r\n--XyZ--\r\n"
+    let fd = dial(port, "POST /files/upload HTTP/1.0\r\nContent-Type: multipart/form-data; boundary=XyZ\r\nContent-Length: ${before.len() + HUGE + after.len()}")?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, before)?
+    for i in 0..(HUGE + PIECE - 1) / PIECE { std.sys.Net.send(fd, piece(i * PIECE).view_range(0, std.num.min(PIECE, HUGE - i * PIECE)))? }
+    std.sys.Net.send(fd, after)?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 4096)? > 0 {}
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+fn port_of(lines: log.Ring.Buffer) -> u16 needs { std.tasks.Tasks } {
+    while true {
+        for r in lines.snapshot() { for f in r.fields { if f.key == "port" && f.value is .Uint(n) { return n.to_u16() } } }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    0
+}
+
+fn peak() -> u64 { std.perf.peak_rss_bytes() ?? 0 }
+
+/// What the client saw, and by how much the memory of this process grew for downloads and uploads.
+fn move_files(lines: log.Ring.Buffer) -> (Vec<(u64, u32)>, str, u64, u64) needs { std.sys.Net, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    defer std.sys.Signals.Test.inject(.Term)
+    let port = port_of(lines)
+    let start = peak()
+    let downloads: Vec<(u64, u32)> = []
+    scope {
+        let (a, b, c) = (fork { download_huge(port) ?? (0, 0) }, fork { download_huge(port) ?? (0, 0) }, fork { download_huge(port) ?? (0, 0) })
+        downloads.push(a.join_ok())
+        downloads.push(b.join_ok())
+        downloads.push(c.join_ok())
+    }
+    let downloaded = peak()
+    let answer = upload_huge(port) catch { e => "$e" }
+    (downloads, answer, downloaded - start, peak() - downloaded)
+}
+
+@timeout(ms: 120000)
+test "100 MB down and up through the server in bounded memory" {
+    let lines = log.Ring.Buffer.new(100)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide {
+            stinger.http.ErrorPages.None, std.Log.Null, log.Ring(lines), std.sys.Signals.Test, stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()),
+            Files.Disk(dir.path().clone()), Sender.Streaming(.{}), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}),
+        } {
+            put_huge(key("stored")?)?
+            let want = huge_check()
+            scope {
+                let client = fork { move_files(lines) }
+                let ended = try { stinger.http.serve(0)?; true } catch { stinger.http.BadRoutes { .. } | std.sys.IoError { .. } => false }
+                let (downloads, answer, for_downloads, for_upload) = client.join_ok()
+                assert ended
+                assert downloads == [(HUGE, want), (HUGE, want), (HUGE, want)]
+                // Three at once, of 300 MB.
+                assert for_downloads < 32_000_000
+                assert answer.contains(" 200 ")
+                // The server holds the body, in a buffer that grows by doubling.
+                assert for_upload < 300_000_000
+                // That it shows at all proves that the numbers mean something.
+                assert for_upload > HUGE / 2
+            }
+            let .Some(sent) = Files.head(key("sent")?)? else { assert false; return }
+            assert sent.size == HUGE
+            let (crc, out) = (0u32, std.bytes.Bytes.new())
+            for i in 0..(HUGE + PIECE - 1) / PIECE { out.clear(); Files.read(sent, i * PIECE, PIECE, mut out)?; crc = std.hash.crc32_from(crc, out.view_of()) }
+            assert crc == want
+        }
+    }
+}

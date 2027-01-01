@@ -1,0 +1,167 @@
+/// The endpoint with Blood's own client, in both protocols.
+namespace stinger.mcp
+
+/// Sends what the client has to say until it is done, and returns what it heard.
+fn exchange_all(mut c: mcp.client.Client, token: str) -> Vec<mcp.client.Event> needs { http.App } {
+    let heard: Vec<mcp.client.Event> = []
+    while c.has_outbound() {
+        for out in c.take_outbound() {
+            let headers = "Authorization: Bearer $token\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream"
+            if out.context.protocol_version is .Some(v) {
+                headers.push("\r\nMCP-Protocol-Version: $v")
+                if v == MODERN && out.context.method is .Some(m) { headers.push("\r\nMcp-Method: $m") }
+            }
+            if out.context.mcp_name is .Some(name) { headers.push("\r\nMcp-Name: $name") }
+            let res = http.call(.Post, PATH, headers, std.bytes.to_str(out.bytes) ?? "")
+            assert res.header(SESSION) is .None
+            if res.status == 202 { continue }
+            assert res.content_type == "application/json"
+            if c.feed(std.bytes.of_str(body_of(res))) is .Some(event) { heard.push(event) }
+        }
+    }
+    heard
+}
+
+fn connect(mode: mcp.client.ProtocolMode, token: str) -> mcp.client.Client needs { http.App } fails { mcp.client.Error } {
+    let c = mcp.client.Client.new(mcp.client.Client.Config { mode, ..mcp.client.Client.Config.new("tests", "1") })?
+    let _ = c.start()?
+    let _ = exchange_all(mut c, token)
+    c
+}
+
+fn tool_names(mut c: mcp.client.Client, token: str) -> Vec<str> needs { http.App } fails { mcp.client.Error } {
+    let _ = c.list_tools_page()?
+    for e in exchange_all(mut c, token) {
+        if e is .Response { response: .Tools { page }, .. } { return [t.name.clone() for t in page.tools] }
+    }
+    []
+}
+
+/// The text of a result, marked when it is an error, or the protocol's own error.
+fn run(mut c: mcp.client.Client, token: str, tool: str, arguments: str) -> str needs { http.App } fails { mcp.client.Error, mcp.Error } {
+    let _ = c.call_tool(tool, .Some(mcp.JsonObject.parse(arguments)?))?
+    for e in exchange_all(mut c, token) {
+        if e is .Response { response: .CallTool { outcome: .Complete { result } }, .. } {
+            let text = match result.content[0] { .Text { text } => text.clone(), _ => "?" }
+            return if result.is_error { "error: $text" } else { text }
+        }
+        if e is .Failed { error, .. } { return "failed: ${error.message}" }
+    }
+    "nothing"
+}
+
+fn clients_use_tools() needs { http.App } fails { std.json.Bad, mcp.client.Error, mcp.Error } {
+    let ada = new_key("ada")?.secret
+    let root = new_key("root")?.secret
+    for (mode, version) in [(mcp.client.ProtocolMode.Modern, "2026-07-28"), (mcp.client.ProtocolMode.Auto, "2026-07-28"), (mcp.client.ProtocolMode.Legacy, "2025-11-25")] {
+        let c = connect(mode, ada)?
+        assert c.protocol_version() == .Some(version.clone())
+        assert tool_names(mut c, ada)? == ["list_notes", "rename_note", "hello"]
+        // The tool sees who calls.
+        assert run(mut c, ada, "list_notes", "{\"limit\":1}")? == "[{\"id\":0,\"title\":\"n0\",\"owner\":\"ada\",\"tag\":null}]"
+        assert run(mut c, ada, "hello", "{}")? == "hi \"you\""
+
+        // What goes wrong is said to the model, and a cause inside the server is not.
+        assert run(mut c, ada, "rename_note", "{\"id\":7,\"title\":\"x\"}")? == "error: There is no note 7."
+        assert run(mut c, ada, "rename_note", "{\"id\":1,\"title\":\"\"}")? == "error: Some fields are not valid. title: must not be empty."
+        assert run(mut c, ada, "rename_note", "{\"id\":\"1\",\"title\":\"x\"}")? == "error: Some fields are not valid. id: expected u64."
+        assert run(mut c, ada, "rename_note", "{\"id\":1}")? == "error: Some fields are not valid. title: is missing."
+        assert run(mut c, ada, "list_notes", "{\"limits\":1}")? == "error: There is no argument limits."
+        assert run(mut c, ada, "rename_note", "{\"id\":8,\"title\":\"x\"}")? == "error: Internal Server Error"
+
+        // Admin tools do not exist for a member.
+        assert run(mut c, ada, "delete_note", "{\"id\":1}")? == run(mut c, ada, "no_such_tool", "{\"id\":1}")?.replace("no_such_tool", "delete_note")
+        let admin = connect(mode, root)?
+        assert tool_names(mut admin, root)?.contains("delete_note")
+        assert run(mut admin, root, "delete_note", "{\"id\":1}")? == "Done."
+    }
+}
+
+fn callers_are_checked() needs { http.App, People } fails { std.json.Bad, mcp.oauth.Error } {
+    let key = new_key("root")?.secret
+    assert ask(key).status == 200
+    // Without a credential, with a bad one, and with a cookie, a client learns where to start.
+    for headers in ["X: y", "Authorization: Bearer nonsense", "Authorization: Bearer ${KEY_PREFIX}nonsense", "Authorization: Basic abc", "Cookie: session=ada\r\nSec-Fetch-Site: same-origin"] {
+        for method in [http.Method.Post, http.Method.Get, http.Method.Delete] {
+            let res = http.call(method, PATH, headers)
+            assert res.status == 401
+            assert res.content_type == "application/json"
+            let asked = mcp.oauth.parse_www_authenticate(res.header("WWW-Authenticate") ?? "")?
+            assert asked[0].resource_metadata == .Some("$ORIGIN/.well-known/oauth-protected-resource/mcp")
+            assert asked[0].scope == .Some("mcp")
+            assert (asked[0].error == .Some("invalid_token")) == headers.contains("Bearer")
+        }
+    }
+    // A key opens the endpoint and nothing else.
+    assert http.call(.Get, "/me", "Authorization: Bearer $key").status == 401
+    assert http.call(.Get, "/api/mcp/keys", "Authorization: Bearer $key").status == 401
+    let refused = http.call(.Get, PATH, "Authorization: Bearer $key")
+    assert refused.status == 405
+    assert refused.header("Allow") == .Some("POST")
+
+    // An administrator who is none any more loses the tools at once, and a deleted account everything.
+    assert body_of(ask(key)).contains("delete_note")
+    People.demote("root")
+    assert !body_of(ask(key)).contains("delete_note")
+    People.remove("root")
+    assert ask(key).status == 401
+
+    let other = new_key("ada")?.secret
+    assert ask(other).status == 200
+    // While accounts cannot be checked, the token may still be good.
+    People.fail_from_now()
+    let unsure = ask(other)
+    assert unsure.status == 503
+    assert refusal(unsure) == "503 temporarily_unavailable"
+    assert unsure.header("WWW-Authenticate") is .None
+}
+
+fn origins_are_checked() needs { http.App } fails { std.json.Bad } {
+    let key = new_key("ada")?.secret
+    assert ask(key, "Origin: $ORIGIN").status == 200
+    let allowed = ask(key, "Origin: https://inspector.example")
+    assert allowed.status == 200
+    assert allowed.header("Access-Control-Allow-Origin") == .Some("https://inspector.example")
+    for origin in ["https://evil.example", "null", "https://app.example.com.evil.example", "http://app.example.com"] {
+        let res = ask(key, "Origin: $origin")
+        assert refusal(res) == "403 invalid_request"
+        assert res.header("Access-Control-Allow-Origin") is .None
+        assert http.call(.Options, PATH, "Origin: $origin\r\nAccess-Control-Request-Method: POST").header("Access-Control-Allow-Origin") is .None
+    }
+    let preflight = http.call(.Options, PATH, "Origin: https://inspector.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, mcp-method")
+    assert preflight.status == 204
+    assert preflight.header("Access-Control-Allow-Headers") == .Some("authorization, mcp-method")
+    // A browser may read the challenge, and whatever is public.
+    assert (http.call(.Post, PATH, "Origin: https://inspector.example").header("Access-Control-Expose-Headers") ?? "").contains("WWW-Authenticate")
+    assert http.call(.Get, "/.well-known/oauth-authorization-server", "Origin: https://any.example").header("Access-Control-Allow-Origin") == .Some("*")
+    assert http.call(.Get, "/oauth/authorize", "Origin: https://any.example").header("Access-Control-Allow-Origin") is .None
+    assert http.call(.Get, "/me", "Origin: https://any.example").header("Access-Control-Allow-Origin") is .None
+}
+
+/// Sends a raw message of the 2025 protocol, or of none.
+fn send(token: str, headers: str, message: str) -> http.Response needs { http.App } {
+    http.call(.Post, PATH, "Authorization: Bearer $token\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n$headers", message)
+}
+
+fn the_protocol_answers_errors() needs { http.App } fails { std.json.Bad } {
+    let key = new_key("ada")?.secret
+    let list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    // No session is needed, whatever a client claims.
+    assert send(key, "MCP-Protocol-Version: 2025-06-18", list).status == 200
+    assert send(key, "MCP-Protocol-Version: 2025-11-25\r\nMcp-Session-Id: gone", list).status == 200
+    assert send(key, "X: y", list).status == 200
+    // Errors stay JSON-RPC all the way out.
+    for (res, status, code) in [
+        (send(key, "MCP-Protocol-Version: 2031-01-01", list), 400u16, "-32022"),
+        (send(key, "X: y", "{"), 400, "-32700"),
+        (send(key, "X: y", "[$list]"), 400, "-32600"),
+        (ask(key, "Mcp-Method: tools/list"), 400, "-32020"),
+    ] {
+        assert res.status == status
+        assert res.content_type == "application/json"
+        assert body_of(res).starts_with("{\"jsonrpc\":\"2.0\"")
+        assert body_of(res).contains(code)
+    }
+    assert body_of(send(key, "X: y", list.replace("tools/list", "resources/list"))).contains("-32601")
+    assert refusal(send(key, "X: y", "{\"a\":\"${"x".repeat(1_100_000)}\"}")) == "413 invalid_request"
+}

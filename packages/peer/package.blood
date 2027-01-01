@@ -1,0 +1,14 @@
+/// Which address a socket is connected to, for `stinger.http.serve_with_peers`. It calls C, which
+/// Blood wants allowed by every package above it, and so it stands apart from `stinger.http`.
+Package {
+    name: "stinger.peer"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi { symbols: ["getpeername"] }
+    deps: [Dep { name: "stinger.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    test_caps: [.Env, .Stdio]
+    test_deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

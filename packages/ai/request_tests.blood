@@ -1,0 +1,160 @@
+/// What is asked of which model: routes, keys, thinking, caching and files.
+namespace stinger.ai
+
+/// Asks once and returns what was sent. The answer does not matter.
+fn body_for(model: Model, request: Request) -> std.json.Value fails { Failure } {
+    let setup = setup_of(model)?
+    check_files(setup, request)?
+    body_of(setup, request)
+}
+
+fn think(effort: Effort) -> Request { Request { effort: .Some(effort), max_tokens: .Some(4000), temperature: .Some(0.5), ..Request.ask("Why?") } }
+fn on_chat(url: str, id: str) -> Model { Model.new(Account { kind: .OpenaiChat, base_url: url.clone() }, id) }
+
+test "thinking is asked for the way each model takes it" {
+    let opus = body_for(Model.new(Account { kind: .Anthropic }, "claude-opus-5-5"), think(.Max))?
+    assert at(opus, "thinking.type") == "\"adaptive\"" && at(opus, "output_config.effort") == "\"max\"" && at(opus, "max_tokens") == "4000"
+    // Claude takes no temperature while it thinks, and this one takes none at all.
+    assert at(opus, "temperature") == ""
+    let calm = body_for(Model.new(Account { kind: .Anthropic }, "claude-opus-5-5"), Request { temperature: .Some(0.5), ..Request.ask("Why?") })?
+    assert at(calm, "temperature") == "" && at(calm, "thinking") == "" && at(calm, "max_tokens") == "128000"
+    // The older ones take a budget, which comes on top of the answer.
+    let haiku = body_for(claude(), think(.Medium))?
+    assert at(haiku, "thinking") == "{\"type\":\"enabled\",\"budget_tokens\":8192}" && at(haiku, "max_tokens") == "12192"
+    // A Claude that is newer than the catalog is taken for one of the newer ones.
+    let unknown = body_for(Model.new(Account { kind: .Anthropic }, "claude-next-9"), think(.Max))?
+    assert at(unknown, "output_config.effort") == "\"high\""
+
+    assert at(body_for(chat(), think(.Max))?, "reasoning_effort") == "\"xhigh\""
+    assert at(body_for(Model.new(Account { kind: .OpenaiResponses }, "gpt-5.2-pro"), think(.Low))?, "reasoning.effort") == "\"medium\""
+    assert at(body_for(gemini(), think(.High))?, "generationConfig.thinkingConfig") == "{\"includeThoughts\":true,\"thinkingLevel\":\"HIGH\"}"
+    assert at(body_for(Model.new(Account { kind: .Gemini }, "models/gemini-2.5-flash"), think(.Low))?, "generationConfig.thinkingConfig.thinkingBudget") == "2048"
+    assert at(body_for(on_chat("https://openrouter.ai/api/v1", "anthropic/claude-opus-5.5"), think(.High))?, "reasoning.effort") == "\"high\""
+    let glm = body_for(on_chat("https://api.z.ai/api/paas/v4", "glm-5.3"), think(.Xhigh))?
+    assert at(glm, "thinking.type") == "\"enabled\"" && at(glm, "reasoning_effort") == "\"high\"" && at(glm, "max_tokens") == "4000"
+
+    // A model nothing is known of is not told to think, unless the app knows that it can.
+    let mine = on_chat("https://llm.example.com/v1", "my-model")
+    assert at(body_for(mine, think(.High))?, "reasoning_effort") == ""
+    mine.reasoning = .Some(true)
+    assert at(body_for(mine, think(.Max))?, "reasoning_effort") == "\"high\""
+}
+
+test "caching" {
+    let ask = Request { system: "Be brief.", cache_key: "chat-1", ..Request.ask("Hi") }
+    let long = body_for(claude(), Request { cache: .Long, ..ask.clone() })?
+    assert at(long, "system.0.cache_control") == "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}" && at(long, "messages.0.content.0.cache_control.ttl") == "\"1h\""
+    assert !body_for(claude(), Request { cache: .Off, ..ask.clone() })?.encode().contains("cache_control")
+    assert at(body_for(responses(), Request { cache: .Long, ..ask.clone() })?, "prompt_cache_retention") == "\"24h\""
+    assert at(body_for(responses(), Request { cache: .Off, ..ask.clone() })?, "prompt_cache_key") == ""
+    // Only OpenAI itself knows the field, and only Claude on OpenRouter the mark.
+    assert !body_for(on_chat("https://llm.example.com/v1", "my-model"), ask)?.encode().contains("cache")
+    assert at(body_for(on_chat("https://openrouter.ai/api/v1", "anthropic/claude-opus-5.5"), ask)?, "messages.1.content.0.cache_control.type") == "\"ephemeral\""
+}
+
+fn refused(model: Model, part: Part) -> bool {
+    (try body_for(model, Request { messages: [.User { parts: [part.clone()] }] })) is .Err(f) && f.kind is .Unreadable
+}
+
+test "a file that the model would not read fails before anything is sent" {
+    let image: Part = .File { media_type: "image/png", data: "aW1n" }
+    let pdf: Part = .File { media_type: "application/pdf", data: "cGRm" }
+    for (model, _) in each_api() { assert !refused(model, image); assert !refused(model, pdf) }
+    let glm = on_chat("https://api.z.ai/api/paas/v4", "glm-4.7")
+    assert refused(glm, image) && refused(glm, pdf)
+    assert refused(claude(), .File { media_type: "text/csv", data: "YSxi" })
+    // Chat Completions carries a PDF only to those known to take it there.
+    assert refused(on_chat("https://openrouter.ai/api/v1", "openai/gpt-5.5"), pdf)
+    assert !refused(on_chat("https://openrouter.ai/api/v1", "google/gemini-3.6-flash"), pdf)
+    let vouched = on_chat("https://llm.example.com/v1", "my-model")
+    assert refused(vouched, pdf) && !refused(vouched, image)
+    vouched.pdfs = .Some(true)
+    assert !refused(vouched, pdf)
+    let result: Message = .Tools { results: [ToolResult { call_id: "c", name: "shot", parts: [image.clone()] }] }
+    assert (try body_for(glm, Request { messages: [result] })) is .Err(_)
+}
+
+fn url_of(model: Model) -> str { match try route_of(model) { .Ok(r) => "${r.url} ${r.id}", .Err(f) => f.reason } }
+
+test "accounts and settings keep their names in an app's own records" {
+    for (kind, name) in [(Kind.Anthropic, "anthropic"), (.OpenaiChat, "openai-chat"), (.OpenaiResponses, "openai-responses"), (.Gemini, "gemini"),
+        (.CloudflareAiGateway, "cloudflare-ai-gateway"), (.TinyAiGateway, "tiny-ai-gateway")] {
+        assert std.json.encode(kind) == "\"$name\"" && std.json.decode<Kind>("\"$name\"")? == kind
+    }
+    assert std.json.encode(Settings { gateway_id: "g" }) == "{\"gateway_id\":\"g\"}"
+}
+
+test "routes" {
+    let cloudflare = Account { kind: .CloudflareAiGateway, key: .Some(std.Redacted.new("cf")), settings: Settings { account_id: "ac/c", gateway_id: "gw" } }
+    let gateway = "https://gateway.ai.cloudflare.com/v1/ac%2Fc/gw"
+    assert url_of(Model.new(cloudflare, "anthropic/claude-opus-5.5")) == "$gateway/anthropic/v1/messages claude-opus-5-5"
+    assert url_of(Model.new(cloudflare, "gpt-5.5")) == "$gateway/openai/responses gpt-5.5"
+    assert url_of(Model.new(cloudflare, "openai/gpt-5.5")) == "$gateway/compat/chat/completions openai/gpt-5.5"
+    assert url_of(Model.new(cloudflare, "workers-ai/@cf/zai-org/glm-5.3")) == "$gateway/compat/chat/completions workers-ai/@cf/zai-org/glm-5.3"
+    assert url_of(Model.new(cloudflare, "custom-cline/glm-5.3")) == "$gateway/custom-cline/chat/completions glm-5.3"
+    let groq = Account { settings: Settings { upstream: "groq", base_path: "/openai/v1/", ..cloudflare.settings.clone() }, ..cloudflare.clone() }
+    assert url_of(Model.new(groq, "openai/gpt-oss-20b")) == "$gateway/groq/openai/v1/chat/completions openai/gpt-oss-20b"
+    assert url_of(Model.new(Account { kind: .CloudflareAiGateway }, "gpt-5.5")) == "The account lacks Cloudflare's account or gateway id."
+
+    for base in ["http://gw:8080", "http://gw:8080/", "http://gw:8080/v1/", "http://gw:8080/v1/chat/completions", "http://gw:8080/v1/messages"] {
+        let tiny = Account { kind: .TinyAiGateway, base_url: base.clone() }
+        assert url_of(Model.new(tiny, "anthropic/claude-opus-5-5")) == "http://gw:8080/v1/messages anthropic/claude-opus-5-5"
+        assert url_of(Model.new(tiny, "fast")) == "http://gw:8080/v1/chat/completions fast"
+        assert url_of(Model { api: .Some(.AnthropicMessages), ..Model.new(tiny, "smart") }) == "http://gw:8080/v1/messages smart"
+    }
+    assert url_of(Model.new(Account { kind: .TinyAiGateway }, "fast")) == "The account has no address."
+    assert url_of(Model.new(Account { kind: .Anthropic, base_url: "https://proxy.example/v1/" }, "m")) == "https://proxy.example/v1/messages m"
+    assert url_of(Model.new(Account { kind: .Gemini }, "a/../b?x")).ends_with("/models/a%2F..%2Fb%3Fx:streamGenerateContent?alt=sse a/../b?x")
+}
+
+fn sent_by(account: Account, id: str) -> str {
+    let model = Model.new(account, id)
+    match try signed(http.ClientRequest.post("https://x.test"), account, api_of(model)) {
+        .Ok(r) => std.text.join(["${h.name}=${std.text.from_utf8_lossy(h.value)}" for h in r.headers.entries()], " "),
+        .Err(m) => m.failure.reason,
+    }
+}
+
+test "each kind of account signs its own way, and one without a key not at all" {
+    let key: Option<std.Redacted<str>> = .Some(std.Redacted.new("k1\n"))
+    let tiny = Account { kind: .TinyAiGateway, settings: Settings { app_name: " Nötes\r\nX: y " } }
+    assert sent_by(tiny, "fast") == "X-App-Name=NtesX: y"
+    assert sent_by(Account { key: key.clone(), ..tiny.clone() }, "claude-x") == "anthropic-version=2023-06-01 X-App-Name=NtesX: y x-api-key=k1"
+    assert sent_by(Account { kind: .CloudflareAiGateway, key: key.clone() }, "claude-x") == "anthropic-version=2023-06-01 cf-aig-authorization=Bearer k1"
+    assert sent_by(Account.new(.OpenaiChat, "a\nb"), "m") == "The key or a setting holds characters that a header cannot."
+    // The key does not get out by being shown.
+    assert !"${Account.new(.OpenaiChat, "sk-secret")}".contains("sk-secret")
+    assert !"${Model.new(Account.new(.OpenaiChat, "sk-secret"), "m")}".contains("sk-secret")
+}
+
+test "the environment names one gateway" {
+    assert gateway_account(GatewayEnv {}) is .None
+    assert gateway_account(GatewayEnv { cloudflare_account_id: "a", cloudflare_gateway_id: "g" }) is .None
+    let env = GatewayEnv { cloudflare_account_id: "a", cloudflare_gateway_id: "g", cloudflare_api_key: .Some(std.Redacted.new("k")), app_name: "notes" }
+    assert gateway_account(env).get()?.kind == .CloudflareAiGateway
+    env.tiny_aigw_base_url = "http://gw"
+    let tiny = gateway_account(env).get()?
+    assert tiny.kind == .TinyAiGateway && tiny.settings.app_name == "notes" && tiny.key is .None
+}
+
+test "the catalog" {
+    let haiku = lookup("anthropic", "claude-haiku-4-5").get()?
+    assert haiku.context == 200_000 && haiku.max_output == 64_000 && haiku.images && haiku.pdfs && haiku.reasoning_off && haiku.known
+    assert lookup("", "anthropic/claude-opus-5.5").get()?.efforts == [.Low, .Medium, .High, .Xhigh, .Max]
+    // The same model can be another thing at another provider.
+    assert lookup("cloudflare-ai-gateway", "gpt-5.1").get()?.context == 128_000 && lookup("openai", "gpt-5.1").get()?.context == 400_000
+    assert lookup("", "nobody/knows-this") is .None && lookup("", "") is .None && lookup("", "claude-haiku-4-5\tanthropic") is .None
+    assert catalog_of("anthropic").len() > 5 && catalog_of("nobody").len() == 0
+    // Every line of the data can be read.
+    for line in CATALOG.split("\n") {
+        if line == "" { continue }
+        let cells = line.split("\t")
+        assert cells.len() == 7
+        let facts = facts_of(cells)
+        assert facts.context > 0 && facts.max_output > 0 && facts.name != ""
+        assert cells[6] == std.text.join([word_of(e) for e in facts.efforts], ",")
+    }
+    let guessed = Model.new(Account { kind: .OpenaiChat }, "team/qwen-9").facts()
+    assert !guessed.known && !guessed.images && guessed.context == 128_000
+    assert Model { context: .Some(9), ..Model.new(Account { kind: .OpenaiChat }, "x") }.facts().context == 9
+}

@@ -1,0 +1,89 @@
+/// Answers in the shape of a Blood type.
+/// When to force a tool, and how an answer is read, is adapted from Groot's `packages/ai` by Ashik
+/// Nesin (MIT).
+namespace stinger.ai
+
+/// How an object is asked for.
+pub struct Shape {
+    /// The tool the model answers through. Characters a tool's name cannot hold become `_`.
+    pub name: str = "extract_data",
+    pub description: str = "Extract structured data from the provided input",
+    /// How often an answer that does not fit is sent back with what is wrong with it.
+    pub repairs: u64 = 1,
+}
+
+/// A model's answer as a `T`, a struct that derives `std.Json` and `std.JsonSchema`. Documentation
+/// comments on its fields reach the model. The model answers through a tool with the type's schema,
+/// which takes the place of the request's own tools. It is made to call it where it allows that, and
+/// one that writes the JSON as text is read all the same.
+///
+/// An answer that still does not fit fails with `InvalidOutput`.
+pub fn object<T: std.Json + std.JsonSchema>(model: Model, asked: Request, shape: Shape = Shape {}) -> T needs { Models } fails { Failure } {
+    let schema = std.JsonSchema.json_schema<T>()
+    // No provider takes another shape for a tool's arguments.
+    if str_at(schema, "type") != "object" { fail Failure { kind: .Rejected, reason: "An object can only be asked for as a struct.", model: model.id.clone() } }
+    let name = tool_name(shape.name)
+    let request = Request {
+        system: "${if asked.system == "" { "You are a data extraction assistant." } else { asked.system }}\n\nAlways use the \"$name\" tool to return your response. Never respond with plain text.",
+        tools: [Tool { name: name.clone(), description: shape.description.clone(), schema }],
+        choice: if can_force(model, asked) { .Named { name: name.clone() } } else { .Auto },
+        ..asked.clone()
+    }
+    let repaired: u64 = 0
+    loop {
+        let reply = Models.reply(model, request)?
+        let wrong = match move (try read_object<T>(reply, name)) { .Ok(value) => return value, .Err(failure) => failure }
+        // An answer that was cut off would be cut off again.
+        if repaired >= shape.repairs || reply.stop is .Length { fail Failure { model: model.id.clone(), ..wrong } }
+        repaired += 1
+        let note = "${wrong.reason}\nAnswer again with the \"$name\" tool, with this corrected."
+        let calls = reply.calls()
+        if reply.blocks.len() > 0 { request.messages.push(reply.message()) }
+        request.messages.push(if calls.len() == 0 { user(note) } else {
+            .Tools { results: [ToolResult { is_error: true, ..call.result(note) } for call in calls] }
+        })
+    }
+}
+
+/// Families whose thinking refuses a forced tool.
+priv const FREE_CHOICE: [str; 6] = ["glm", "deepseek", "qwen", "kimi", "minimax", "mimo"]
+
+/// Whether the model can be made to call one tool. Claude can only while it does not think, so one
+/// that always thinks, or that nothing is known of, chooses for itself.
+priv fn can_force(model: Model, request: Request) -> bool {
+    let facts = model.facts()
+    let name = std.text.ascii_lower_str(model.id)
+    if request.effort is .Some(_) || any_in(name, FREE_CHOICE) { return false }
+    let claude = api_of(model) is .AnthropicMessages || last_segment(name).contains("claude")
+    !claude || (facts.known && (facts.reasoning_off || !facts.reasoning))
+}
+
+/// Every provider takes 64 characters of this set.
+priv fn tool_name(name: str) -> str { let out = safe_id(name); if out == "" { "extract_data" } else { out } }
+
+priv fn read_object<T: std.Json>(reply: Reply, name: str) -> T fails { Failure } {
+    let calls = reply.calls()
+    let chosen: Option<ToolCall> = .None
+    for call in calls { if chosen is .None || call.name == name { chosen = .Some(call.clone()); if call.name == name { break } } }
+    let raw = match chosen { .Some(call) => call.arguments, .None => first_object(reply.text()) }
+    let cut = if reply.stop is .Length { " The answer was cut off at max_tokens." } else { "" }
+    if raw == "" { fail Failure.new(.InvalidOutput, "The model called no tool and wrote no JSON.$cut") }
+    std.json.decode<T>(raw) catch { bad => fail Failure.new(.InvalidOutput, "The answer does not fit: ${bad.format_in(raw)}$cut") }
+}
+
+/// The first whole object in a text, without what the model wrote around it.
+priv fn first_object(words: str) -> str {
+    let start = words.find("{") catch { NotFound => return "" }
+    let depth: u64 = 0
+    let quoted = false
+    let i = start
+    while i < words.len() {
+        let c = words.byte(i)
+        if quoted { if c == '\\' { i += 1 } else if c == '"' { quoted = false } }
+        else if c == '"' { quoted = true }
+        else if c == '{' { depth += 1 }
+        else if c == '}' { depth -= 1; if depth == 0 { return words[start..i + 1].clone() } }
+        i += 1
+    }
+    words[start..words.len()].clone()
+}

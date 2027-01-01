@@ -1,0 +1,105 @@
+/// When scheduled jobs are due. A schedule is a row with the time of its next fire, and whoever moves
+/// that time forward enqueues the job in the same transaction.
+namespace stinger.jobs
+
+/// Time zones by their IANA name.
+pub service Zones {
+    fn find(name: str) -> Option<time.TimeZone>
+}
+
+/// Reads the zones of the operating system. A container without them knows only `UTC`: install its
+/// `tzdata` package.
+pub layer SystemZones: Zones needs { std.sys.Fs } {
+    fn find(name: str) -> Option<time.TimeZone> {
+        if name == "UTC" { return .Some(time.TimeZone.utc()) }
+        try { .Some(time.load_system(name)?) } catch { time.TzError { .. } | std.sys.IoError { .. } => .None }
+    }
+}
+
+/// Why a schedule is not usable. `field` is `cron` or `time_zone`.
+@derive(Eq, Show)
+priv struct BadSchedule { field: str, reason: str }
+
+/// The first fire after a time, both in milliseconds. `None` when there is none left.
+///
+/// A clock that is set forward skips minutes that a job may have been waiting for: it then runs at
+/// the change. A clock that is set back shows an hour twice: a job for a certain hour runs the first
+/// time only, and one for every hour (`*`) keeps running.
+priv fn next_fire(cron: str, zone: str, after_ms: i64) -> Option<i64> needs { Zones } fails { BadSchedule } {
+    let parsed = schedule.CronSchedule.parse(cron) catch {
+        schedule.CronError { kind, field, .. } => {
+            let why = "$kind in $field".replace("CronErrorKind.", "").replace("CronField.", "")
+            fail BadSchedule { field: "cron", reason: "\"$cron\" is not a cron expression: $why." }
+        },
+    }
+    let .Some(tz) = Zones.find(zone) else { fail BadSchedule { field: "time_zone", reason: "There is no time zone \"$zone\" on this machine." } }
+    let words: Vec<str> = [w.clone() for w in cron.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") if w != ""]
+    let hourly = if words.len() == 1 { words[0] == "@hourly" } else { words[1].starts_with("*") }
+    let fold: schedule.FoldPolicy = if hourly { .Both } else { .First }
+    let next = parsed.next_after_with_offset(after_ms * 1_000_000, { ns => tz.offset_at(ns / 1_000_000_000).offset_secs }, .ShiftForward, fold)
+    match next { .Some(ns) => .Some(ns / 1_000_000), .None => .None }
+}
+
+/// Writes the schedules that the jobs declare. Someone may have edited or removed one since: that
+/// stays, until the declaration itself changes.
+priv fn sync_schedules() needs { Registry, Zones, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    let bare: Vec<str> = [k.name.clone() for k in Registry.kinds() if k.cron == ""]
+    if !bare.is_empty() { let _ = sql"DELETE FROM jobs_schedules WHERE declared <> '' AND name IN ${sql.list(bare)}".exec()? }
+    for k in Registry.kinds() {
+        if k.cron == "" { continue }
+        // `Registered` checked it before.
+        let next = next_fire(k.cron, k.time_zone, now) catch { BadSchedule { .. } => continue }
+        let declared = "${k.cron} ${k.time_zone}"
+        let _ = sql"""
+            INSERT INTO jobs_schedules (name, cron, time_zone, input, declared, removed, next_at, created_at, updated_at)
+            VALUES (${k.name}, ${k.cron}, ${k.time_zone}, '{}', $declared, ${false}, $next, $now, $now)
+            ON CONFLICT (name) DO UPDATE SET cron = excluded.cron, time_zone = excluded.time_zone, input = excluded.input,
+                declared = excluded.declared, removed = excluded.removed, next_at = excluded.next_at, updated_at = excluded.updated_at
+            WHERE jobs_schedules.declared <> excluded.declared
+            """.exec()?
+    }
+}
+
+@derive(sql.Row)
+priv struct Due { name: str, cron: str, time_zone: str, input: str, next_at: i64 }
+
+/// Enqueues every schedule that is due, once each however many fires were missed, and returns how
+/// many there were. Only schedules of jobs this program has are its business.
+priv fn fire_schedules() -> u64
+    needs { Registry, Zones, sql.Db, std.sys.Clock, std.sys.Random, std.Log, Wake } fails { sql.Error } {
+    let kinds = Registry.kinds()
+    if kinds.is_empty() { return 0 }
+    let now = now_ms()
+    let names = [k.name.clone() for k in kinds]
+    let due = sql"""
+        SELECT name, cron, time_zone, input, next_at FROM jobs_schedules
+        WHERE next_at <= $now AND NOT removed AND name IN ${sql.list(names)} ORDER BY next_at
+        """.query_as<Due>()?
+    let fired = 0u64
+    for d in due {
+        let next = next_fire(d.cron, d.time_zone, now) catch {
+            BadSchedule { reason, .. } => {
+                std.Log.log(.Error, "stinger.jobs", "a schedule cannot be read", [.Str("job", d.name), .Str("reason", reason)])
+                continue
+            },
+        }
+        if fire(d, next, now)? { fired += 1 }
+    }
+    fired
+}
+
+priv fn fire(d: Due, next: Option<i64>, now: i64) -> bool
+    needs { Registry, sql.Db, std.sys.Clock, std.sys.Random, Wake } fails { sql.Error } {
+    let .Some(kind) = Registry.find(d.name) else { return false }
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let moved = tx.exec(sql"""
+            UPDATE jobs_schedules SET next_at = $next, last_at = $now
+            WHERE name = ${d.name} AND next_at = ${d.next_at} AND cron = ${d.cron} AND time_zone = ${d.time_zone} AND NOT removed
+            """)?
+        if moved == 1 {
+            provide { sql.InTx(tx.id()) } { let _ = insert(kind, d.input, Options { delay_seconds: .Some(0) })? }
+        }
+        moved == 1
+    })?
+}

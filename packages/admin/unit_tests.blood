@@ -1,0 +1,40 @@
+namespace stinger.admin
+
+fn mark(message: str, route: str = "GET /a", kind: str = "stinger.http 500") -> str {
+    fingerprint(Cause { route: route.clone(), kind: kind.clone(), message: message.clone() })
+}
+
+test "numbers, IDs and quoted names make no other error" {
+    let same: Vec<Vec<str>> = [
+        ["order 1 failed", "order 99182 failed", "order 018f3c9e-7b1a-7000-8000-abcdefabcdef failed", "order usr_9f3k failed", "order \"lost & found\" failed", "order \"1\", \"2\" failed"],
+        ["no answer from 10.0.0.1:5432 after 30s", "no answer from 192.168.10.20:80 after 5s"],
+        ["ids 1, 2, 3 are gone", "ids 7 are gone"],
+        ["took 0.25 s", "took 12 s"],
+    ]
+    for group in same { for text in group { assert mark(text) == mark(group[0]) } }
+    for i in 0..same.len() { for k in 0..i { assert mark(same[i][0]) != mark(same[k][0]) } }
+    assert mark("order failed") != mark("order 1 failed")
+    assert mark("a") != mark("a", "GET /b")
+    assert mark("a") != mark("a", "GET /a", "stinger.http 503")
+    // The parts cannot run into each other.
+    assert mark("b", "a", "") != mark("", "a", "b")
+    // A fingerprint that changes with a release would open every error again.
+    assert mark("order 1 failed") == "f079686c8cf9c95c09c3a3dad21f95b6"
+}
+
+test "normalizing keeps words and survives any text" {
+    assert normalized("  Cannot \"read\" file-1 (os error 2)!  ") == "Cannot # (os error #)!"
+    assert normalized("unclosed \" quote é—ü 7é") == "unclosed \" quote é—ü #"
+    assert normalized("") == ""
+    assert normalized("x ".repeat(5000)).len() <= 301
+    // Four pairs, and one that has no other.
+    assert normalized("\"".repeat(9)) == "#\""
+}
+
+test "the memory is read from Linux's own account" {
+    let status = "Name:\tapp\nVmHWM:\t   2048 kB\nVmRSS:\t    1024 kB\n"
+    assert kilobytes(status, "VmRSS:") == .Some(1_048_576)
+    assert kilobytes(status, "VmHWM:") == .Some(2_097_152)
+    assert kilobytes("", "VmRSS:") is .None
+    assert kilobytes("VmRSS: lots", "VmRSS:") is .None
+}

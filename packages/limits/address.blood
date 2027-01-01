@@ -1,0 +1,150 @@
+/// Which client sent a request, when proxies may stand in between.
+///
+/// After Groot's client-address.ts, https://github.com/AshikNesin/groot, MIT, Ashik Nesin.
+namespace stinger.limits
+
+/// The other end of the connection.
+pub service Peer {
+    /// The IP address that sent `req`, without a port, or `None` when it is not known.
+    fn address(req: http.Request) -> Option<str>
+}
+
+/// What the server knows, which is the right one when it runs with `stinger.http.serve_with_peers`.
+/// Under plain `serve` nobody is known.
+pub layer Peer.Socket: Peer { fn address(req: http.Request) -> Option<str> { stinger.http.peer(req) } }
+
+/// Every request comes from one address. Right for a server that listens on the loopback address
+/// only, behind a proxy on the same machine: `Peer.Fixed("127.0.0.1")`.
+pub layer Peer.Fixed(address: str): Peer { fn address(_req: http.Request) -> Option<str> { .Some(address.clone()) } }
+
+/// Nobody knows. Everyone then shares one count, so an app on the open network must do better.
+pub layer Peer.Unknown: Peer { fn address(_req: http.Request) -> Option<str> { .None } }
+
+/// The client a request came from, for limits and logs.
+pub service Client {
+    fn address(req: http.Request) -> Option<str>
+}
+
+/// The peer, or the client that the peer names in `X-Forwarded-For` if `trusted` has the peer.
+/// Nobody else is believed.
+pub layer Client.Behind(trusted: Proxies): Client needs { Peer } {
+    fn address(req: http.Request) -> Option<str> {
+        match Peer.address(req) {
+            .Some(peer) => .Some(client_address(peer, all_values(req, "X-Forwarded-For"), trusted)),
+            .None => .None,
+        }
+    }
+}
+
+/// The addresses of proxies whose `X-Forwarded-For` is believed.
+@derive(Eq, Show)
+pub struct Proxies { priv ranges: Vec<Range> }
+
+/// An address as IPv6, in which 10.0.0.0/8 is ::ffff:10.0.0.0/104.
+@derive(Copy, Eq, Show)
+priv struct Range { network: [u8; 16], bits: u64 }
+
+@derive(Eq, Show)
+pub struct BadProxy { pub reason: str }
+
+/// The networks that are never on the internet.
+pub fn private_networks() -> Vec<str> {
+    ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1", "fc00::/7"]
+}
+
+/// Reads addresses and ranges such as `10.0.0.0/8` and `fd00::/8`. An empty list trusts nobody.
+pub fn Proxies.parse(entries: [str]) -> Proxies fails { BadProxy } {
+    let ranges: Vec<Range> = []
+    for e in entries { ranges.push(parse_range(e)?) }
+    Proxies { ranges }
+}
+
+priv fn parse_range(entry: str) -> Range fails { BadProxy } {
+    let parts = entry.split("/")
+    let network: Option<[u8; 16]> = if parts.len() <= 2 { parse_ip(parts[0]) } else { .None }
+    let .Some(network) = network else { fail BadProxy { reason: "\"$entry\" is not an address or a range such as 10.0.0.0/8 or fd00::/8." } }
+    if parts.len() == 1 { return Range { network, bits: 128 } }
+    // A prefix counts in the notation it is written in, so ::ffff:10.0.0.0/8 is ::/8.
+    let width: u64 = if parts[0].contains(":") { 128 } else { 32 }
+    let given = std.num.parse_u64(parts[1]) ?? std.u64.MAX
+    if given > width || "$given" != parts[1] { fail BadProxy { reason: "\"$entry\" needs a prefix length from 0 to $width." } }
+    let bits = 128 - width + given
+    for i in bits..128 {
+        if bit(network, i) { fail BadProxy { reason: "\"$entry\" has bits set after its /$given prefix, so it would trust more than it names. Write the first address of the range, and IPv4 ranges as IPv4." } }
+    }
+    Range { network, bits }
+}
+
+priv fn bit(ip: [u8; 16], i: u64) -> bool { (ip[i / 8] >> (7 - i % 8).to_u8()) & 1 == 1 }
+
+priv fn parse_ip(text: str) -> Option<[u8; 16]> {
+    match try std.sys.IpAddr.parse(text) {
+        .Ok(.V6(ip)) => .Some(ip.octets()),
+        .Ok(.V4(ip)) => {
+            let v4 = ip.octets()
+            .Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, v4[0], v4[1], v4[2], v4[3]])
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_trusted(ip: [u8; 16], trusted: Proxies) -> bool {
+    for r in trusted.ranges {
+        let same = for i in 0..r.bits { if bit(ip, i) != bit(r.network, i) { break false } } else { true }
+        if same { return true }
+    }
+    false
+}
+
+/// Each proxy appends the address it saw. So going from the right, hops are true until the first
+/// one that is not a trusted proxy, which is the client. What is left of it the client may have
+/// made up. Something that is not an address ends the search at the proxy that passed it on.
+priv fn client_address(peer: str, forwarded: [str], trusted: Proxies) -> str {
+    let .Some(ip) = parse_ip(peer) else { return peer.clone() }
+    let client = ip
+    let n = forwarded.len()
+    for i in 0..n {
+        if !is_trusted(client, trusted) { break }
+        let .Some(hop) = parse_ip(forwarded[n - 1 - i]) else { break }
+        client = hop
+    }
+    show_ip(client)
+}
+
+priv fn is_v4(ip: [u8; 16]) -> bool {
+    for i in 0..10u64 { if ip[i] != 0 { return false } }
+    ip[10] == 0xff && ip[11] == 0xff
+}
+
+priv fn show_ip(ip: [u8; 16]) -> str {
+    if is_v4(ip) { "${ip[12]}.${ip[13]}.${ip[14]}.${ip[15]}" } else { std.sys.Ipv6Addr.from_octets(ip).text() }
+}
+
+/// What requests are counted under. One IPv6 host usually has a whole /64 to pick addresses from.
+priv fn network_of(address: str) -> str {
+    let .Some(ip) = parse_ip(address) else { return address.clone() }
+    if is_v4(ip) { return show_ip(ip) }
+    for i in 8..16u64 { ip[i] = 0 }
+    "${show_ip(ip)}/64"
+}
+
+/// The comma-separated values of every header with this name, in order. Some proxies add a line of
+/// their own rather than append to the one they got, so the first line alone may be the client's.
+priv fn all_values(req: http.Request, name: str) -> Vec<str> {
+    let rx: [u8] = req.rx.view_of()
+    let start = req.head.headers.off.to_u64()
+    let end = start + req.head.headers.len.to_u64()
+    let out: Vec<str> = []
+    if end > rx.len() { return out }
+    let lines: [u8] = rx[start..end]
+    let at: u64 = 0
+    while at < lines.len() {
+        let rest = std.bytes.Span { off: at.to_u32(), len: (lines.len() - at).to_u32() }
+        let span = http.header_in(lines, rest, name) catch { std.NotFound { .. } => break }
+        let from = span.off.to_u64()
+        let to = from + span.len.to_u64()
+        for part in std.text.from_utf8_lossy(lines[from..to]).split(",") { if !part.trim().is_empty() { out.push(part.trim()) } }
+        at = http.line_end_of(lines, to, lines.len()) + 2
+    }
+    out
+}

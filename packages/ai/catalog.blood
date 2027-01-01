@@ -1,0 +1,132 @@
+/// What is known of a model before it is asked. The facts are in `catalog_data.blood`, and the
+/// rules for the models that are not are adapted from Groot's `packages/ai` by Ashik Nesin (MIT).
+namespace stinger.ai
+
+@derive(Eq, Show, std.Json)
+pub struct Facts {
+    /// The model's name for a person.
+    pub name: str,
+    /// Tokens the prompt and the answer may hold together.
+    pub context: u64,
+    /// Tokens an answer may hold.
+    pub max_output: u64,
+    pub images: bool,
+    pub pdfs: bool,
+    /// It can think before it answers.
+    pub reasoning: bool,
+    /// It can be told not to think.
+    pub reasoning_off: bool = false,
+    /// How much it thinks is set in tokens.
+    pub reasoning_budget: bool = false,
+    /// The levels of thinking it takes. Empty when it takes none, or none are known.
+    pub efforts: Vec<Effort> = [],
+    pub temperature: bool = true,
+    /// Whether the catalog lists the model. Otherwise these are careful guesses from its name.
+    pub known: bool = false,
+}
+
+/// The facts of a model by its name at the provider, with or without a `provider/` before it.
+/// `provider` is the catalog's name for whoever serves it, such as `openai`, and "" takes any.
+pub fn lookup(provider: str, id: str) -> Option<Facts> {
+    if id.contains("\t") || id.contains("\n") { return .None }
+    let bare = last_segment(id)
+    if provider != "" { if find_line("$id\t$provider\t") is .Some(found) { return .Some(found) } }
+    // Some gateways write Claude's versions with dots.
+    for name in [id.clone(), bare.clone(), if is_claude(bare) { bare.replace(".", "-") } else { bare.clone() }] {
+        if find_line("$name\t") is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// The models the catalog lists for a provider, with their names there.
+priv fn catalog_of(provider: str) -> Vec<(str, Facts)> {
+    let out: Vec<(str, Facts)> = []
+    for line in CATALOG.split("\n") {
+        let cells = line.split("\t")
+        if cells.len() == 7 && cells[1] == provider { out.push((cells[0].clone(), facts_of(cells))) }
+    }
+    out
+}
+
+/// The first line that starts with `start`.
+priv fn find_line(start: str) -> Option<Facts> {
+    let at: Option<u64> = try CATALOG.find("\n$start")
+    let from = at? + 1
+    let end = CATALOG.find_from("\n", from) ?? CATALOG.len()
+    let cells = CATALOG[from..end].split("\t")
+    if cells.len() == 7 { .Some(facts_of(cells)) } else { .None }
+}
+
+priv fn facts_of(cells: Vec<str>) -> Facts {
+    let flags = cells[5]
+    Facts {
+        name: cells[2].clone(),
+        context: std.num.parse_u64(cells[3]) ?? 0, max_output: std.num.parse_u64(cells[4]) ?? 0,
+        images: flags.contains("i"), pdfs: flags.contains("p"), temperature: flags.contains("t"),
+        reasoning: flags.contains("r"), reasoning_off: flags.contains("o"), reasoning_budget: flags.contains("b"),
+        efforts: [effort for effort in EFFORTS if cells[6].split(",").contains(word_of(effort))],
+        known: true,
+    }
+}
+
+/// Model families that read text only, unless a member's name says otherwise.
+priv const TEXT_ONLY: [str; 9] = ["gpt-oss", "gpt-audio", "gpt-3.5", "o3-mini", "glm", "deepseek", "qwen", "minimax", "mimo"]
+
+/// Facts from a name alone: images, which every compatible endpoint can carry, and no thinking
+/// unless it is Claude.
+priv fn guess(api: Api, id: str) -> Facts {
+    let name = std.text.ascii_lower_str(id)
+    let claude = api is .AnthropicMessages || is_claude(name)
+    let gemini = api is .Gemini || name.contains("gemini")
+    let sees = name.contains("vision") || name.contains("-vl") || !any_in(name, TEXT_ONLY)
+    Facts {
+        name: id.clone(),
+        context: if claude { 200_000 } else if gemini { 1_000_000 } else { 128_000 },
+        max_output: if claude { 32_000 } else if gemini { 65_536 } else { 16_384 },
+        images: claude || gemini || sees, pdfs: claude || gemini, reasoning: claude,
+    }
+}
+
+priv fn any_in(name: str, parts: [str]) -> bool {
+    for part in parts { if name.contains(part) { return true } }
+    false
+}
+
+/// What follows the last `/` of a model's name.
+priv fn last_segment(id: str) -> str {
+    let slash = std.text.rfind(id, "/") catch { NotFound => return id.clone() }
+    id[slash + 1..id.len()].clone()
+}
+
+priv fn is_claude(id: str) -> bool {
+    let bare = std.text.ascii_lower_str(last_segment(id))
+    id.starts_with("anthropic/") || bare.starts_with("claude") || bare.contains(".claude") || bare.contains(":claude")
+}
+
+/// GPT and the `o` models of OpenAI itself, which its open-weight ones are not.
+priv fn is_gpt(id: str) -> bool {
+    let bare = std.text.ascii_lower_str(last_segment(id))
+    (bare.starts_with("gpt-") && !bare.starts_with("gpt-oss")) || (bare.len() > 1 && bare.byte(0) == 'o' && bare.byte(1) >= '0' && bare.byte(1) <= '9')
+}
+
+priv const EFFORTS: [Effort; 6] = [.Minimal, .Low, .Medium, .High, .Xhigh, .Max]
+
+priv fn word_of(effort: Effort) -> str {
+    match effort { .Minimal => "minimal", .Low => "low", .Medium => "medium", .High => "high", .Xhigh => "xhigh", .Max => "max" }
+}
+
+priv fn Effort.rank(effort: Effort) -> u64 {
+    match effort { .Minimal => 0, .Low => 1, .Medium => 2, .High => 3, .Xhigh => 4, .Max => 5 }
+}
+
+/// The level to send for the one asked for: the highest the model takes up to it, or its lowest when
+/// all are above. None when it takes no level. A model nothing is known of takes those up to `High`.
+priv fn fit_effort(facts: Facts, wanted: Effort) -> Option<Effort> {
+    if !facts.reasoning { return .None }
+    let takes: Vec<Effort> = if facts.known { facts.efforts.clone() } else { [.Minimal, .Low, .Medium, .High] }
+    let best: Option<Effort> = .None
+    for effort in takes {
+        if effort.rank() <= wanted.rank() || best is .None { best = .Some(effort) }
+    }
+    best
+}

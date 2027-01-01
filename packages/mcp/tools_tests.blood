@@ -1,0 +1,35 @@
+namespace stinger.mcp
+
+test "a tool is described by its operation" {
+    provide { stinger.http.Current.Live, AllTools } {
+        let tools = Toolbox.list()
+        assert [t.definition.name.clone() for t in tools] == ["list_notes", "rename_note", "hello", "delete_note"]
+        assert [t.admin for t in tools] == [false, false, false, true]
+        let (list, rename, hello, delete) = (tools[0].definition.clone(), tools[1].definition.clone(), tools[2].definition.clone(), tools[3].definition.clone())
+        assert list.description == .Some("Lists notes.")
+        assert rename.description == .Some("Renames a note.")
+        assert list.annotations == .Some(.{ read_only_hint: .Some(true), idempotent_hint: .Some(true) })
+        assert rename.annotations == .Some(.{ read_only_hint: .Some(false), idempotent_hint: .Some(true) })
+        assert list.input_schema.as_str() == "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":[\"integer\",\"null\"],\"minimum\":0}},\"required\":[],\"additionalProperties\":false}"
+        assert rename.input_schema.as_str().contains("\"required\":[\"id\",\"title\"]")
+        let note = std.JsonSchema.json_schema<Note>().encode()
+        assert rename.output_schema == .Some(mcp.JsonObject.parse(note)?)
+        // Clients of the 2025 protocol take only objects.
+        assert list.output_schema == .Some(mcp.JsonObject.parse("{\"type\":\"object\",\"properties\":{\"result\":{\"type\":\"array\",\"items\":$note}},\"required\":[\"result\"],\"additionalProperties\":false}")?)
+        assert hello.output_schema is .Some(_)
+        assert delete.output_schema is .None
+    }
+}
+
+test "results are structured and readable" {
+    provide { stinger.http.Current.Live, AllTools } {
+        let renamed = Toolbox.call("rename_note", "{\"id\":1,\"title\":\"t\"}")? ?? mcp.Tool.Result.error("")
+        let json = "{\"id\":1,\"title\":\"t\",\"owner\":\"ada\",\"tag\":\"x\"}"
+        assert renamed.content == [mcp.Content.Text { text: json.clone() }]
+        assert renamed.structured == .Some(mcp.JsonValue.parse(json)?)
+        let said = Toolbox.call("hello", "{}")? ?? mcp.Tool.Result.error("")
+        assert said.content == [mcp.Content.Text { text: "hi \"you\"" }]
+        assert said.structured == .Some(mcp.JsonValue.parse("{\"result\":\"hi \\\"you\\\"\"}")?)
+        assert Toolbox.call("nothing", "{}")? is .None
+    }
+}

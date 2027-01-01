@@ -30,7 +30,7 @@ pub fn run(args: Vec<str>, settings: Settings) -> u8 needs { std.sys.Host, std.L
 fn serve(settings: Settings)
     needs { std.sys.Host, std.Log, std.tasks.Tasks, sql.Db, crypto.Crypto } fails { std.sys.IoError, stinger.http.BadRoutes } {
     provide {
-        stinger.page.Assets.Live(built_assets(), ".stinger/web"), stinger.page.Files.Live,
+        stinger.page.Assets.Live(built_assets(), ".stinger/web"), stinger.page.Files.Live, stinger.http.Streams.None,
         stinger.http.Current.Live, stinger.ui.ErrorPages("Todos", "/login"),
         // Two hashes at once keep memory and other requests safe when many people sign in.
         stinger.auth.Passwords.Argon2(stinger.auth.STRONG, 2), stinger.auth.Sessions, stinger.auth.Pages.Live("Todos"),

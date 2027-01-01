@@ -1,0 +1,92 @@
+/// What an authenticator writes: authenticator data and attestation objects.
+namespace stinger.passkeys
+
+priv const USER_PRESENT: u8 = 0x01
+priv const USER_VERIFIED: u8 = 0x04
+priv const BACKUP_ELIGIBLE: u8 = 0x08
+priv const BACKED_UP: u8 = 0x10
+priv const HAS_CREDENTIAL: u8 = 0x40
+priv const HAS_EXTENSIONS: u8 = 0x80
+
+/// The longest credential id the standard allows.
+priv const MAX_CREDENTIAL_ID: u64 = 1023
+
+/// Authenticator data in parts.
+priv struct AuthenticatorData {
+    relying_party_hash: Vec<u8>,
+    flags: u8,
+    counter: u32,
+    credential: Option<NewCredential>,
+}
+
+/// A credential that an authenticator made, with its key in COSE form.
+priv struct NewCredential { id: Vec<u8>, public_key: Vec<u8> }
+
+priv fn has_flag(d: AuthenticatorData, flag: u8) -> bool { d.flags & flag != 0 }
+
+/// Reads all of `data`. Anything missing or left over is refused.
+priv fn read_authenticator_data(data: [u8]) -> AuthenticatorData fails { Fault } {
+    let rest = std.bytes.Reader.new(data)
+    let .Some(hash) = rest.take(32) else { fail .Malformed }
+    let .Some(flags) = rest.u8() else { fail .Malformed }
+    let .Some(counter) = rest.u32_be() else { fail .Malformed }
+    let credential: Option<NewCredential> = .None
+    if flags & HAS_CREDENTIAL != 0 {
+        // The model of the authenticator, which means nothing without attestation.
+        let .Some(_) = rest.skip(16) else { fail .Malformed }
+        let .Some(size) = rest.u16_be() else { fail .Malformed }
+        if size == 0 || size.to_u64() > MAX_CREDENTIAL_ID { fail .WrongCredential }
+        let .Some(id) = rest.take(size.to_u64()) else { fail .Malformed }
+        let key = take_map(data, mut rest)?
+        credential = .Some(NewCredential { id: id.to_vec(), public_key: key.to_vec() })
+    }
+    // No extension is asked for, so their answers are only checked for shape.
+    if flags & HAS_EXTENSIONS != 0 { let _ = take_map(data, mut rest)? }
+    if !rest.is_empty() { fail .Malformed }
+    AuthenticatorData { relying_party_hash: hash.to_vec(), flags, counter, credential }
+}
+
+/// The bytes of the CBOR map that comes next.
+priv fn take_map(data: [u8], mut rest: std.bytes.Reader) -> [u8] from { data } fails { Fault } {
+    let start = rest.pos()
+    let tail = data[start..]
+    let doc = parse_cbor(tail, cbor.Options { allow_trailing: true, ..cbor_limits(tail.len()) })?
+    if !(doc.kind(doc.root()) is .Map) { fail .Malformed }
+    let size = doc.consumed_bytes()
+    let .Some(_) = rest.skip(size) else { fail .Malformed }
+    data[start..start + size]
+}
+
+priv enum Statement {
+    None,
+    /// Signed with the key of the credential itself.
+    Own { algorithm: i64, signature: Vec<u8> },
+}
+
+priv struct Attestation { data: Vec<u8>, statement: Statement }
+
+/// Browsers were asked for no attestation. They then send the format `none`, or leave a statement
+/// that the new key itself signed. Everything else would need certificates to check, so it is
+/// refused instead of trusted.
+priv fn read_attestation(bytes: [u8]) -> Attestation fails { Fault } {
+    let doc = parse_cbor(bytes, cbor_limits(bytes.len()))?
+    let root = doc.root()
+    let .Some(format) = doc.get_text(root, bytes, "fmt") else { fail .Malformed }
+    let .Some(details) = doc.get_text(root, bytes, "attStmt") else { fail .Malformed }
+    let .Some(data_at) = doc.get_text(root, bytes, "authData") else { fail .Malformed }
+    let .Some(data) = doc.as_bytes(data_at, bytes) else { fail .Malformed }
+    if !(doc.kind(details) is .Map) { fail .Malformed }
+    let statement: Statement = match doc.as_str(format, bytes) ?? "" {
+        "none" => if doc.len(details) == 0 { .None } else { fail .Attestation },
+        "packed" => {
+            if doc.len(details) != 2 { fail .Attestation }
+            let .Some(alg_at) = doc.get_text(details, bytes, "alg") else { fail .Attestation }
+            let .Some(sig_at) = doc.get_text(details, bytes, "sig") else { fail .Attestation }
+            let .Some(algorithm) = doc.as_i64(alg_at) else { fail .Attestation }
+            let .Some(signature) = doc.as_bytes(sig_at, bytes) else { fail .Attestation }
+            .Own { algorithm, signature: signature.to_vec() }
+        },
+        _ => fail .Attestation,
+    }
+    Attestation { data: data.to_vec(), statement }
+}

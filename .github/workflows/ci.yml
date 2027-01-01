@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, 'feat/**']
+    branches: [main, "feat/**"]
 
 permissions:
   contents: read
@@ -54,6 +54,8 @@ jobs:
           name: screenshots ${{ matrix.name }}
           path: ${{ runner.temp }}/screenshots
           if-no-files-found: ignore
+      - name: Kill a worker in the middle of a job
+        run: packages/jobs_trial/run.sh
 
   postgres:
     name: PostgreSQL
@@ -87,3 +89,31 @@ jobs:
         run: scripts/smoke.sh postgres
         env:
           DATABASE_URL: postgres://postgres:stinger@127.0.0.1:5432/shop
+      - name: Kill a worker in the middle of a job
+        run: |
+          psql postgres://postgres:stinger@127.0.0.1:5432/postgres -c 'CREATE DATABASE trial'
+          packages/jobs_trial/run.sh
+        env:
+          DATABASE_URL: postgres://postgres:stinger@127.0.0.1:5432/trial
+
+  workers:
+    name: Cloudflare Workers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install Blood and wasm-ld
+        run: |
+          scripts/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          sudo apt-get update -q && sudo apt-get install -qy clang-19 lld-19
+      - name: Use the notes example and a job in a local workerd
+        run: packages/workers_trial/run.sh
+        env:
+          BLOOD_CC: /usr/bin/clang-19
+          BLOOD_WASM_LD: /usr/bin/wasm-ld-19

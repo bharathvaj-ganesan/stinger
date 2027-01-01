@@ -1,0 +1,124 @@
+/// Settings an administrator can change while the app runs: a key and any JSON. Whoever may
+/// administrate the app can read them all, so keep secrets in the environment.
+///
+/// After Groot's app settings, https://github.com/AshikNesin/groot, MIT, Ashik Nesin. Groot lets
+/// every signed-in account change them.
+namespace stinger.kv
+
+@derive(std.Json, Eq, Show)
+pub struct Setting {
+    pub key: str,
+    pub value: std.json.Value,
+    @std.Json(omit_empty) pub description: str = "",
+    /// When it was written, in RFC 3339.
+    pub updated_at: str,
+    /// The account that wrote it.
+    pub updated_by: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Setting.Input { pub value: std.json.Value, pub description: str = "" }
+
+@derive(std.Json, Eq, Show)
+pub struct Setting.List {
+    pub settings: Vec<Setting>,
+    /// Pass it as `after` to get the next ones. Empty when there are no more.
+    @std.Json(omit_empty) pub next: str = "",
+}
+
+/// Mount it at a path of your choice, such as `/settings`.
+@derive(http.Api, stinger.http.Declared)
+pub service Settings {
+    /// 100 settings at a time, by key.
+    @http.get(path: "/") @stinger.http.admin
+    @http.query_params(after)
+    fn list(after: Option<str>) -> Setting.List fails { http.Answered }
+
+    @http.get(path: "/{key}") @stinger.http.admin
+    fn read(key: str) -> Setting fails { http.Answered }
+
+    /// Creates the setting or replaces it.
+    @http.put(path: "/{key}", max_body: 65_536) @stinger.http.admin
+    @http.body(input)
+    fn write(key: str, input: Setting.Input) -> Setting fails { http.Answered }
+
+    @http.delete(path: "/{key}", status: 204) @stinger.http.admin
+    fn delete(key: str) fails { http.Answered }
+}
+
+/// The value of a setting for the app itself, or `None` when nobody has set it.
+///
+///     let open = stinger.kv.setting<bool>("signup.open")? ?? false
+pub fn setting<T: std.Json>(key: str) -> Option<T> needs { Kv } fails { sql.Error } {
+    match space().get<Stored<T>>(key)? { .Some(s) => .Some(s.value), .None => .None }
+}
+
+/// What the store holds. The key is the entry's own.
+@derive(std.Json)
+priv struct Stored<T> { value: T, description: str = "", updated_at: str = "", updated_by: str = "" }
+
+priv fn space() -> Space { Space.new("setting") }
+
+priv const PAGE: u64 = 100
+
+pub layer Settings.Live: Settings needs { Kv, stinger.http.Current, std.sys.Clock, std.Log } {
+    fn list(after: Option<str>) -> Setting.List fails { http.Answered } {
+        let from = after.clone() ?? ""
+        if from != "" { from = valid_key(from)? }
+        let rows = stinger.http.db(try entries(space(), Page { after: from, limit: PAGE }))?
+        let out = Setting.List { settings: [], next: if rows.len() == PAGE { rows[rows.len() - 1].key.clone() } else { "" } }
+        for r in rows {
+            // Other code can write anything here, and one such entry must not hide the rest.
+            match try std.json.decode<Stored<std.json.Value>>(r.value) {
+                .Ok(s) => out.settings.push(as_setting(r.key, s)),
+                .Err(_) => std.Log.log(.Warn, "stinger.kv", "skipped an entry that is not a setting", [.Str("key", r.key)]),
+            }
+        }
+        out
+    }
+
+    fn read(key: str) -> Setting fails { http.Answered } {
+        match stinger.http.db(try space().get<Stored<std.json.Value>>(valid_key(key)?))? {
+            .Some(s) => as_setting(key, s),
+            .None => fail stinger.http.problem(404, "not_found", ""),
+        }
+    }
+
+    fn write(key: str, input: Setting.Input) -> Setting fails { http.Answered } {
+        let name = valid_key(key)?
+        if input.value is .Null { fail stinger.http.invalid([.{ field: "value", message: "must not be null; delete a setting to unset it" }]) }
+        if input.description.len() > 500 { fail stinger.http.invalid([.{ field: "description", message: "must be at most 500 bytes" }]) }
+        let by = match stinger.http.Current.caller() { .Some(c) => c.id, .None => "" }
+        let s = Stored<std.json.Value> {
+            value: input.value.clone(), description: input.description.clone(),
+            updated_at: std.time.format_rfc3339(std.sys.Clock.wall()), updated_by: by.clone(),
+        }
+        stinger.http.db(try space().set(name, s))?
+        log_change("setting written", name, by)
+        as_setting(name, s)
+    }
+
+    fn delete(key: str) fails { http.Answered } {
+        let name = valid_key(key)?
+        if !stinger.http.db(try space().delete(name))? { fail stinger.http.problem(404, "not_found", "") }
+        log_change("setting deleted", name, match stinger.http.Current.caller() { .Some(c) => c.id, .None => "" })
+    }
+}
+
+priv fn as_setting(key: str, s: Stored<std.json.Value>) -> Setting {
+    Setting { key: key.clone(), value: s.value.clone(), description: s.description.clone(), updated_at: s.updated_at.clone(), updated_by: s.updated_by.clone() }
+}
+
+/// Never the value, which may be private.
+priv fn log_change(what: str, key: str, by: str) needs { std.Log } { std.Log.log(.Info, "stinger.kv", what, [.Str("key", key), .Str("caller", by)]) }
+
+/// Keys go into paths and logs, so they are plain.
+priv fn valid_key(key: str) -> str fails { http.Answered } {
+    let plain = !key.is_empty() && key.len() <= 200
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != ':' { plain = false }
+    }
+    if !plain { fail stinger.http.invalid([.{ field: "key", message: "must have 1 to 200 letters, digits, and - _ . :" }]) }
+    key.clone()
+}

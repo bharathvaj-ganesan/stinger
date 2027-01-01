@@ -1,0 +1,16 @@
+/// Sends what an app logs to where somebody looks: logs to an OpenTelemetry collector, errors to
+/// Sentry and a word to Pushover when the server starts. Each is off until it is configured.
+Package {
+    name: "stinger.report"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "stinger.log", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
+    ]
+    test_caps: [.Stdio]
+    test_deps: [
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

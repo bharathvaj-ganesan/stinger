@@ -1,0 +1,221 @@
+/// What goes wrong, and what is tried again.
+namespace stinger.ai
+
+fn plain(status: u16, body: str, header: str = "", value: str = "") -> http.StubReply { answered_as(status, "application/json", body, header, value) }
+
+fn why(status: u16, body: str, model: Model = claude()) -> Failure needs { Models, http.ClientStubCtrl } {
+    http.ClientStubCtrl.set_default_reply(.Some(plain(status, body)))
+    match try Models.reply(model, Request.ask("Hi")) { .Err(f) => f, .Ok(_) => Failure.new(.Cancelled, "answered") }
+}
+
+test "providers' errors become kinds an app can act on" {
+    let cases: Vec<(u16, str, FailureKind)> = [
+        (401, "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}", .Authentication),
+        (403, "{\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\"message\":\"no\"}}", .Authentication),
+        (400, "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\"}}", .Authentication),
+        (400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low to access the Anthropic API.\"}}", .Billing),
+        (429, "{\"error\":{\"message\":\"You exceeded your current quota, please check your plan\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}", .Billing),
+        (402, "", .Billing),
+        (404, "{\"error\":{\"message\":\"The model does not exist\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\"}}", .UnknownModel),
+        (429, "{\"error\":{\"code\":429,\"message\":\"Resource has been exhausted\",\"status\":\"RESOURCE_EXHAUSTED\"}}", .RateLimited),
+        (529, "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", .Overloaded),
+        (503, "<html>Bad gateway</html>", .Overloaded),
+        (400, "{\"error\":{\"message\":\"This model's maximum context length is 128000 tokens.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}", .TooLong),
+        (400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}", .TooLong),
+        (413, "{\"type\":\"error\",\"error\":{\"type\":\"request_too_large\",\"message\":\"Request exceeds the maximum size\"}}", .TooLong),
+        (400, "[{\"error\":{\"code\":400,\"message\":\"The input token count exceeds the maximum number of tokens allowed\",\"status\":\"INVALID_ARGUMENT\"}}]", .TooLong),
+        (400, "{\"error\":\"tools: unsupported\"}", .Rejected),
+        (200, "{\"error\":{\"message\":\"The server is busy\",\"code\":\"rate_limit_exceeded\"}}", .RateLimited),
+        (200, "{\"choices\":[]}", .Network),
+        (302, "", .Rejected),
+    ]
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), Models.Live } {
+        for (status, body, kind) in cases {
+            let failure = why(status, body)
+            assert failure.kind == kind
+            assert failure.reason != "" && failure.model == "claude-haiku-4-5"
+        }
+        let quota = why(429, "{\"error\":{\"message\":\"Slow down.\"}}")
+        assert "$quota" == "claude-haiku-4-5: rate limited (Slow down.)" && quota.status == 429
+    }
+    assert FailureKind.Billing.needs_owner() && !FailureKind.RateLimited.needs_owner()
+}
+
+test "a failure is short and does not repeat the key" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), Models.Live } {
+        let failure = why(401, "{\"error\":{\"message\":\"Incorrect API key provided: sk-test-key. ${"é".repeat(400)}\"}}", chat())
+        assert failure.reason.starts_with("Incorrect API key provided: [key].") && failure.reason.len() < 310
+        let secret = Model.new(Account { kind: .OpenaiChat, base_url: "not a url sk-url-secret" }, "m")
+        assert !"${(try Models.reply(secret, Request.ask("Hi"))).err()}".contains("sk-url-secret")
+    }
+}
+
+fn wait_ms() -> u64 needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.reading() / 1_000_000 }
+
+test "a passing failure is tried again, after a longer wait each time" {
+    let busy = plain(529, "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}")
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(turns([busy.clone(), .Err { kind: .Connect { detail: "refused" } }, events(CLAUDE_STREAM)])), Turns, Models.Live } {
+        assert Models.reply(claude(), Request.ask("Hi"))?.stop == .Tools
+        assert http.ClientStubCtrl.request_count() == 3
+        // Half a second and then a whole one, each up to a quarter shorter.
+        assert wait_ms() >= 1125 && wait_ms() <= 1500
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(busy)), Models.Live } {
+        assert (try Models.reply(claude(), Request { limits: Limits { attempts: 5 }, ..Request.ask("Hi") })) is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 5
+    }
+}
+
+test "nothing else is tried again" {
+    for kind in ["authentication_error", "invalid_request_error", "not_found_error", "billing_error"] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(plain(400, "{\"error\":{\"type\":\"$kind\",\"message\":\"no\"}}"))), Models.Live } {
+            assert (try Models.reply(claude(), Request.ask("Hi"))) is .Err(_)
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+    // The provider can say so itself.
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(plain(500, "{}", "x-should-retry", "false"))), Models.Live } {
+        assert (try Models.reply(claude(), Request.ask("Hi"))) is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "the provider says how long to wait, within reason" {
+    for (name, value, ms) in [("Retry-After", "7", 7000u64), ("retry-after-ms", "250", 250), ("Retry-After", "Thu, 01 Jan 1970 00:00:09 GMT", 9000)] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(turns([plain(429, "{}", name, value), events(CLAUDE_STREAM)])), Turns, Models.Live } {
+            let _ = Models.reply(claude(), Request.ask("Hi"))?
+            assert wait_ms() == ms
+        }
+    }
+    for value in ["61", "1e300"] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(plain(429, "{}", "Retry-After", value))), Models.Live } {
+            let .Err(failure) = try Models.reply(claude(), Request.ask("Hi")) else { assert false; return }
+            assert failure.kind == .RateLimited && (failure.retry_after_ms ?? 0) >= 61_000
+            assert http.ClientStubCtrl.request_count() == 1 && wait_ms() == 0
+        }
+    }
+}
+
+test "the time limit holds for the whole call" {
+    let limits = Limits { timeout_ms: 2000, attempts: 100 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(plain(503, "{}"))), Models.Live } {
+        let .Err(failure) = try Models.reply(claude(), Request { limits, ..Request.ask("Hi") }) else { assert false; return }
+        assert failure.kind == .Overloaded && wait_ms() <= 2000
+        for req in http.ClientStubCtrl.requests() { assert req.timeout.total_ms > 0 && req.timeout.total_ms <= 2000 && req.timeout.headers_ms <= 2000 }
+    }
+    // Each look at the clock takes 100 ms, and the stream comes a byte at a time.
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(CLAUDE_STREAM), 1)), Models.Live } {
+        std.sys.Clock.Test.set_step(std.time.millis(100))
+        let .Err(failure) = try Models.reply(claude(), Request { limits, ..Request.ask("Hi") }) else { assert false; return }
+        assert failure.kind == .TimedOut && failure.reason == "The limit is 2000 ms."
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "an error in the middle of a stream" {
+    let start = CLAUDE_STREAM[0..CLAUDE_STREAM.find("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2")?].clone()
+    let broken = events("${start}event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n")
+    // Nobody saw the half answer, so it is asked for again.
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(turns([broken.clone(), events(CLAUDE_STREAM)])), Turns, Models.Live } {
+        assert Models.reply(claude(), Request.ask("Hi"))?.text() == "Zürich, ich schaue 🌦"
+    }
+    // Here somebody did.
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(turns([broken.clone(), events(CLAUDE_STREAM)])), Turns, Models.Live } {
+        let seen = ""
+        let .Err(failure) = try Models.stream(claude(), Request.ask("Hi"), |event| { if event is .Text { delta } { seen.push(delta) }; true }) else { assert false; return }
+        assert failure.kind == .Overloaded && seen == "Zürich, ich schaue 🌦"
+        assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+    }
+    let chat_error = events("data: {\"choices\":[{\"delta\":{\"content\":\"He\"}}]}\n\ndata: {\"error\":{\"code\":502,\"message\":\"Provider disconnected\"}}\n\n")
+    let failed = events("data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"Sorry\"}}}\n\n")
+    let once = Request { limits: Limits { attempts: 1 }, ..Request.ask("Hi") }
+    for (model, reply, words) in [(chat(), chat_error, "Provider disconnected"), (responses(), failed, "Sorry")] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(reply)), Models.Live } {
+            let .Err(failure) = try Models.reply(model, once) else { assert false; return }
+            assert failure.kind == .Overloaded && failure.reason == words
+        }
+    }
+}
+
+test "refusals and answers that stop for other reasons" {
+    let cases: Vec<(Model, str, FailureKind)> = [
+        (claude(), "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"explanation\":\"Not that.\"}}}\n\ndata: {\"type\":\"message_stop\"}\n\n", .Refused),
+        (chat(), "data: {\"choices\":[{\"delta\":{\"refusal\":\"I can't.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", .Refused),
+        (chat(), "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n", .Refused),
+        (responses(), "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n", .Refused),
+        (gemini(), "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n", .Refused),
+        (gemini(), "data: {\"candidates\":[{\"finishReason\":\"RECITATION\"}]}\n\n", .Refused),
+        (gemini(), "data: {\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n", .InvalidOutput),
+        (claude(), "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"schema_enforcement_failed\"}}\n\n", .InvalidOutput),
+        (claude(), "data: not json\n\n", .Network),
+        (claude(), "data: [1]\n\ndata: null\n\ndata: {\"type\":5,\"index\":-1}\n\n", .Network),
+        (claude(), "", .Network),
+    ]
+    for (model, body, kind) in cases {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(body))), Models.Live } {
+            let .Err(failure) = try Models.reply(model, Request.ask("Hi")) else { assert false; return }
+            assert failure.kind == kind
+        }
+    }
+}
+
+test "a cut off answer says so, and its call is not taken for a whole one" {
+    let cut = "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"ci\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(cut))), Models.Live } {
+        let pieces: u64 = 0
+        let reply = Models.stream(chat(), Request.ask("Hi"), |_| { pieces += 1; true })?
+        assert reply.stop == .Length && pieces == 0
+        assert (try reply.calls()[0].args<Weather>()) is .Err(f) && f.kind == .InvalidOutput
+        // Sent back, it is an empty object and not broken JSON.
+        let _ = Models.reply(chat(), second_turn(reply))?
+        assert at(sent(1), "messages.1.tool_calls.0.function.arguments") == "\"{}\""
+    }
+}
+
+fn city_call(id: str, city: str) -> str { "{\"index\":0,\"id\":\"$id\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"$city\\\"}\"}}" }
+
+test "calls that a host numbers badly stay apart" {
+    let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[${city_call("a", "Bern")},${city_call("b", "Genf")}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(body))), Models.Live } {
+        let calls = Models.reply(chat(), Request.ask("Hi"))?.calls()
+        assert calls.len() == 2 && calls[0].args<Weather>()?.city == "Bern" && calls[1].args<Weather>()?.city == "Genf"
+    }
+}
+
+test "a request is mended for hosts with ways of their own" {
+    let local = on_chat("http://localhost:8080/v1", "my-model")
+    local.reasoning = .Some(true)
+    let history = Request { tools: [Tool.new<Weather>("weather", "")], messages: [
+        user("Weather?"), .Assistant { blocks: [.Thinking { text: "Hm.", signature: "reasoning" }, .Text { text: "Where?" }], api: .OpenaiChat, model: "my-model" }, user("Bern"),
+    ] }
+    let no_thoughts = plain(400, "{\"error\":{\"message\":\"messages.1: property 'reasoning' is unsupported\"}}")
+    let no_tool = plain(400, "{\"error\":{\"message\":\"attempted to call tool 'search' which was not in request.tools\"}}")
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(turns([no_thoughts, no_tool.clone(), events(CHAT_STREAM)])), Turns, Models.Live } {
+        let _ = Models.reply(local, history)?
+        assert at(sent(0), "messages.1.reasoning") == "\"Hm.\"" && at(sent(1), "messages.1.reasoning") == ""
+        assert at(sent(1), "messages.2.content") == "\"Bern\""
+        assert at(sent(2), "messages.2.content").contains("Only these tools exist: weather.")
+        // No time passed: this is not a retry.
+        assert wait_ms() == 0
+    }
+    // It does not go on for ever.
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(no_tool)), Models.Live } {
+        assert (try Models.reply(local, history)) is .Err(f) && f.kind == .Rejected
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "an answer without an end does not fill the memory" {
+    let piece = "data: {\"choices\":[{\"delta\":{\"content\":\"${"x".repeat(1_000_000)}\"}}]}\n\n"
+    let line = "data: ${"x".repeat(5_000_000)}"
+    for body in [piece.repeat(70), line] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(body))), Models.Live } {
+            assert (try Models.reply(chat(), Request { limits: Limits { attempts: 1 }, ..Request.ask("Hi") })) is .Err(f) && f.kind == .Network
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+    let many = "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\"}}\n\n".repeat(20_000)
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(all(events(many))), Models.Live } {
+        assert (try Models.reply(claude(), Request { limits: Limits { attempts: 1 }, ..Request.ask("Hi") })) is .Err(f) && f.reason == "The answer has too many parts."
+    }
+}

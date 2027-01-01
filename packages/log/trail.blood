@@ -1,0 +1,150 @@
+/// What a request did before it failed, on the log record of the failure.
+namespace stinger.log
+
+/// A name and a value, as text.
+@derive(std.Json, Eq, Show)
+pub struct Pair { pub name: str, pub value: str }
+
+@derive(std.Json, Eq, Show)
+pub struct Step {
+    /// Milliseconds since 1970.
+    pub at: i64,
+    /// What did it, such as `db` or `mail`.
+    pub source: str,
+    pub message: str,
+    @std.Json(omit_empty) pub data: Vec<Pair> = [],
+}
+
+/// Of a request, the last steps are kept.
+pub const MAX_STEPS: u64 = 50
+/// More pairs than this in one step are left out.
+pub const MAX_DATA: u64 = 10
+/// Longer texts in a step are cut, in bytes.
+pub const MAX_TEXT: u64 = 500
+
+/// The steps of the requests being answered. Steps of anything else, such as a task that a handler
+/// forked, are dropped.
+pub shareable service Trail {
+    /// Remembers a step of this request, without the secrets in it.
+    fn add(source: str, message: str, data: [std.log.Field])
+    /// The steps of this request so far, oldest first.
+    fn steps() -> Vec<Step>
+
+    priv fn swap(steps: Option<Vec<Step>>) -> Option<Vec<Step>>
+}
+
+/// Keeps the steps under the id of the job that answers the request.
+pub layer Trail.Live: Trail needs { std.sys.Clock } {
+    let active: std.sync.Mutex<Map<u64, Vec<Step>>> = std.sync.Mutex.new(Map.new<u64, Vec<Step>>())
+    defer close_trail(move active)
+
+    fn add(source: str, message: str, data: [std.log.Field]) {
+        if !active.with({ mut m => m.contains(std.tasks.job_id()) }) { return }
+        let pairs: Vec<Pair> = []
+        for f in redact_fields(data[0..std.num.min(data.len(), MAX_DATA)]) { pairs.push(Pair { name: cut(f.key), value: cut(show_value(f.value)) }) }
+        let step = Step { at: std.sys.Clock.wall().ns / 1_000_000, source: cut(source), message: cut(redact(message)), data: pairs }
+        active.with { mut m =>
+            if m.index_of_opt(std.tasks.job_id()) is .Some(i) {
+                m.with_value_mut(i) { mut steps =>
+                    if steps.len() >= MAX_STEPS { let _ = (try steps.remove(0)).ok() }
+                    steps.push(step.clone())
+                }
+            }
+        }
+    }
+    fn steps() -> Vec<Step> { active.with { mut m => m.get(std.tasks.job_id()) ?? [] } }
+    fn swap(steps: Option<Vec<Step>>) -> Option<Vec<Step>> {
+        active.with { mut m =>
+            let before = m.remove(std.tasks.job_id())
+            if steps is .Some(s) { m.insert(std.tasks.job_id(), s.clone()) }
+            before
+        }
+    }
+}
+
+priv fn close_trail(move active: std.sync.Mutex<Map<u64, Vec<Step>>>) { let _ = std.sync.Mutex.into_inner(move active) }
+
+priv fn cut(text: str) -> str {
+    if text.len() <= MAX_TEXT { return text.clone() }
+    let bytes: [u8] = text
+    let end = MAX_TEXT
+    while end > 0 && bytes[end] & 0xc0 == 0x80 { end -= 1 }
+    "${text[0..end]}…"
+}
+
+priv fn show_value(v: std.log.Value) -> str {
+    match v { .Str(s) => s.clone(), .Int(n) => "$n", .Uint(n) => "$n", .Float(n) => "$n", .Bool(x) => "$x" }
+}
+
+/// Gives every request a trail of its own. Put it after `stinger.http.Stack`, so that the trail is
+/// still there when the stack logs the answer.
+///
+///     provide { Api.Http.App, stinger.http.Stack(rules, .{}), stinger.log.Traced } { stinger.http.serve(8080, .{})? }
+pub layer Traced: http.App needs { http.App, Trail } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let outer = Trail.swap(.Some([]))
+        defer end_trail(outer)
+        http.App.handle(mut req)
+    }
+}
+
+priv fn end_trail(outer: Option<Vec<Step>>) needs { Trail } { let _ = Trail.swap(outer) }
+
+/// Adds the steps of a request to each error it logs, as JSON in the field `steps`. Put it before
+/// [[Redact]] and after the layers that write.
+pub layer WithSteps: std.Log needs { std.Log, Trail } {
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let steps = if level is .Error { Trail.steps() } else { [] }
+        if steps.is_empty() {
+            std.Log.emit(level, target, ctx, msg, fields)
+        } else {
+            let text = std.json.encode(steps)
+            let all: Vec<std.log.Field> = [f for f in fields]
+            all.push(.Str(STEPS, text))
+            std.Log.emit(level, target, ctx, msg, all)
+        }
+    }
+    ..
+}
+
+/// The name of that field.
+pub const STEPS: str = "steps"
+
+/// An error as the log got it, to keep. Take the records from Blood's `log.Ring` with the lowest
+/// level `.Error`, left of [[WithSteps]] and [[Redact]] in `provide`, which holds a fixed number of
+/// them, and empty it from a place that may use the database:
+///
+///     for r in errors.drain() { if stinger.log.ErrorRecord.from(r) is .Some(e) { keep(e)? } }
+@derive(std.Json, Eq, Show)
+pub struct ErrorRecord {
+    /// Milliseconds since 1970.
+    pub at: i64,
+    /// The part of the program that logged it, such as `stinger.http`.
+    pub target: str,
+    pub message: str,
+    /// For a request: `request_id`, `method`, `route`, `path`, `status`, `caller`, `cause` and more.
+    pub fields: Vec<Pair>,
+    pub steps: Vec<Step>,
+}
+
+/// `None` for a record that is not an error.
+pub fn ErrorRecord.from(r: std.log.Record) -> Option<ErrorRecord> {
+    if r.kind is .Event && r.level is .Error { .Some(ErrorRecord.read(r)) } else { .None }
+}
+
+/// A record of any level in the same form, so that code can keep warnings beside errors.
+pub fn ErrorRecord.read(r: std.log.Record) -> ErrorRecord {
+    let out = ErrorRecord { at: r.ts_ns / 1_000_000, target: r.target.clone(), message: r.msg.clone(), fields: [], steps: [] }
+    for f in r.fields {
+        let text = show_value(f.value)
+        if f.key == STEPS { out.steps = std.json.decode<Vec<Step>>(text) ?? [] }
+        else { out.fields.push(Pair { name: f.key.clone(), value: text }) }
+    }
+    out
+}
+
+pub fn ErrorRecord.field(e: ErrorRecord, name: str) -> Option<str> {
+    for f in e.fields { if f.name == name { return .Some(f.value.clone()) } }
+    .None
+}

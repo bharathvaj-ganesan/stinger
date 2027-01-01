@@ -1,0 +1,110 @@
+namespace stinger.log
+
+@derive(http.Api, stinger.http.Declared)
+service Shop {
+    @http.get(path: "/buy/{id}") @stinger.http.public
+    fn buy(id: u64) -> str fails { http.Answered }
+    @http.get(path: "/nested") @stinger.http.public
+    fn nested() -> str
+}
+
+layer Shop.Live: Shop needs { Trail, stinger.http.Current, std.Log } {
+    fn buy(id: u64) -> str fails { http.Answered } {
+        Trail.add("cart", "loaded with token=hunter2", [.Uint("id", id), .Str("password", "hunter2")])
+        if id == 1 { return "bought" }
+        Trail.add("pay", "declined", [])
+        stinger.http.Current.explain("card was declined")
+        fail stinger.http.problem(502, "payment_failed", "")
+    }
+    fn nested() -> str {
+        Trail.add("outer", "before", [])
+        // A request answered inside another has its own trail, and the outer one goes on after it.
+        provide { Alone, Traced } { let _ = http.call(.Get, "/") }
+        std.Log.error("outer failed")
+        "${Trail.steps().len()}"
+    }
+}
+
+layer Alone: http.App needs { Trail } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(mut _req: http.Request) -> http.Response {
+        assert Trail.steps().is_empty()
+        Trail.add("inner", "step", [])
+        http.Response.ok("")
+    }
+}
+
+fn rules() -> Vec<stinger.http.Rule> { stinger.http.rules("", Shop.Http.contract(), Shop.access()) }
+
+test "an error carries the steps of its request, and can be kept" {
+    let errors = log.Ring.Buffer.with_min_level(8, .Error)
+    defer errors.close()
+    let lines = log.Ring.Buffer.new(8)
+    defer lines.close()
+    provide {
+        stinger.http.ErrorPages.None, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, log.Ring(lines), log.Ring(errors), Trail.Live, WithSteps, Redact,
+        stinger.http.Current.Live, stinger.http.Auth.Nobody, Shop.Live, Shop.Http.App, stinger.http.Stack(rules(), .{}), Traced,
+    } {
+        assert http.call(.Get, "/buy/1").status == 200
+        assert http.call(.Get, "/buy/2", "X-Request-Id: r2").status == 502
+        // Nothing stays for the next request, here or in the log.
+        assert Trail.steps().is_empty()
+        assert http.call(.Get, "/buy/3", "X-Request-Id: r3").status == 502
+        // Outside a request there is nothing to add a step to.
+        Trail.add("late", "dropped", [])
+        std.Log.error("no request")
+    }
+    let kept: Vec<ErrorRecord> = []
+    for r in errors.drain() { if ErrorRecord.from(r) is .Some(e) { kept.push(e) } }
+    assert kept.len() == 3
+    for i in 0..2u64 {
+        let e = kept[i]
+        assert e.target == "stinger.http"
+        assert e.message == "request"
+        assert e.field("request_id") == .Some("r${i + 2}")
+        assert e.field("cause") == .Some("card was declined")
+        assert e.field("status") == .Some("502")
+        assert e.field("steps") is .None
+        assert e.steps == [
+            Step { at: 0, source: "cart", message: "loaded with token=[REDACTED]", data: [Pair { name: "id", value: "${i + 2}" }, Pair { name: "password", value: REDACTED }] },
+            Step { at: 0, source: "pay", message: "declined" },
+        ]
+        assert std.json.decode<ErrorRecord>(std.json.encode(e))? == e
+    }
+    assert kept[2].message == "no request"
+    assert kept[2].steps.is_empty()
+    // Only errors carry steps, and only errors become records.
+    let ok = lines.snapshot()[0]
+    assert !"$ok".contains("cart")
+    assert ErrorRecord.from(ok) is .None
+}
+
+test "a request inside a request has a trail of its own" {
+    provide {
+        stinger.http.ErrorPages.None, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trail.Live,
+        stinger.http.Current.Live, stinger.http.Auth.Nobody, Shop.Live, Shop.Http.App, stinger.http.Stack(rules(), .{}), Traced,
+    } {
+        let res = http.call(.Get, "/nested")
+        assert match res.body { .Text(t) => t == "1", _ => false }
+    }
+}
+
+/// Adds more than a trail keeps.
+layer Busy: http.App needs { Trail } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(mut _req: http.Request) -> http.Response {
+        let many: Vec<std.log.Field> = []
+        for _ in 0..MAX_DATA + 5 { many.push(.Bool("x", true)) }
+        for i in 0..MAX_STEPS + 3 { Trail.add("loop", if i == MAX_STEPS + 2 { "é".repeat(MAX_TEXT) } else { "$i" }, many) }
+        let steps = Trail.steps()
+        assert steps.len() == MAX_STEPS
+        assert steps[0].message == "3"
+        assert steps[0].data.len() == MAX_DATA
+        assert steps[MAX_STEPS - 1].message == "${"é".repeat(MAX_TEXT / 2)}…"
+        http.Response.ok("")
+    }
+}
+
+test "a trail is bounded" {
+    provide { std.sys.Clock.Fixed, Trail.Live, Busy, Traced } { assert http.call(.Get, "/").status == 200 }
+}

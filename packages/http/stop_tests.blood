@@ -1,0 +1,118 @@
+/// Stopping, on a real socket.
+namespace stinger.http
+
+/// Instead of ending the test, remembers that the process would have ended.
+shareable service Exits { fn add(code: u8); fn all() -> u64 }
+layer Exits.Live: Exits {
+    let sum: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn add(code: u8) { let _ = sum.fetch_add(code.to_u64(), .AcqRel) }
+    fn all() -> u64 { sum.load(.Acquire) }
+}
+layer Process.Recorded: std.sys.Process needs { std.sys.Process, Exits } { fn exit(code: u8) { Exits.add(code) } .. }
+
+/// The server answers new connections after the first signal, and the second ends it.
+fn ask_while_it_lingers(base: str, server: http.ServerHandle) -> Vec<str> needs { Exits, http.Client, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    let seen: Vec<str> = [get("$base/fast", "a")]
+    std.sys.Signals.Test.inject(.Term)
+    for i in 0..5 { seen.push(get("$base/fast", "b$i")); std.tasks.sleep(std.time.millis(20)) ?? () }
+    seen.push(if server.is_stopping() { "drains" } else { "lingers" })
+    std.sys.Signals.Test.inject(.Term)
+    while Exits.all() == 0 { std.tasks.sleep(std.time.millis(5)) ?? () }
+    seen
+}
+
+/// A handler holds the drain up, and the second signal does not wait for it.
+fn end_a_drain(base: str, server: http.ServerHandle) -> Vec<str> needs { Gate, Exits, http.Client, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    let seen: Vec<str> = []
+    scope {
+        let held = fork { get("$base/slow", "a") }
+        until_waiting(1)
+        std.sys.Signals.Test.inject(.Term)
+        while !server.is_stopping() { std.tasks.sleep(std.time.millis(5)) ?? () }
+        seen.push("${Exits.all()}")
+        std.sys.Signals.Test.inject(.Term)
+        while Exits.all() == 0 { std.tasks.sleep(std.time.millis(5)) ?? () }
+        seen.push("${Gate.waiting()} waits")
+        Gate.open()
+        seen.push(held.join_ok())
+    }
+    seen
+}
+
+/// Stops by itself once the time is over.
+fn stop_once(base: str, _server: http.ServerHandle) -> Vec<str> needs { http.Client, std.sys.Signals.TestControl } {
+    let first = get("$base/fast", "a")
+    std.sys.Signals.Test.inject(.Term)
+    [first]
+}
+
+fn stopped(move server: http.BoundServer, signals: std.sys.SignalWatcher, router: http.Router, options: ServeOptions) -> str
+    needs { http.App, Guarded, Sockets, Streams, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+    try { run(move server, router, signals, options)?; "stopped" } catch { BadRoutes { reason } => reason, std.sys.IoError { kind, .. } => "$kind" }
+}
+
+@timeout(ms: 30000)
+test "after a signal the server answers on for a while, and a second one ends it at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        ErrorPages.None, std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, Exits.Live, Process.Recorded,
+        http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
+        Gate.Live, Current.Live, Auth.Nobody, Live.App, Live.Http.App, Stack(rules("", Live.Http.contract(), Live.access()), .{}),
+    } {
+        let router = compile_routes()?
+        let signals = std.sys.Signals.open([.Term])?
+        defer signals.close() ?? ()
+        // Far longer than the test may take, so only the second signal can end it.
+        let long = ServeOptions { workers: 2, linger_ms: 600_000 }
+        let (server, handle) = bind(0, router, long)?
+        defer handle.release()
+        scope {
+            let client = fork { ask_while_it_lingers("http://127.0.0.1:${handle.port()}", handle) }
+            assert stopped(move server, signals, router, long) == "stopped"
+            assert client.join_ok() == ["fast a", "fast b0", "fast b1", "fast b2", "fast b3", "fast b4", "lingers"]
+        }
+        assert Exits.all() == 130
+    } }
+}
+
+@timeout(ms: 30000)
+test "a second signal does not wait for a handler" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        ErrorPages.None, std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, Exits.Live, Process.Recorded,
+        http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
+        Gate.Live, Current.Live, Auth.Nobody, Live.App, Live.Http.App, Stack(rules("", Live.Http.contract(), Live.access()), .{}),
+    } {
+        let router = compile_routes()?
+        let signals = std.sys.Signals.open([.Term])?
+        defer signals.close() ?? ()
+        let options = ServeOptions { workers: 2 }
+        let (server, handle) = bind(0, router, options)?
+        defer handle.release()
+        scope {
+            let client = fork { end_a_drain("http://127.0.0.1:${handle.port()}", handle) }
+            assert stopped(move server, signals, router, options) == "stopped"
+            assert client.join_ok() == ["0", "1 waits", "slow a"]
+        }
+    } }
+}
+
+@timeout(ms: 30000)
+test "the server drains by itself when the while is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        ErrorPages.None, std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, Exits.Live, Process.Recorded,
+        http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
+        Gate.Live, Current.Live, Auth.Nobody, Live.App, Live.Http.App, Stack(rules("", Live.Http.contract(), Live.access()), .{}),
+    } {
+        let router = compile_routes()?
+        let signals = std.sys.Signals.open([.Term])?
+        defer signals.close() ?? ()
+        let options = ServeOptions { workers: 2, linger_ms: 300 }
+        let (server, handle) = bind(0, router, options)?
+        defer handle.release()
+        scope {
+            let client = fork { stop_once("http://127.0.0.1:${handle.port()}", handle) }
+            assert stopped(move server, signals, router, options) == "stopped"
+            assert client.join_ok() == ["fast a"]
+        }
+        assert Exits.all() == 0
+    } }
+}

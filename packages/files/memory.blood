@@ -1,0 +1,95 @@
+/// Objects in memory, for tests and for trying an app out.
+namespace stinger.files
+
+priv struct Stored { object: Object, bytes: Vec<u8> }
+
+priv struct Shelf { objects: Map<str, Stored>, uploads: Map<str, Vec<u8>> }
+
+/// Everything is gone when the layer closes.
+pub layer Files.Memory: Files needs { std.sys.Clock, std.sys.Random } {
+    let shelf: std.sync.Mutex<Shelf> = std.sync.Mutex.new(Shelf { objects: Map.new<str, Stored>(), uploads: Map.new<str, Vec<u8>>() })
+    defer close_shelf(move shelf)
+
+    fn head(key: Key) -> Option<Object> fails { Fault } {
+        shelf.with { mut s => match s.objects.get_view(key.text) { .Some(f) => .Some(f.object.clone()), .None => .None } }
+    }
+
+    fn read(object: Object, at: u64, most: u64, mut out: std.bytes.Bytes) fails { Fault } {
+        let same = shelf.with { mut s =>
+            match s.objects.get_view(object.key.text) {
+                .Some(f) if f.object.version == object.version => {
+                    let start = std.num.min(at, f.bytes.len())
+                    out.push_bytes(f.bytes.view_of()[start..start + std.num.min(most, f.bytes.len() - start)])
+                    true
+                },
+                _ => false,
+            }
+        }
+        if !same { fail .Changed }
+    }
+
+    fn begin(key: Key, content_type: str) -> Upload fails { Fault } {
+        let id = new_id()?
+        shelf.with { mut s => s.uploads.insert(id.clone(), []) }
+        Upload { id, key: key.clone(), content_type: media_type(content_type), size: 0 }
+    }
+
+    fn append(mut upload: Upload, bytes: [u8]) fails { Fault } {
+        shelf.with { mut s =>
+            let all = s.uploads.remove(upload.id) ?? []
+            all.push_bytes(bytes)
+            s.uploads.insert(upload.id.clone(), all)
+        }
+        upload.size += bytes.len()
+    }
+
+    fn finish(move upload: Upload) -> Object fails { Fault } {
+        let Upload { id, key, content_type, size } = move upload
+        let object = Object { key, size, content_type, modified: std.sys.Clock.wall(), version: id }
+        shelf.with { mut s =>
+            let bytes = s.uploads.remove(object.version) ?? []
+            s.objects.insert(object.key.text.clone(), Stored { object: object.clone(), bytes })
+        }
+        object
+    }
+
+    fn abort(move upload: Upload) {
+        let Upload { id, .. } = move upload
+        shelf.with { mut s => let _ = s.uploads.remove(id) }
+    }
+
+    fn rename(r#from: Key, to: Key) fails { Fault } {
+        let found = shelf.with { mut s =>
+            match s.objects.remove(r#from.text) {
+                .Some(f) => { s.objects.insert(to.text.clone(), Stored { object: Object { key: to.clone(), ..f.object }, bytes: f.bytes }); true },
+                .None => false,
+            }
+        }
+        if !found { fail .Missing }
+    }
+
+    fn delete(keys: [Key]) fails { Fault } {
+        shelf.with { mut s => for key in keys { let _ = s.objects.remove(key.text) } }
+    }
+
+    fn list(query: Query) -> Page fails { Fault } {
+        shelf.with { mut s =>
+            let keys = s.objects.keys()
+            keys.sort()
+            let filler = new_filler(query.limit)
+            for key in keys {
+                if !key.starts_with(query.prefix) { continue }
+                let slash: Option<u64> = if query.by_folder { try std.text.find(key[query.prefix.len()..], "/") } else { .None }
+                let entry = if slash is .Some(at) { key[..query.prefix.len() + at + 1].clone() } else { key.clone() }
+                // Keys of one folder follow each other, so the folder is seen again right away.
+                if entry <= query.cursor || entry == filler.last { continue }
+                if !take_entry(mut filler, entry) { break }
+                if slash.is_some() { filler.page.folders.push(entry) }
+                else if s.objects.get_view(key) is .Some(f) { filler.page.objects.push(f.object.clone()) }
+            }
+            filler.page
+        }
+    }
+}
+
+priv fn close_shelf(move shelf: std.sync.Mutex<Shelf>) { let _ = std.sync.Mutex.into_inner(move shelf) }

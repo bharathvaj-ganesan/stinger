@@ -1,0 +1,221 @@
+/// The way of a warning or an error from the log to the database. A request only puts a copy into a
+/// queue of fixed size. One task writes the queue to the database, so neither a slow database nor one
+/// that is away holds a request up.
+namespace stinger.admin
+
+/// Records that wait to be written.
+pub shareable service Inbox {
+    /// Records since the start that were not stored, because the queue was full or the database refused them.
+    fn dropped() -> u64
+
+    priv fn push(move r: std.log.Record)
+    priv fn drop_one()
+    priv fn take(most: u64) -> Vec<Queued>
+    priv fn give_back(move batch: Vec<Queued>)
+    priv fn len() -> u64
+    /// Waits for the end of the program, for at most `ns`, and says whether it came.
+    priv fn ended(ns: u64) -> bool
+    priv fn end()
+    /// Whether the task that runs now is the one that writes.
+    priv fn is_writer() -> bool
+    priv fn set_writer()
+}
+
+/// `id` rises with the time of the record, and is unique between processes.
+priv struct Queued { id: str, record: std.log.Record }
+
+priv struct Waiting { records: std.VecDeque<Queued>, bytes: u64, sequence: u64, dropped: u64 }
+
+/// Holds at most `max_records`, and no more than 1 KB for each on average. What comes when it is full
+/// is counted and dropped.
+pub layer Inbox.Live(max_records: u64): Inbox needs { std.sys.Random } fails { std.os.Errno } {
+    let process: str = process_mark()?
+    let waiting: std.sync.Mutex<Waiting> = std.sync.Mutex.new(Waiting { records: std.VecDeque.new<Queued>(), bytes: 0, sequence: 0, dropped: 0 })
+    defer close_waiting(move waiting)
+    let over: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move over)
+    let writer: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn dropped() -> u64 { waiting.with { mut w => w.dropped } }
+    fn push(move r: std.log.Record) {
+        let size = size_of(r)
+        let at = std.num.max(0, r.ts_ns / 1_000_000).to_u64()
+        waiting.with { mut w =>
+            if w.records.len() >= max_records || w.bytes + size > max_records * 1024 {
+                w.dropped += 1
+            } else {
+                w.sequence += 1
+                w.bytes += size
+                w.records.push_back(Queued { id: "${std.text.fmt_hex_u64(at, 12)}${std.text.fmt_hex_u64(w.sequence, 10)}$process", record: r.clone() })
+            }
+        }
+    }
+    fn drop_one() { waiting.with { mut w => w.dropped += 1 } }
+    fn take(most: u64) -> Vec<Queued> {
+        waiting.with { mut w =>
+            let out: Vec<Queued> = []
+            while out.len() < most && w.records.pop_front() is .Some(q) {
+                w.bytes -= size_of(q.record)
+                out.push(move q)
+            }
+            out
+        }
+    }
+    fn give_back(move batch: Vec<Queued>) {
+        waiting.with { mut w =>
+            for i in 0..batch.len() {
+                let q = batch[batch.len() - 1 - i].clone()
+                let size = size_of(q.record)
+                // New ones may have taken the room.
+                if w.records.len() >= max_records || w.bytes + size > max_records * 1024 { w.dropped += 1; continue }
+                w.bytes += size
+                w.records.push_front(move q)
+            }
+        }
+    }
+    fn len() -> u64 { waiting.with { mut w => w.records.len() } }
+    fn ended(ns: u64) -> bool { over.wait_timeout(ns) }
+    fn end() { over.notify_all() }
+    fn is_writer() -> bool { writer.load(.Acquire) == std.tasks.job_id() }
+    fn set_writer() { writer.store(std.tasks.job_id(), .Release) }
+}
+
+priv fn process_mark() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(8)?
+    std.text.fmt_hex_u64(std.bytes.load_u64_le(bytes, 0) & 0xffff_ffff, 8)
+}
+
+priv fn close_waiting(move w: std.sync.Mutex<Waiting>) { let _ = std.sync.Mutex.into_inner(move w) }
+
+/// What a record takes, roughly.
+priv fn size_of(r: std.log.Record) -> u64 {
+    let n = 200 + r.msg.len()
+    for f in r.fields { n += 50 + f.key.len() + (match f.value { .Str(s) => s.len(), _ => 0 }) }
+    n
+}
+
+/// The longest message and field that are kept, in bytes.
+priv const MAX_TEXT: u64 = 1000
+priv const MAX_FIELDS: u64 = 30
+/// Steps are JSON, which cannot be cut. Larger ones are left out.
+priv const MAX_STEPS: u64 = 32_768
+
+/// Puts a copy of every warning and error into the [[Inbox]], and passes everything on. Put it where a
+/// layer that writes would be, before `stinger.log.WithSteps` and `stinger.log.Redact`.
+pub layer Capture: std.Log needs { std.Log, Inbox, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool { level is .Warn | .Error || std.Log.enabled(level, target) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.Log.emit(level, target, ctx, msg, fields)
+        // What the writer logs, such as a slow query of its own, would otherwise have to be written again.
+        if level is .Warn | .Error && target != TARGET && !Inbox.is_writer() {
+            Inbox.push(std.log.Record {
+                kind: .Event, level, target: shorten(target, 100), ts_ns: std.sys.Clock.wall().ns, ctx: .None, parent_id: .None,
+                msg: shorten(msg, MAX_TEXT), fields: short_fields(fields), status: .Unset,
+            })
+        }
+    }
+    ..
+}
+
+priv const TARGET: str = "stinger.admin"
+
+priv fn short_fields(fields: [std.log.Field]) -> Vec<std.log.OwnedField> {
+    let out: Vec<std.log.OwnedField> = []
+    for i in 0..fields.len() {
+        let f = std.log.OwnedField.from_field(fields[i])
+        let is_steps = f.key == stinger.log.STEPS
+        // Steps come last, so they count beyond the limit.
+        if !is_steps && out.len() >= MAX_FIELDS { continue }
+        if f.value is .Str(text) {
+            if is_steps && text.len() > MAX_STEPS { continue }
+            if !is_steps { f.value = .Str(shorten(text, MAX_TEXT)) }
+        }
+        f.key = shorten(f.key, 100)
+        out.push(f)
+    }
+    out
+}
+
+/// Cuts between characters.
+priv fn shorten(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let bytes: [u8] = text
+    let end = most
+    while end > 0 && bytes[end] & 0xc0 == 0x80 { end -= 1 }
+    "${text[0..end]}…"
+}
+
+/// Runs `body`, which is the app, and meanwhile writes what [[Capture]] finds to the database. When
+/// `body` is done, what is left is written before this returns. It starts a thread, so put it around
+/// [[stinger.http.serve]] and not inside. SIGINT and SIGTERM are left to the server meanwhile.
+///
+///     stinger.admin.capturing(.{}) { stinger.http.serve(8080, .{})? }?
+///
+/// Blood 0.0.29 wants the call in a function of its own, which takes its services with `needs`.
+@inline
+pub fn capturing<R>(keep: Keep, body: || -> R from { body } fails E) -> R
+    needs { Inbox, sql.Db, std.Log, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    // On Linux a signal ends the process if any thread is older than the watcher, whatever the server
+    // does with its own. So this one is there before the writer.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    scope {
+        let writer = fork { write_until_the_end(keep) }
+        defer writer.join_ok()
+        defer Inbox.end()
+        body()?
+    }
+}
+
+priv fn write_until_the_end(keep: Keep) needs { Inbox, sql.Db, std.Log, std.sys.Clock } {
+    Inbox.set_writer()
+    // For programs that end before they have written a thousand records.
+    if (try cleanup(keep)) is .Err(e) {
+        let cause = "$e"
+        std.Log.log(.Warn, TARGET, "old records were not deleted", [.Str("cause", cause)])
+    }
+    let pause = PAUSE_NS
+    let told = Inbox.dropped()
+    while !Inbox.ended(pause) {
+        // A database that is away is asked less and less often.
+        pause = if flush(keep) { PAUSE_NS } else { std.num.min(pause * 2, MAX_PAUSE_NS) }
+        let dropped = Inbox.dropped()
+        if dropped > told { std.Log.log(.Warn, TARGET, "records were dropped", [.Uint("count", dropped - told)]) }
+        told = dropped
+    }
+    if !flush(keep) {
+        let lost = Inbox.len()
+        let _ = Inbox.take(lost)
+        std.Log.log(.Error, TARGET, "the last errors could not be stored", [.Uint("count", lost)])
+    }
+}
+
+priv const PAUSE_NS: u64 = 250_000_000
+priv const MAX_PAUSE_NS: u64 = 30_000_000_000
+priv const BATCH: u64 = 200
+
+/// Writes what waits, and says whether the database took it. If it did not answer, the records wait
+/// for the next time. [[capturing]] does this by itself.
+pub fn flush(keep: Keep = Keep {}) -> bool needs { Inbox, sql.Db, std.Log, std.sys.Clock } {
+    // Not more than now waits, so that this ends while others go on.
+    let left = Inbox.len()
+    while left > 0 {
+        let batch = Inbox.take(std.num.min(left, BATCH))
+        if batch.is_empty() { break }
+        left -= batch.len()
+        match try write_batch(batch, keep) {
+            .Ok(_) => {},
+            .Err(.Connection | .Busy | .Timeout | .Transaction) => {
+                Inbox.give_back(move batch)
+                std.Log.log(.Warn, TARGET, "errors wait, because the database does not answer", [.Uint("count", Inbox.len())])
+                return false
+            },
+            // One of them is the cause, and it must not hold up the rest forever.
+            .Err(_) => for q in batch {
+                // One that is there already was written by a transaction whose answer got lost.
+                match try write_batch([q.clone()], keep) { .Ok(_) | .Err(.UniqueViolation) => {}, .Err(_) => Inbox.drop_one() }
+            },
+        }
+    }
+    true
+}

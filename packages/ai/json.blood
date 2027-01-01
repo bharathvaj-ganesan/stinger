@@ -1,0 +1,29 @@
+/// Small helpers to write a provider's JSON and to read it without trusting it.
+namespace stinger.ai
+
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn yes() -> std.json.Value { .Bool { value: true } }
+
+priv fn object_of(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for (key, value) in move fields { keys.push(key); values.push(value) }
+    .Object { keys, values }
+}
+
+priv fn list_of(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+
+/// The object in `raw`, or an empty one when a model wrote something else.
+priv fn arguments_of(raw: str) -> std.json.Value {
+    if (try std.json.Value.parse(raw)) is .Ok(value) && value.is_object() { value } else { object_of([]) }
+}
+
+priv fn str_at(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(v) && v.as_str_view() is .Some(s) { s.to_owned() } else { "" }
+}
+
+/// A count, or 0 when there is none.
+priv fn count_at(value: std.json.Value, key: str) -> u64 {
+    if value.get_view(key) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+}

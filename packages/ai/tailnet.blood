@@ -1,0 +1,105 @@
+/// Finds a tiny-ai-gateway on the machine's own tailnet, so that an app there needs no settings.
+/// Adapted from Groot's `packages/ai` by Ashik Nesin (MIT).
+namespace stinger.ai
+
+priv const TAILSCALE: [str; 4] = [
+    "tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+]
+
+pub struct TailnetGateway { pub account: Account, pub keyless: bool }
+
+/// The tiny-ai-gateway on this tailnet, one that needs no key first. Its machines are named by the
+/// Tailscale CLI. Where there is none, as in a container, the MagicDNS name `tiny-ai-gateway` is
+/// tried. Only names of this tailnet at Tailscale addresses are trusted, so the DNS of another
+/// network cannot take the app's prompts.
+///
+/// It needs an `http.Client` that allows plain HTTP and private addresses, and the same for the
+/// account's requests later. Call it once, when the app starts.
+pub fn find_tailnet_gateway(app_name: str) -> Option<TailnetGateway> needs { std.sys.Process, http.HostLookup, http.Client, std.sys.Clock, std.sys.Random } {
+    let hosts = gateway_peers(tailscale_status())
+    if hosts.len() == 0 { hosts.push("tiny-ai-gateway") }
+    let best: Option<TailnetGateway> = .None
+    for host in hosts {
+        if !is_on_tailnet(host) { continue }
+        // No certificate can name a bare host, so only a full name is tried over HTTPS.
+        let found: Option<TailnetGateway> = if host.contains(".") { probe("https://$host", app_name) } else { .None }
+        if found is .None { found = probe("http://$host", app_name) }
+        if found is .Some(gateway) {
+            if gateway.keyless { return found }
+            if best is .None { best = found }
+        }
+    }
+    best
+}
+
+/// `gateway_account`, and where the environment names no gateway at all, one on the tailnet that
+/// wants no key.
+pub fn gateway_account_or_tailnet(env: GatewayEnv) -> Option<Account> needs { std.sys.Process, http.HostLookup, http.Client, std.sys.Clock, std.sys.Random } {
+    let named = env.tiny_aigw_base_url != "" || env.cloudflare_account_id != "" || env.cloudflare_gateway_id != "" || env.cloudflare_api_key is .Some(_)
+    if named { return gateway_account(env) }
+    let found = find_tailnet_gateway(env.app_name)?
+    if found.keyless { .Some(found.account) } else { .None }
+}
+
+priv fn tailscale_status() -> str needs { std.sys.Process } {
+    for binary in TAILSCALE {
+        let command = std.sys.Command { args: ["status", "--json"], timeout_ns: 1_500_000_000, ..std.sys.command(binary) }
+        // Not installed there, or stopped.
+        if (try std.sys.Process.run_status(command)) is .Ok(out) && out.status is .Code { code: 0 } && out.stdout != "" { return out.stdout }
+    }
+    ""
+}
+
+/// The full names of the online gateways of this tailnet, the plainest first. A machine shared in
+/// from another tailnet has another suffix.
+priv fn gateway_peers(status: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let value = std.json.Value.parse(status) catch { std.json.Bad { .. } => return out }
+    let suffix = str_at(value, "MagicDNSSuffix")
+    if suffix == "" { return out }
+    if inside(value, "Peer") is .Object { values, .. } {
+        for i in 0..values.len() {
+            let peer = values.get(i)
+            let online = if peer.get_view("Online") is .Some(v) { v.as_bool() ?? false } else { false }
+            let name = std.text.trim_matches(str_at(peer, "DNSName"), ".")
+            if online && name.ends_with(".$suffix") && is_gateway_label(name[0..name.len() - suffix.len() - 1].clone()) { out.push(name) }
+        }
+    }
+    out.sort_by { (a: str, b: str) -> Ordering => if a.len() == b.len() { a.cmp(b) } else { a.len().cmp(b.len()) } }
+    out
+}
+
+/// Tailscale adds `-1` and so on when a machine of the same name joined before.
+priv fn is_gateway_label(label: str) -> bool {
+    if label == "tiny-ai-gateway" { return true }
+    if !label.starts_with("tiny-ai-gateway-") || label.len() == 16 { return false }
+    for i in 16..label.len() { if label.byte(i) < '0' || label.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn is_on_tailnet(host: str) -> bool needs { http.HostLookup } {
+    let addresses = http.HostLookup.resolve(host) ?? []
+    for address in addresses { if !is_tailscale_address(address) { return false } }
+    addresses.len() > 0
+}
+
+/// 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+priv fn is_tailscale_address(address: str) -> bool {
+    match try std.sys.IpAddr.parse(address) {
+        .Ok(.V4(ip)) => ip.bits() >> 22 == 0x6440_0000u32 >> 22,
+        .Ok(.V6(ip)) => {
+            let o = ip.octets()
+            o[0] == 0xfd && o[1] == 0x7a && o[2] == 0x11 && o[3] == 0x5c && o[4] == 0xa1 && o[5] == 0xe0
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn probe(base_url: str, app_name: str) -> Option<TailnetGateway> needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let account = Account { kind: .TinyAiGateway, id: "tiny-ai-gateway", base_url: base_url.clone(), settings: Settings { app_name: app_name.clone() } }
+    let limits = Limits { timeout_ms: 2_000, attempts: 1 }
+    let health = fetch(account, .OpenaiChat, http.ClientRequest.get("$base_url/health"), limits, "") catch { Failure { .. } => return .None }
+    if str_at(health, "status") != "ok" { return .None }
+    let keyless = (try fetch(account, .OpenaiChat, http.ClientRequest.get("$base_url/v1/models"), limits, "")) is .Ok(_)
+    .Some(TailnetGateway { account, keyless })
+}
