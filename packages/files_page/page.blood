@@ -1,0 +1,418 @@
+/// The file browser: its state, its messages and what they change. `draw.blood` draws it.
+/// What it offers follows the storage page of Groot by Ashik Nesin (MIT).
+namespace stinger.files_page
+
+/// Everything the page shows. All of it is sent to the browser.
+@derive(std.Json)
+pub struct FilesPage {
+    /// Where `stinger.files.Api` is mounted.
+    priv api: str,
+    /// The address of this page.
+    priv home: str,
+    /// The folder that is open: "" for the top, else `docs/2026/`.
+    priv folder: str,
+    priv list: stinger.ui.Loaded<stinger.files.Listing>,
+    /// The next rows are on their way.
+    priv more: bool = false,
+    /// Paths of the files that are selected, all of them on screen.
+    priv chosen: Vec<str> = [],
+    priv ask: Ask = .Nothing,
+    /// What is typed into the dialog that is open, and what is wrong with it.
+    priv name: str = "",
+    priv name_error: str = "",
+    /// The dialog's work is under way.
+    priv doing: bool = false,
+    priv uploads: Vec<Upload> = [],
+    /// Uploads that ended well since the last time there was nothing to do.
+    priv uploaded: u64 = 0,
+}
+
+/// What the open dialog is about.
+@derive(std.Json, Eq)
+pub enum Ask {
+    Nothing,
+    Folder,
+    Rename { path: str },
+    Delete { paths: Vec<str> },
+    DeleteFolder { path: str },
+    Look { path: str },
+}
+
+/// A file on its way to the server.
+@derive(std.Json, Eq)
+pub struct Upload {
+    priv file: Picked,
+    /// Where it goes.
+    priv folder: str,
+    priv state: Progress,
+}
+
+@derive(std.Json, Eq)
+pub enum Progress {
+    /// A file of this name is there, and would be lost.
+    Exists,
+    Waiting,
+    Sending { sent: u64 },
+    /// `again` when another try may work.
+    Failed { why: str, again: bool },
+}
+
+@derive(std.Json)
+pub enum FilesPage.Msg {
+    Open { folder: str },
+    Reload,
+    Listed { folder: str, reply: stinger.page.Reply<stinger.files.Listing> },
+    More,
+    Added { folder: str, reply: stinger.page.Reply<stinger.files.Listing> },
+
+    Choose { path: str },
+    ChooseAll,
+    ChooseNone,
+
+    Ask { about: Ask },
+    Close,
+    Name { text: str },
+    Confirm,
+    FolderMade { reply: stinger.page.Reply<stinger.files.FolderInfo> },
+    Renamed { path: str, reply: stinger.page.Reply<stinger.files.FileInfo> },
+    Deleted { paths: Vec<str>, reply: stinger.page.Reply<stinger.page.Done> },
+    FolderDeleted { path: str, reply: stinger.page.Reply<stinger.files.Deleted> },
+
+    Picked { files: Vec<Picked> },
+    /// Sends a file after all: one that replaces another, or one that failed.
+    Send { id: u64 },
+    /// Stops an upload, or takes it off the list.
+    Drop { id: u64 },
+    Sent { id: u64, bytes: u64 },
+    Uploaded { id: u64, reply: stinger.page.Reply<stinger.files.Uploaded> },
+}
+
+/// Rows that are asked for at a time.
+pub const PAGE: u64 = 200
+/// Uploads at the same time. The server keeps each in memory until it is complete.
+priv const AT_ONCE: u64 = 2
+/// The server deletes no more at once.
+priv const DELETE_AT_ONCE: u64 = 1000
+
+pub fn FilesPage.on(mut s: FilesPage, move msg: FilesPage.Msg, mut cmds: stinger.page.Commands<FilesPage.Msg>) {
+    match move msg {
+        .Open { folder } => {
+            s.folder = folder
+            s.chosen = []
+            s.more = false
+            s.list = .Loading
+            cmds.address(s.address_of(s.folder))
+            ask_list(s, mut cmds)
+        },
+        .Reload => { s.list.ask(); ask_list(s, mut cmds) },
+        .Listed { folder, reply } => {
+            if folder != s.folder { return }
+            s.more = false
+            s.list.take(reply.result())
+            s.keep_chosen()
+        },
+        .More => {
+            let .Ready { value, .. } = s.list else { return }
+            let .Some(cursor) = value.cursor.clone() else { return }
+            if s.more { return }
+            s.more = true
+            let folder = s.folder.clone()
+            cmds.call(list_request(s, .Some(cursor)), { move reply => FilesPage.Msg.Added { folder: folder.clone(), reply } })
+        },
+        .Added { folder, reply } => {
+            if folder != s.folder || !s.more { return }
+            s.more = false
+            match reply.result() {
+                .Ok(next) => s.list.change({ mut all => join(mut all, next) }),
+                .Err(p) => failed(mut cmds, "The rest could not be loaded", p),
+            }
+        },
+
+        .Choose { path } => if s.chosen.contains(path) { s.chosen.retain({ c => c != path }) } else { s.chosen.push(path) },
+        .ChooseAll => s.chosen = [f.path.clone() for f in files_of(s)],
+        .ChooseNone => s.chosen = [],
+
+        .Ask { about } => {
+            s.name = if about is .Rename { path } { name_in(path) } else { "" }
+            s.name_error = ""
+            s.doing = false
+            s.ask = about
+        },
+        .Close => s.ask = .Nothing,
+        .Name { text } => { s.name = text; s.name_error = "" },
+        .Confirm => confirm(mut s, mut cmds),
+        .FolderMade { reply } => {
+            s.doing = false
+            match reply.result() {
+                .Ok(folder) => {
+                    s.ask = .Nothing
+                    if parent_of(folder.path) == s.folder { s.list.change({ mut l => put_folder(mut l, folder) }) }
+                },
+                .Err(p) => s.name_error = words_of(p, "path"),
+            }
+        },
+        .Renamed { path, reply } => {
+            s.doing = false
+            match reply.result() {
+                .Ok(file) => {
+                    s.ask = .Nothing
+                    s.list.change({ mut l => l.files.retain({ f => f.path != path }); put_file(mut l, file) })
+                    s.keep_chosen()
+                },
+                .Err(p) => {
+                    s.name_error = words_of(p, "to")
+                    if p.status == 404 { s.forget([path.clone()]); s.name_error = "the file is not there any more" }
+                },
+            }
+        },
+        .Deleted { paths, reply } => {
+            s.doing = false
+            s.ask = .Nothing
+            match reply.result() { .Ok(_) => s.forget(paths), .Err(p) => failed(mut cmds, if paths.len() == 1 { "The file is still there" } else { "The files are still there" }, p) }
+        },
+        .FolderDeleted { path, reply } => {
+            s.doing = false
+            s.ask = .Nothing
+            match reply.result() {
+                .Ok(_) => s.list.change({ mut l => l.folders.retain({ f => f.path != path }) }),
+                // Some of it may be gone.
+                .Err(p) => failed(mut cmds, "The folder is still there, perhaps without some of its files", p),
+            }
+        },
+
+        .Picked { files } => {
+            if s.uploads.is_empty() { s.uploaded = 0 }
+            for file in move files {
+                let state = check(s, file)
+                s.uploads.push(Upload { file, folder: s.folder.clone(), state })
+            }
+            start(mut s, mut cmds)
+        },
+        .Send { id } => {
+            for u in mut s.uploads { if u.file.id == id && !(u.state is .Sending { .. }) { u.state = .Waiting } }
+            start(mut s, mut cmds)
+        },
+        .Drop { id } => {
+            cancel(mut cmds, id)
+            s.uploads.retain({ u => u.file.id != id })
+            start(mut s, mut cmds)
+        },
+        .Sent { id, bytes } => for u in mut s.uploads { if u.file.id == id && u.state is .Sending { .. } { u.state = .Sending { sent: bytes } } },
+        .Uploaded { id, reply } => {
+            let .Some(i) = s.uploads.find_index({ u => u.file.id == id }) else { return }
+            let folder = s.uploads[i].folder.clone()
+            let (done, why, again) = outcome(reply.result())
+            if done is .Some(file) {
+                s.uploaded += 1
+                s.uploads.retain({ u => u.file.id != id })
+                cancel(mut cmds, id)
+                if folder == s.folder { s.list.change({ mut l => put_file(mut l, file) }) }
+            } else { s.uploads[i].state = .Failed { why, again } }
+            start(mut s, mut cmds)
+        },
+    }
+}
+
+// ── The list ────────────────────────────────────────────────────────────────────────────────────
+
+fn ask_list(s: FilesPage, mut cmds: stinger.page.Commands<FilesPage.Msg>) {
+    let folder = s.folder.clone()
+    cmds.call(list_request(s, .None), { move reply => FilesPage.Msg.Listed { folder: folder.clone(), reply } })
+}
+
+fn list_request(s: FilesPage, cursor: Option<str>) -> stinger.page.Request<stinger.files.Listing> {
+    stinger.page.Request.to<stinger.files.Listing>("GET", s.api, "/files").with_query("folder", s.folder).with_query_opt("cursor", cursor).with_query("limit", PAGE)
+}
+
+fn files_of(s: FilesPage) -> Vec<stinger.files.FileInfo> { match s.list { .Ready { value, .. } => value.files.clone(), _ => [] } }
+
+fn join(mut all: stinger.files.Listing, next: stinger.files.Listing) {
+    all.cursor = .None
+    for folder in next.folders { put_folder(mut all, folder) }
+    for file in next.files { put_file(mut all, file) }
+    all.cursor = next.cursor.clone()
+}
+
+/// Puts a file where its name belongs, in place of the one that had it.
+fn put_file(mut l: stinger.files.Listing, file: stinger.files.FileInfo) {
+    l.files.retain({ f => f.path != file.path })
+    let at = l.files.find_index({ f => f.path.cmp(file.path) is .Greater })
+    // With more to come, it may belong to what is not loaded yet.
+    if at is .None && l.cursor is .Some { return }
+    l.files.insert(at ?? l.files.len(), file.clone()) ?? ()
+}
+
+fn put_folder(mut l: stinger.files.Listing, folder: stinger.files.FolderInfo) {
+    if l.folders.any({ f => f.path == folder.path }) { return }
+    let at = l.folders.find_index({ f => f.path.cmp(folder.path) is .Greater })
+    l.folders.insert(at ?? l.folders.len(), folder.clone()) ?? ()
+}
+
+/// Takes files off the page that are gone.
+fn FilesPage.forget(mut s: FilesPage, paths: Vec<str>) {
+    s.list.change({ mut l => l.files.retain({ f => !paths.contains(f.path) }) })
+    s.keep_chosen()
+}
+
+/// Only files on screen stay selected, so nobody deletes what they do not see.
+fn FilesPage.keep_chosen(mut s: FilesPage) {
+    let here: Vec<str> = [f.path.clone() for f in files_of(s)]
+    s.chosen.retain({ c => here.contains(c) })
+}
+
+// ── Dialogs ─────────────────────────────────────────────────────────────────────────────────────
+
+fn confirm(mut s: FilesPage, mut cmds: stinger.page.Commands<FilesPage.Msg>) {
+    if s.doing { return }
+    let api = s.api.clone()
+    match s.ask {
+        .Folder => {
+            let path = named(mut s)
+            if path == "" { return }
+            s.doing = true
+            cmds.call(stinger.page.Request.to<stinger.files.FolderInfo>("POST", api, "/folders").with_body(stinger.files.NewFolder { path }), { move reply => FilesPage.Msg.FolderMade { reply } })
+        },
+        .Rename { path } => {
+            let old = path.clone()
+            let to = named(mut s)
+            if to == "" { return }
+            if to == old { s.ask = .Nothing; return }
+            s.doing = true
+            cmds.call(stinger.page.Request.to<stinger.files.FileInfo>("PUT", api, "/files/rename").with_body(stinger.files.Rename { r#from: old.clone(), to }), { move reply => FilesPage.Msg.Renamed { path: old.clone(), reply } })
+        },
+        .Delete { paths } => {
+            let all = paths.clone()
+            s.doing = true
+            let from: u64 = 0
+            while from < all.len() {
+                let some = all.slice(from, std.num.min(from + DELETE_AT_ONCE, all.len()))
+                cmds.call(stinger.page.Request.to<stinger.page.Done>("DELETE", api, "/files").with_body(stinger.files.Paths { paths: some.clone() }), { move reply => FilesPage.Msg.Deleted { paths: some.clone(), reply } })
+                from += DELETE_AT_ONCE
+            }
+        },
+        .DeleteFolder { path } => {
+            let folder = path.clone()
+            s.doing = true
+            cmds.call(stinger.page.Request.to<stinger.files.Deleted>("DELETE", api, "/folders").with_query("path", folder), { move reply => FilesPage.Msg.FolderDeleted { path: folder.clone(), reply } })
+        },
+        .Nothing | .Look { .. } => (),
+    }
+}
+
+/// The path for the name that was typed, or "" and what is wrong with it.
+fn named(mut s: FilesPage) -> str {
+    let name = s.name.trim()
+    s.name_error = name_problem(s.folder, name)
+    let old = if s.ask is .Rename { path } { name_in(path) } else { "" }
+    if s.name_error == "" && name != old && s.holds(name) { s.name_error = "is taken. Choose another name" }
+    if s.name_error == "" { "${s.folder}$name" } else { "" }
+}
+
+/// What is wrong with a name in this folder, or "".
+fn name_problem(folder: str, name: str) -> str {
+    if name == "" { return "must not be empty" }
+    if name.contains("/") { return "must not contain a slash" }
+    match try stinger.files.Key.parse("$folder$name") { .Ok(_) => "", .Err(bad) => bad.reason }
+}
+
+/// Whether something on screen has this name.
+fn FilesPage.holds(s: FilesPage, name: str) -> bool {
+    let .Ready { value, .. } = s.list else { return false }
+    value.files.any({ f => f.name == name }) || value.folders.any({ f => f.name == name })
+}
+
+// ── Uploads ─────────────────────────────────────────────────────────────────────────────────────
+
+/// What becomes of a file that was just picked.
+fn check(s: FilesPage, file: Picked) -> Progress {
+    let wrong = name_problem(s.folder, file.name)
+    if wrong != "" { return .Failed { why: "The name $wrong.", again: false } }
+    // The form around the file counts too.
+    if file.size + 4096 > stinger.files.MAX_UPLOAD_BYTES { return .Failed { why: "The file has ${size_of(file.size)}, and ${size_of(stinger.files.MAX_UPLOAD_BYTES)} is the most.", again: false } }
+    if s.holds(file.name) || s.uploads.any({ u => u.folder == s.folder && u.file.name == file.name }) { .Exists } else { .Waiting }
+}
+
+/// Starts waiting uploads while there is room. One file is one request, so that each has its own
+/// progress, can be cancelled and fails alone.
+fn start(mut s: FilesPage, mut cmds: stinger.page.Commands<FilesPage.Msg>) {
+    let active = s.uploads.filter({ u => u.state is .Sending { .. } }).len()
+    let api = s.api.clone()
+    for u in mut s.uploads {
+        if active >= AT_ONCE { break }
+        if !(u.state is .Waiting) { continue }
+        active += 1
+        u.state = .Sending { sent: 0 }
+        upload(mut cmds, stinger.page.Request.to<stinger.files.Uploaded>("POST", api, "/files/upload"), u.file, u.folder)
+    }
+}
+
+/// The file that is stored now, or why it is not and whether to try again.
+fn outcome(move answer: Result<stinger.files.Uploaded, stinger.http.Problem>) -> (Option<stinger.files.FileInfo>, str, bool) {
+    match move answer {
+        .Ok(up) => {
+            if up.files.len() > 0 { return (.Some(up.files[0].clone()), "", false) }
+            (.None, if up.failed.len() > 0 { up.failed[0].message.clone() } else { "The file could not be stored." }, true)
+        },
+        .Err(p) => match p.status {
+            0 => (.None, "The connection broke off. The server may be busy.", true),
+            413 => (.None, "The file is too large for the server.", false),
+            422 => (.None, "The name ${words_of(p, "file")}.", false),
+            429 | 503 => (.None, "The server is busy. Try again in a moment.", true),
+            _ => (.None, stinger.ui.reason(p), true),
+        },
+    }
+}
+
+/// Whether a visit to another page would break an upload off.
+fn FilesPage.is_uploading(s: FilesPage) -> bool { s.uploads.any({ u => u.state is .Sending { .. } | .Waiting }) }
+
+// ── Words and paths ─────────────────────────────────────────────────────────────────────────────
+
+fn failed(mut cmds: stinger.page.Commands<FilesPage.Msg>, title: str, p: stinger.http.Problem) { cmds.say(.{ title: title.clone(), text: stinger.ui.reason(p), failed: true }) }
+
+/// What a problem says about a field, or in general.
+fn words_of(p: stinger.http.Problem, field: str) -> str {
+    let words = stinger.ui.error_of(p.errors, field)
+    if words != "" { words } else { stinger.ui.reason(p) }
+}
+
+/// The last name of a path, with or without a slash at its end.
+fn name_in(path: str) -> str { let whole = path.trim_matches("/"); whole[slash_in(whole)..].clone() }
+
+/// The folder that a path is in: "" or one that ends with a slash.
+fn parent_of(path: str) -> str { let whole = path.trim_matches("/"); whole[..slash_in(whole)].clone() }
+
+fn slash_in(path: str) -> u64 { match try std.text.rfind(path, "/") { .Ok(at) => at + 1, .Err(_) => 0 } }
+
+/// The address of this page with a folder open.
+fn FilesPage.address_of(s: FilesPage, folder: str) -> str {
+    if folder == "" { return s.home.clone() }
+    let out = "${s.home}?folder="
+    // A slash may stand in a query, and is easier to read there.
+    for name in folder.trim_matches("/").split("/") { std.url.encode_component(mut out, name); out.push("/") }
+    out
+}
+
+/// `1.4 MB`.
+fn size_of(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let unit = bytes
+    let rest: u64 = 0
+    for name in ["KB", "MB", "GB", "TB"] {
+        rest = unit % 1024
+        unit = unit / 1024
+        if unit < 1024 { return if unit < 10 { "$unit.${rest * 10 / 1024} $name" } else { "$unit $name" } }
+    }
+    "$unit TB"
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `1 Jan 2027, 14:05` of an RFC 3339 time.
+fn time_of(text: str) -> str {
+    if text.len() < 16 { return text.clone() }
+    let month = (std.num.parse_u64(text[5..7].clone()) ?? 0)
+    let day = (std.num.parse_u64(text[8..10].clone()) ?? 0)
+    if month < 1 || month > 12 { return text.clone() }
+    "$day ${MONTHS[month - 1]} ${text[0..4]}, ${text[11..16]}"
+}

@@ -18,7 +18,7 @@ pub fn serve(c: Config, rules: Vec<stinger.http.Rule>) -> u8
     needs {
         std.sys.Host, std.Log, std.tasks.Tasks, sql.Db, crypto.Crypto, http.App, stinger.http.Sockets, stinger.admin.Inbox, stinger.log.Trail,
         stinger.http.Current, stinger.kv.Kv, stinger.jobs.Wake, stinger.jobs.Zones, stinger.jobs.Handlers, stinger.mcp.Toolbox,
-        stinger.mcp.Documents, stinger.files.Files, stinger.page.Assets,
+        stinger.mcp.Documents, stinger.files.Files, stinger.page.Assets, stinger.shell.Shell,
     } {
     try { start(c, rules)?; 0 } catch {
         BadStart { reason } => stop(reason),
@@ -38,7 +38,7 @@ priv fn start(c: Config, app_rules: Vec<stinger.http.Rule>)
     needs {
         std.sys.Host, std.Log, std.tasks.Tasks, sql.Db, crypto.Crypto, http.App, stinger.http.Sockets, stinger.admin.Inbox, stinger.log.Trail,
         stinger.http.Current, stinger.kv.Kv, stinger.jobs.Wake, stinger.jobs.Zones, stinger.jobs.Handlers, stinger.mcp.Toolbox,
-        stinger.mcp.Documents, stinger.files.Files, stinger.page.Assets,
+        stinger.mcp.Documents, stinger.files.Files, stinger.page.Assets, stinger.shell.Shell,
     }
     fails {
         BadStart, stinger.http.BadRoutes, stinger.limits.BadLimits, stinger.jobs.BadJobs, stinger.mcp.BadSetup, stinger.db.NotCurrent,
@@ -61,11 +61,11 @@ priv fn start(c: Config, app_rules: Vec<stinger.http.Rule>)
         stinger.auth.Sessions, stinger.mcp.Auth(known.mcp),
 
         // The framework's routes.
-        stinger.auth.Pages.Live(c.name), stinger.auth.Me.Live, stinger.auth.Users.Live(c.env.admin_key),
-        stinger.passkeys.Passkeys.Sql, stinger.passkeys.Ceremonies.Sql(known.party), stinger.files.Api.Live, stinger.page.Files.Live,
+        stinger.auth.Pages.Live(c.name, if c.features.passkeys { stinger.passkeys.script_url("/api/passkeys/ceremony") } else { "" }), stinger.auth.Me.Live, stinger.auth.Users.Live(c.env.admin_key),
+        stinger.passkeys.Passkeys.Sql, stinger.passkeys.Ceremonies.Sql(known.party), stinger.files.Api.Live, stinger.files_page.Screens.Live, stinger.page.Files.Live,
         stinger.mcp.Protocol.Live(known.mcp), stinger.mcp.Connections.Live(known.mcp), stinger.kv.Settings.Live, stinger.jobs.Admin.Sql,
-        stinger.health.Health.Live, stinger.admin.Admin.Live(.{ name: c.name.clone(), version: c.version.clone(), build: c.build.clone(), migrations: c.migrations.clone() }),
-        PartsLive(c.features), WithParts,
+        stinger.settings.Settings.Live, stinger.health.Health.Live, stinger.admin.Admin.Live(.{ name: c.name.clone(), version: c.version.clone(), build: c.build.clone(), migrations: c.migrations.clone() }),
+        stinger.admin.pages.Screens.Live, PartsLive(c.features, lists(stinger.admin.pages.BASE), lists("/files")), WithParts,
 
         // What a request passes, from the inside out: the limit that its route has, the caller and the
         // access rules with one log line for the whole, the form that AI clients want errors in, and the

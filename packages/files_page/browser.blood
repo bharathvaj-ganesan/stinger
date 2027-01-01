@@ -1,0 +1,11 @@
+/// What the browser runs of the page, as WebAssembly beside that of the app. It is fetched when
+/// somebody opens the page.
+namespace stinger.files_page
+
+fn route(t: stinger.page.Turn) -> str {
+    if t.is<FilesPage>() { return t.run<FilesPage, FilesPage.Msg>(FilesPage.on) }
+    t.unknown()
+}
+
+@export("stinger_turn")
+pub fn turn(input: [u8], mut out: [u8]) -> u32 { stinger.page.answer(input, mut out, route) }

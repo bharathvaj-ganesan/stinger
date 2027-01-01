@@ -1,0 +1,50 @@
+/// The first page of the area: what needs somebody's attention, each leading to its page.
+namespace stinger.admin.pages
+
+@derive(std.Json)
+pub struct OverviewPage { overview: stinger.ui.Loaded<stinger.admin.Overview>, asking: bool = false }
+
+@derive(std.Json)
+pub enum OverviewPage.Msg { Reload, Loaded { reply: stinger.page.Reply<stinger.admin.Overview> } }
+
+fn OverviewPage.on(mut s: OverviewPage, move msg: OverviewPage.Msg, mut cmds: stinger.page.Commands<OverviewPage.Msg>) {
+    match move msg {
+        .Reload => {
+            if s.asking { return }
+            s.asking = true
+            s.overview.ask()
+            cmds.call(ADMIN.overview(), { move reply => OverviewPage.Msg.Loaded { reply } })
+        },
+        .Loaded { reply } => { s.asking = false; s.overview.take(reply.result()) },
+    }
+}
+
+impl stinger.page.Page for OverviewPage {
+    fn name() -> str { "stinger.admin.overview" }
+    fn title(s: Self) -> str { "Administration" }
+    fn draw(s: Self) -> html.Html {
+        let reload = stinger.page.click(OverviewPage.Msg.Reload)
+        let content = stinger.ui.loaded(s.overview, "the overview", loading: stinger.ui.skeleton_card(4), retry: reload.clone()) { o => html"""
+            ${stinger.ui.card(stinger.ui.stats([tile(e) for e in o.entries]), flush: true)}
+            ${stinger.ui.card(checks_list(o.checks), title: "Health", flush: true)}
+            """ }
+        frame("/admin", "Overview", html"<div class=\"stack\" ${stinger.page.on_return(OverviewPage.Msg.Reload)}>$content</div>", beside: health_of(s.overview), actions: refresh(reload, s.asking))
+    }
+}
+
+priv fn health_of(l: stinger.ui.Loaded<stinger.admin.Overview>) -> html.Html {
+    match l { .Ready { value, .. } => if value.healthy { stinger.ui.status_as("Healthy", .Success) } else { stinger.ui.status_as("Needs attention", .Danger) }, _ => html.Html.empty() }
+}
+
+/// A number leads to its page, if it has one.
+priv fn tile(e: stinger.admin.Entry) -> html.Html {
+    let tone: stinger.ui.Tone = if e.alarm { .Danger } else { .Neutral }
+    if e.path == "" { stinger.ui.stat(e.label, count_of(e.value), tone: tone) } else { stinger.ui.stat_link(e.label, count_of(e.value), "$BASE${e.path}", tone: tone) }
+}
+
+fn checks_list(checks: [stinger.admin.Check]) -> html.Html {
+    stinger.ui.list("Health checks", [stinger.ui.list_row(c.name, stinger.ui.item(capital(c.name), text: c.detail.clone(), end: if c.ok { stinger.ui.status_as("Fine", .Success) } else { stinger.ui.status_as("Failing", .Danger) })) for c in checks])
+}
+
+/// "database" becomes "Database".
+fn capital(text: str) -> str { if text.is_empty() || text.byte(0) >= 128 { text.clone() } else { "${std.text.ascii_upper_str(text[0..1].clone())}${text[1..text.len()]}" } }

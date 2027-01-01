@@ -62,7 +62,7 @@ fn guesses_slow_down() needs { http.App, sql.Db, std.sys.Clock.TestControl } fai
 
 test "guessing a password gets slower and never locks the owner out, on sqlite" {
     provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory } { provide { std.sys.Clock.Test, stinger.page.Assets.None, stinger.ui.ErrorPages("Test", "/login"), crypto.Unaudited, stinger.http.Current.Live, stinger.db.TestDb(schema()) } { provide {
-        Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test"), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}),
+        Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test", ""), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}),
     } { guesses_slow_down()? } } }
 }
 
@@ -72,7 +72,7 @@ test "guessing a password gets slower and never locks the owner out, on postgres
         let pool = sql.pg.Pool.open_url(server_url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } { provide { std.sys.Clock.Test, stinger.page.Assets.None, stinger.ui.ErrorPages("Test", "/login"), crypto.Unaudited, stinger.http.Current.Live, stinger.db.TestDb(schema()) } { provide {
-            Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test"), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}),
+            Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test", ""), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}),
         } { guesses_slow_down()? } } }
     }
 }
@@ -82,7 +82,7 @@ test "one address has one limit for signing in and setting up" {
         std.sys.Host, std.Log.Null, sql.sqlite.Memory, stinger.page.Assets.None, stinger.ui.ErrorPages("Test", "/login"), crypto.Unaudited, stinger.http.Current.Live,
         stinger.db.TestDb(schema()),
     } { provide {
-        Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test"), Home.Live, Home.Http.App,
+        Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test", ""), Home.Live, Home.Http.App,
         stinger.limits.Limited([sign_in_limit(["POST /change"])]), stinger.http.Stack(all_rules(), .{}),
     } {
         for i in 0..30 { assert sign_in_from("6.6.6.6", "guess", "", "person$i%40example.com").status == 422 }
@@ -168,7 +168,7 @@ test "a flood of sign-ins holds up nobody else" {
         std.Log.Null, log.Ring(lines), std.sys.Signals.Test, stinger.http.Current.Live, stinger.http.ErrorPages.None, stinger.http.Streams.None,
         stinger.page.Assets.None,
     } { provide {
-        Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test"), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}),
+        Passwords.Argon2(CHEAP, 2), Sessions, Named, stinger.limits.Store.Memory(1000), Pages.Live("Test", ""), Home.Live, Home.Http.App, stinger.http.Stack(all_rules(), .{}),
     } {
         // Not `TestDb`, whose one transaction is not for many threads.
         let _ = sql.migrate(schema())?

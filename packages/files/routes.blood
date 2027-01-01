@@ -150,7 +150,7 @@ pub layer Api.Live: Api needs { Files, Sender, stinger.http.Current } {
             .NotModified => return http.Response { status: 304, ..res },
             .PreconditionFailed => fail stinger.http.problem(412, "precondition_failed", "The file has changed."),
         }
-        let shown = is_harmless(object.content_type)
+        let shown = shows_inline(object.content_type)
         res.content_type = if shown { with_charset(object.content_type) } else { DEFAULT_TYPE }
         res = protect(move res, if shown && inline == .Some(true) { "inline" } else { "attachment" }, object.key.name()).with_header("Accept-Ranges", "bytes")
         if req.method() is .Head { return http.Response { body: .SizedEmpty(object.size), ..res } }
@@ -266,7 +266,8 @@ priv const HARMLESS: [str; 17] = [
     "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/webm", "video/mp4", "video/ogg", "video/webm", "video/quicktime",
 ]
 
-priv fn is_harmless(content_type: str) -> bool {
+/// Whether a download with `inline=true` is shown by the browser. All other files are saved.
+pub fn shows_inline(content_type: str) -> bool {
     let kind = content_type[..(try std.text.find(content_type, ";")).ok() ?? content_type.len()].clone().trim().lower()
     for harmless in HARMLESS { if kind == harmless { return true } }
     false

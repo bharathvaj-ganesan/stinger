@@ -15,14 +15,20 @@ pub trait Page {
 }
 
 /// What `on` asks the browser to do next.
-pub struct Commands<M> { priv calls: Vec<Sent>, priv visit: str, priv ticket: u64 }
+pub struct Commands<M> { priv calls: Vec<Sent>, priv visit: str, priv leave: str, priv address: str, priv news: Vec<News>, priv ticket: u64 }
+
+/// Something to tell the person in passing.
+@derive(std.Json, Eq, Show)
+pub struct News { pub title: str, pub text: str = "", pub failed: bool = false }
 
 /// A call on its way. `message` is the message to deliver, with the place of the reply marked by
 /// `ticket`.
 @derive(std.Json)
 priv struct Sent { ticket: u64, method: str, url: str, body: str, message: str }
 
-pub fn Commands.none<M>() -> Commands<M> { Commands { calls: [], visit: "", ticket: TICKETS } }
+pub fn Commands.none<M>() -> Commands<M> { commands_from<M>(TICKETS) }
+
+priv fn commands_from<M>(ticket: u64) -> Commands<M> { Commands { calls: [], visit: "", leave: "", address: "", news: [], ticket } }
 
 /// Sends `request` and delivers the reply as the message that `to` makes of it. `to` only puts the
 /// reply into a message and may add what it needs to know then:
@@ -40,6 +46,36 @@ pub fn Commands.call<M: std.Json, T: std.Json>(mut c: Commands<M>, move request:
 
 /// Opens another page of the app, as if the person had followed a link.
 pub fn Commands.visit<M>(mut c: Commands<M>, path: str) { c.visit = path.clone() }
+
+/// Sends the browser to another site or another program.
+pub fn Commands.leave<M>(mut c: Commands<M>, url: str) { c.leave = url.clone() }
+
+/// Changes the address of this page without opening it again, so that a reload or a link shows what
+/// the page shows now:
+///
+///     cmds.address(stinger.page.address("/todos", s.filters))
+pub fn Commands.address<M>(mut c: Commands<M>, path: str) { c.address = path.clone() }
+
+/// A path with the fields of a `@derive(http.Query)` struct. The handler gets the same struct back
+/// with `@http.query_struct`.
+pub fn address<Q: http.Query>(path: str, query: Q) -> str {
+    let text = ""
+    let any = false
+    http.Query.write_query(query, mut text, mut any)
+    // A field without a value says nothing that its default does not.
+    let set: Vec<str> = [pair.clone() for pair in text.split("&") if pair != "" && !pair.ends_with("=")]
+    if set.is_empty() { path.clone() } else { "$path?${std.text.join(set, "&")}" }
+}
+
+/// Tells the person something in passing that the page does not show. It appears where the frame
+/// around the page has a place for it, as that of `stinger.shell` has.
+pub fn Commands.say<M>(mut c: Commands<M>, news: News) { c.news.push(news.clone()) }
+
+/// What the person was told, for a test.
+pub fn Commands.said<M>(c: Commands<M>) -> Vec<str> { [n.title.clone() for n in c.news] }
+
+/// Where the browser goes, for a test.
+pub fn Commands.going<M>(c: Commands<M>) -> str { if c.leave != "" { c.leave.clone() } else if c.visit != "" { c.visit.clone() } else { c.address.clone() } }
 
 /// Requests that a test can look at, as `POST /api/todos {"title":"Milk"}`.
 pub fn Commands.sent<M>(c: Commands<M>) -> Vec<str> {

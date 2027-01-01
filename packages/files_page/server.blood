@@ -1,0 +1,33 @@
+/// The page on the server: what it starts from.
+namespace stinger.files_page
+
+/// The page, which `stinger.start` mounts for an app that lists `Screens.pages("")` among its pages.
+@derive(http.Api, stinger.http.Declared, stinger.shell.Pages)
+pub service Screens {
+    @http.get(path: "/files") @stinger.http.session
+    @http.query_params(folder)
+    @stinger.shell.page(label: "Files", icon: .Folder, primary)
+    fn files(folder: Option<str>) -> http.Response fails { http.Answered }
+}
+
+pub layer Screens.Live: Screens needs { stinger.files.Api, stinger.shell.Shell, stinger.page.Assets, sql.Db, stinger.http.Current } {
+    fn files(folder: Option<str>) -> http.Response fails { http.Answered } {
+        stinger.shell.open_from("/files", load("/api", "/files", folder ?? ""), "files.wasm")?
+    }
+}
+
+/// The page with what is in `folder`. `api` is where `stinger.files.Api` is mounted, and `home` the
+/// address of this page.
+/// A folder that cannot be listed opens the page too, and it says why.
+priv fn load(api: str, home: str, folder: str) -> FilesPage needs { stinger.files.Api } {
+    let s = FilesPage { api: api.clone(), home: home.clone(), folder: folder.clone(), list: .Loading }
+    match try stinger.files.Api.list(.Some(folder.clone()), .None, .Some(PAGE)) {
+        .Ok(listing) => { s.folder = listing.folder.clone(); s.list = stinger.ui.Loaded.ready(listing) },
+        .Err(refused) => {
+            let text = match refused.answer.body { .Text(t) => t.clone(), _ => "" }
+            let problem = std.json.decode<stinger.http.Problem>(text) ?? stinger.http.Problem { status: refused.answer.status, code: "failed", title: http.reason(refused.answer.status) }
+            s.list.take(.Err(problem))
+        },
+    }
+    s
+}

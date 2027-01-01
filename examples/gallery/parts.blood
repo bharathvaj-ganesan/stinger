@@ -112,6 +112,7 @@ fn choices(s: Gallery) -> html.Html {
         ${stinger.ui.radios("Send a summary", [("day", "Every day"), ("week", "Every week"), ("never", "Never")], s.rhythm, { v => click(.Rhythm { to: v.clone() }) })}
         ${stinger.ui.toggle_group("View", [("list", "List"), ("board", "Board"), ("calendar", "Calendar")], s.view, { v => click(.View { to: v.clone() }) })}
         ${stinger.ui.tabs("job", "Job", [("runs", "Runs"), ("log", "Log"), ("settings", "Settings")], s.tab, { v => click(.Tab { to: v.clone() }) }, html"<p>This is the tab ${stinger.ui.code(s.tab)}.</p>")}
+        ${stinger.ui.tab_links("Reports", [("/", "Overview"), ("#jobs", "Jobs"), ("#errors", "Errors")], "/")}
         ${stinger.ui.collapsible("More about this", html"<p>It opens without scripts too.</p>")}
         </div>
         """
@@ -124,6 +125,7 @@ fn data(s: Gallery) -> html.Html {
         stinger.ui.stat_filter("Running", "18", s.filter == "running", click(.Filter { to: "running" }), tone: .Info),
         stinger.ui.stat_filter("Failed", "3", s.filter == "failed", click(.Filter { to: "failed" }), tone: .Danger),
         stinger.ui.stat("Success", "99.2 %", tone: .Success),
+        stinger.ui.stat_link("Errors", "1", "#data", tone: .Warning, text: "See them"),
     ])
     let facts = stinger.ui.facts([("Queue", html"mail"), ("Owner", html"Ada Lovelace"), ("Started", stinger.ui.meta("Today, 14:02")), ("ID", stinger.ui.code("job_01HZX3"))])
     let list = stinger.ui.list("People", [

@@ -1,0 +1,79 @@
+/// The warnings and errors that the app logged of late.
+namespace stinger.admin.pages
+
+@derive(http.Query, std.Json, Eq, Show)
+pub struct LogFilters { pub level: str = "", pub q: str = "", pub request_id: str = "", pub after: str = "" }
+
+@derive(std.Json)
+pub struct LogsPage {
+    lines: stinger.ui.Loaded<stinger.admin.LogLine.List>,
+    filters: LogFilters = .{},
+    search: str = "", request: str = "",
+    asked: u64 = 0, answered: u64 = 0,
+    /// The filters have changed since the last list.
+    changed: bool = false,
+}
+
+@derive(std.Json)
+pub enum LogsPage.Msg {
+    Search { text: str }, Request { text: str }, Find, Level { to: str }, After { mark: str }, Clear, Reload,
+    Listed { asked: u64, reply: stinger.page.Reply<stinger.admin.LogLine.List> },
+}
+
+fn LogsPage.on(mut s: LogsPage, move msg: LogsPage.Msg, mut cmds: stinger.page.Commands<LogsPage.Msg>) {
+    let before = s.filters.clone()
+    match move msg {
+        .Search { text } => { s.search = text; return },
+        .Request { text } => { s.request = text; return },
+        .Find => { s.filters.q = s.search.trim(); s.filters.request_id = s.request.trim(); s.filters.after = "" },
+        .Level { to } => { s.filters.level = to; s.filters.after = "" },
+        .After { mark } => s.filters.after = mark,
+        .Clear => { s.search = ""; s.request = ""; s.filters = .{} },
+        .Reload => {},
+        .Listed { asked, reply } => { if asked == s.asked { s.answered = asked; take_list(mut s.lines, mut s.changed, reply.result()) }; return },
+    }
+    s.asked += 1
+    s.lines.ask()
+    let asked = s.asked
+    let f = s.filters.clone()
+    if before != f { s.changed = true }
+    cmds.address(stinger.page.address("$BASE/logs", f))
+    cmds.call(ADMIN.logs(some(f.level), some(f.q), some(f.request_id), some(f.after)), { move reply => LogsPage.Msg.Listed { asked, reply } })
+}
+
+impl stinger.page.Page for LogsPage {
+    fn name() -> str { "stinger.admin.logs" }
+    fn title(s: Self) -> str { "Logs" }
+    fn draw(s: Self) -> html.Html {
+        let reload = stinger.page.click(LogsPage.Msg.Reload)
+        let f = s.filters
+        let set = f.q != "" || f.request_id != "" || f.level != ""
+        let list = stinger.ui.loaded(s.lines, "the logs", loading: stinger.ui.skeleton_list(6), retry: reload.clone()) { l =>
+            if !l.lines.is_empty() { stinger.ui.list("Log lines", [stinger.ui.list_row(x.id, log_row(x)) for x in l.lines]) }
+            else if set { stinger.ui.empty("No line fits", "Change the search or clear it. Only warnings and errors are kept.", icon: .Filter) }
+            else { stinger.ui.empty("Nothing was logged", "Warnings and errors show up here.", icon: .Done) }
+        }
+        let next = match s.lines { .Ready { value, .. } => value.next.clone(), _ => "" }
+        let content = html"""
+            <div class="stack" ${stinger.page.on_return(LogsPage.Msg.Reload)}>
+            <form class="filters" role="search" aria-label="Filter the logs" method="get" action="/admin/logs" ${stinger.page.submit(LogsPage.Msg.Find)}>
+            ${stinger.ui.field("Search", search_field("q", s.search, "Message or field"), "", before: stinger.ui.icon(.Search), on: on_type({ text => LogsPage.Msg.Search { text: text.clone() } }))}
+            ${stinger.ui.field("Request ID", search_field("request_id", s.request, "The whole ID"), "", on: on_type({ text => LogsPage.Msg.Request { text: text.clone() } }))}
+            ${html.when(f.level != "") { html"<input type=\"hidden\" name=\"level\" value=\"${f.level}\">" }}
+            <div class="actions">${stinger.ui.submit("Search", look: .Outline)}${html.when(set) { stinger.ui.button("Clear", stinger.page.click(LogsPage.Msg.Clear), look: .Quiet) }}</div></form>
+            ${stinger.ui.toggle_group("Level", [("", "All"), ("warn", "Warnings"), ("error", "Errors")], f.level, { v => stinger.page.click(LogsPage.Msg.Level { to: v.clone() }) })}
+            ${stinger.ui.card(list, flush: true)}
+            ${older_newer(f.after, next, stinger.page.click(LogsPage.Msg.After { mark: "" }), stinger.page.click(LogsPage.Msg.After { mark: next.clone() }))}</div>
+            """
+        frame("/admin/logs", "Logs", content, text: "Warnings and errors, newest first. Times are in UTC.", actions: refresh(reload, s.asked != s.answered))
+    }
+}
+
+priv fn log_row(x: stinger.admin.LogLine) -> html.Html {
+    let shown: Vec<stinger.log.Pair> = [p.clone() for p in x.fields if p.name != "request_id"]
+    html"""
+        <div class="log-line"><span class="meta">${time_ms(x.at)}</span>${level_badge(x.level)}<div class="grow">
+        <p>${x.message} <span class="meta">${x.target}</span></p>${html.when(x.request_id != "") { html"<p class=\"meta\">Request ${request_link(x.request_id)}</p>" }}
+        ${html.when(!shown.is_empty()) { stinger.ui.collapsible("Fields", pairs(shown)) }}</div></div>
+        """
+}

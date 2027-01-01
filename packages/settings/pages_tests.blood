@@ -1,0 +1,154 @@
+/// The sections and the consent page without a browser: messages in, requests and drawings out.
+namespace stinger.settings
+
+fn problem(status: u16, detail: str, field: str = "") -> stinger.http.Problem {
+    let errors: Vec<stinger.http.FieldError> = []
+    if field != "" { errors.push(.{ field: field.clone(), message: detail.clone() }) }
+    stinger.http.Problem { status, code: "x", title: "", detail: if field == "" { detail.clone() } else { "" }, errors }
+}
+
+fn session(id: str, current: bool = false) -> stinger.auth.Session {
+    stinger.auth.Session { id: id.clone(), device: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/142.0 Safari/537.36", created_at: "2027-01-01T10:00:00Z", last_seen_at: "2027-01-02T10:00:00Z", current }
+}
+
+fn account() -> AccountPage {
+    AccountPage { me: .{ id: "1", email: "ada@example.com", super_admin: true, created_at: "" }, sessions: stinger.ui.Loaded.ready([session("here", true), session("there")]) }
+}
+
+fn shown<S: stinger.page.Page>(s: S) -> str { stinger.page.Page.draw<S>(s).into_str() }
+
+test "the password is checked here first, and what the server refuses stands at its field" {
+    let s = account()
+    let cmds = stinger.page.Commands.none<AccountPage.Msg>()
+    AccountPage.on(mut s, .Current { text: "old password" }, mut cmds)
+    AccountPage.on(mut s, .New { text: "short" }, mut cmds)
+    AccountPage.on(mut s, .Change, mut cmds)
+    assert cmds.sent().is_empty() && shown(s).contains("Must have at least 8 characters.")
+    AccountPage.on(mut s, .New { text: "long enough" }, mut cmds)
+    AccountPage.on(mut s, .Change, mut cmds)
+    AccountPage.on(mut s, .Change, mut cmds)
+    assert cmds.sent() == ["PUT /api/me/password {\"current\":\"old password\",\"new\":\"long enough\"}"]
+    AccountPage.on(mut s, .Changed { reply: stinger.page.Reply.failed(problem(422, "is not your password", "current")) }, mut cmds)
+    assert shown(s).contains("Is not your password.") && s.new == "long enough"
+    AccountPage.on(mut s, .Change, mut cmds)
+    AccountPage.on(mut s, .Changed { reply: stinger.page.Reply.ok(stinger.page.Done {}) }, mut cmds)
+    assert s.current == "" && s.new == "" && cmds.said() == ["Password changed"]
+    assert cmds.sent()[2] == "GET /api/me/sessions"
+}
+
+test "one session ends, or all of them" {
+    let s = account()
+    let cmds = stinger.page.Commands.none<AccountPage.Msg>()
+    // The one that is open has no button.
+    assert shown(s).split("End the session on Chrome on macOS").len() == 2
+    AccountPage.on(mut s, .End { id: "there" }, mut cmds)
+    AccountPage.on(mut s, .Ended { id: "there", reply: stinger.page.Reply.ok(stinger.page.Done {}) }, mut cmds)
+    assert cmds.sent() == ["DELETE /api/me/sessions/there"] && !shown(s).contains("End the session on")
+    AccountPage.on(mut s, .EndAll, mut cmds)
+    AccountPage.on(mut s, .EndedAll { reply: stinger.page.Reply.failed(problem(500, "")) }, mut cmds)
+    assert cmds.going() == "" && cmds.said() == ["Session ended", "You are still signed in"]
+    AccountPage.on(mut s, .EndAll, mut cmds)
+    AccountPage.on(mut s, .EndedAll { reply: stinger.page.Reply.ok(stinger.page.Done {}) }, mut cmds)
+    assert cmds.going() == "/login"
+}
+
+test "browsers are called by their name" {
+    for (agent, name) in [
+        ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Edg/142.0.0.0", "Edge on Windows"),
+        ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1", "Safari on iPhone"),
+        ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Mobile Safari/537.36", "Chrome on Android"),
+        ("Mozilla/5.0 (X11; Linux x86_64; rv:144.0) Gecko/20100101 Firefox/144.0", "Firefox on Linux"),
+        ("curl/8.7.1", "Unknown device"), ("", "Unknown device"),
+    ] { assert device_name(agent) == name }
+}
+
+fn passkey(id: str, can_delete: bool) -> stinger.passkeys.Passkey {
+    stinger.passkeys.Passkey { id: id.clone(), name: "Laptop $id", kind: .Synced, label: "Synced passkey", backed_up: true, can_delete, created_at: "2027-01-01T10:00:00Z", last_used_at: .None }
+}
+
+test "passkeys are added by the script, renamed and deleted" {
+    let s = SecurityPage { passkeys: stinger.ui.Loaded.ready([passkey("a", false)]), script: "/s.js" }
+    let cmds = stinger.page.Commands.none<SecurityPage.Msg>()
+    // The last one stays, and says why.
+    assert shown(s).contains("Add another passkey before you delete this one") && !shown(s).contains("delete-a")
+    SecurityPage.on(mut s, .Heard { text: "{\"action\":\"register\",\"state\":\"failed\",\"message\":\"It was cancelled.\",\"code\":\"NotAllowedError\"}" }, mut cmds)
+    SecurityPage.on(mut s, .Heard { text: "{\"action\":\"register\",\"state\":\"failed\",\"message\":\"\",\"code\":\"AbortError\"}" }, mut cmds)
+    assert cmds.said() == ["No passkey was added"] && cmds.sent().is_empty()
+    SecurityPage.on(mut s, .Heard { text: "{\"action\":\"register\",\"state\":\"done\",\"answer\":{\"id\":\"b\"}}" }, mut cmds)
+    assert cmds.sent() == ["GET /api/passkeys"] && shown(s).contains("data-key=\"add-1\"")
+    SecurityPage.on(mut s, .Loaded { reply: stinger.page.Reply.ok([passkey("a", true), passkey("b", true)]) }, mut cmds)
+    assert shown(s).contains("id=\"delete-a\"")
+
+    SecurityPage.on(mut s, .Rename { id: "b", name: "Laptop b" }, mut cmds)
+    SecurityPage.on(mut s, .Name { text: " " }, mut cmds)
+    SecurityPage.on(mut s, .Save, mut cmds)
+    assert shown(s).contains("Must not be empty.") && cmds.sent().len() == 1
+    SecurityPage.on(mut s, .Name { text: "Phone" }, mut cmds)
+    SecurityPage.on(mut s, .Save, mut cmds)
+    assert cmds.sent()[1] == "PATCH /api/passkeys/b {\"name\":\"Phone\"}"
+    SecurityPage.on(mut s, .Saved { reply: stinger.page.Reply.ok(stinger.passkeys.Passkey { name: "Phone", ..passkey("b", true) }) }, mut cmds)
+    assert shown(s).contains("Phone") && s.renaming == ""
+    SecurityPage.on(mut s, .Delete { id: "b" }, mut cmds)
+    SecurityPage.on(mut s, .Deleted { id: "b", reply: stinger.page.Reply.ok(stinger.page.Done {}) }, mut cmds)
+    assert cmds.sent().slice(2, 4) == ["DELETE /api/passkeys/b", "GET /api/passkeys"]
+}
+
+fn key(id: str) -> stinger.mcp.Key { stinger.mcp.Key { id: id.clone(), name: "Key $id", prefix: "sk_ab", created_at: "2027-01-01T10:00:00Z", expires_at: .None, last_used_at: .None } }
+
+test "an API key is shown once" {
+    let s = McpPage { address: "https://a.example/mcp", keys: stinger.ui.Loaded.ready(Vec.new<stinger.mcp.Key>()), apps: stinger.ui.Loaded.ready(Vec.new<stinger.mcp.Connection>()) }
+    let cmds = stinger.page.Commands.none<McpPage.Msg>()
+    assert shown(s).contains("No API keys") && shown(s).contains("data-copy=\"https://a.example/mcp\"")
+    McpPage.on(mut s, .Making { open: true }, mut cmds)
+    for days in ["x", "0", "-1", "1.5"] {
+        McpPage.on(mut s, .Days { text: days.clone() }, mut cmds)
+        McpPage.on(mut s, .Make, mut cmds)
+        assert s.errors.len() == 2 && cmds.sent().is_empty()
+    }
+    McpPage.on(mut s, .Name { text: "Cursor" }, mut cmds)
+    McpPage.on(mut s, .Days { text: " 30 " }, mut cmds)
+    McpPage.on(mut s, .Make, mut cmds)
+    assert cmds.sent() == ["POST /api/mcp/keys {\"name\":\"Cursor\",\"expires_in_days\":30}"]
+    McpPage.on(mut s, .Made { reply: stinger.page.Reply.ok(stinger.mcp.NewKey { key: key("1"), secret: "sk_abcdef" }) }, mut cmds)
+    assert shown(s).contains("sk_abcdef") && !s.making && shown(s).contains("Key 1")
+    McpPage.on(mut s, .Hide, mut cmds)
+    assert !std.json.encode(s).contains("sk_abcdef")
+    McpPage.on(mut s, .Revoke { id: "1" }, mut cmds)
+    McpPage.on(mut s, .Revoked { id: "1", reply: stinger.page.Reply.ok(stinger.page.Done {}) }, mut cmds)
+    assert cmds.sent()[1] == "DELETE /api/mcp/keys/1" && shown(s).contains("No API keys")
+}
+
+fn asking(publisher: Option<str>, loopback: bool) -> ConnectPage {
+    ConnectPage {
+        brand: "Shop", email: "ada@example.com",
+        ask: .Some(stinger.mcp.Consent {
+            id: "r1", client_id: "c", client_name: "<b>Claude</b>", publisher: publisher.clone(), client_uri: .None, logo_uri: .None,
+            scopes: [.{ name: "mcp", description: "Use this app's tools as you" }], return_host: "localhost:4567", loopback,
+        }),
+    }
+}
+
+test "the consent page says who asks, where the answer goes, and warns about programs on this computer" {
+    let unknown = shown(asking(.None, true))
+    for part in ["Connect &lt;b&gt;Claude&lt;/b&gt;?", "Its name is not verified.", "localhost:4567", "A program on this computer is asking", "Use this app&#39;s tools as you", "ada@example.com"] { assert unknown.contains(part) }
+    let known = shown(asking(.Some("claude.ai"), false))
+    assert known.contains("Published by claude.ai.") && !known.contains("not verified") && !known.contains("A program on this computer")
+}
+
+test "one answer goes to the server, and the browser to where it says" {
+    let s = asking(.None, false)
+    let cmds = stinger.page.Commands.none<ConnectPage.Msg>()
+    ConnectPage.on(mut s, .Decide { approve: false }, mut cmds)
+    ConnectPage.on(mut s, .Decide { approve: true }, mut cmds)
+    assert cmds.sent() == ["POST /api/mcp/requests/r1 {\"approve\":false}"]
+    ConnectPage.on(mut s, .Decided { reply: stinger.page.Reply.failed(problem(503, "Try again.")) }, mut cmds)
+    assert shown(s).contains("Try again.") && cmds.going() == ""
+    ConnectPage.on(mut s, .Decide { approve: true }, mut cmds)
+    ConnectPage.on(mut s, .Decided { reply: stinger.page.Reply.ok(stinger.mcp.Redirect { redirect_to: "cursor://done?code=1" }) }, mut cmds)
+    assert cmds.going() == "cursor://done?code=1"
+    // Nothing may be allowed that is no longer asked.
+    let late = asking(.None, false)
+    ConnectPage.on(mut late, .Decide { approve: true }, mut cmds)
+    ConnectPage.on(mut late, .Decided { reply: stinger.page.Reply.failed(problem(404, "")) }, mut cmds)
+    assert shown(late).contains("no longer valid") && !shown(late).contains("Allow")
+}

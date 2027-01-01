@@ -1,0 +1,203 @@
+/// How the file browser looks.
+namespace stinger.files_page
+
+impl stinger.page.Page for FilesPage {
+    fn name() -> str { "stinger.files" }
+
+    fn title(s: Self) -> str { if s.folder == "" { "Files" } else { name_in(s.folder) } }
+
+    fn draw(s: Self) -> html.Html {
+        let content = html"""
+            <div class="files-list">${uploads_of(s)}${toolbar(s)}${rows_of(s)}</div>
+            ${dialogs(s)}
+            """
+        let frame = stinger.ui.page(if s.folder == "" { "Files" } else { name_in(s.folder) }, content, trail: trail(s), width: .Wide, actions: actions(s))
+        html"<div class=\"files\" ${dropped({ move files => FilesPage.Msg.Picked { files } })}>$frame<p class=\"drop-here\" aria-hidden=\"true\">${stinger.ui.icon(.Upload)}Drop to upload here</p></div>"
+    }
+}
+
+fn do_it(msg: FilesPage.Msg) -> html.Attr { stinger.page.click(msg) }
+
+fn actions(s: FilesPage) -> html.Html {
+    html"""
+        ${stinger.ui.button("Load again", do_it(FilesPage.Msg.Reload), look: .Quiet, icon: .Refresh, icon_only: true)}
+        ${stinger.ui.link_button("Download all as ZIP", link_to_zip(s, s.folder), look: .Quiet, icon: .Download, icon_only: true, more: html.Attrs.new().flag("download"))}
+        ${stinger.ui.button("New folder", do_it(FilesPage.Msg.Ask { about: .Folder }), look: .Outline, icon: .Plus)}
+        ${pick_button("Upload", false)}
+        """
+}
+
+/// A file input that looks like a button. The input itself has the focus and the keys.
+fn pick_button(label: str, outline: bool) -> html.Html {
+    html"<label class=\"button ${if outline { "outline" } else { "" }} pick\">${stinger.ui.icon(.Upload)}<span>$label</span><input type=\"file\" multiple class=\"unseen\" ${picked({ move files => FilesPage.Msg.Picked { files } })}></label>"
+}
+
+/// The way to the folder. Each is a link, so it can be opened in a tab, and the address tells where
+/// one is. While files are on their way the page itself goes there, since leaving would break them off.
+fn trail(s: FilesPage) -> html.Html {
+    if s.folder == "" { return html.Html.empty() }
+    let above: Vec<html.Html> = [html"<li>${folder_link(s, "", html"Files")}${stinger.ui.icon(.ChevronRight)}</li>"]
+    let names = s.folder.trim_matches("/").split("/")
+    let path = ""
+    for i in 0..names.len() - 1 {
+        path.push("${names[i]}/")
+        above.push(html"<li>${folder_link(s, path, html"${names[i]}")}${stinger.ui.icon(.ChevronRight)}</li>")
+    }
+    html"<nav class=\"trail\" aria-label=\"Breadcrumb\"><ol>$above<li aria-current=\"page\">${name_in(s.folder)}</li></ol></nav>"
+}
+
+fn folder_link(s: FilesPage, folder: str, inside: html.Html) -> html.Html {
+    let here = if s.is_uploading() { html.Attrs.new().set("data-click", std.json.encode(FilesPage.Msg.Open { folder: folder.clone() })) } else { html.Attrs.new() }
+    html"<a href=\"${s.address_of(folder)}\" $here>$inside</a>"
+}
+
+// ── Uploads ─────────────────────────────────────────────────────────────────────────────────────
+
+fn uploads_of(s: FilesPage) -> html.Html {
+    let left = s.uploads.len()
+    let said = if s.uploaded == 0 { "" } else if s.uploaded == 1 { "1 file uploaded" } else { "${s.uploaded} files uploaded" }
+    if left == 0 { return html"<p class=\"unseen\" role=\"status\">$said</p>" }
+    html"""
+        <section class="card uploads" aria-label="Uploads" data-key="uploads"><p class="unseen" role="status">$said</p>
+        <ul class="list">${[upload_row(s, u) for u in s.uploads]}</ul></section>
+        """
+}
+
+fn upload_row(s: FilesPage, u: Upload) -> html.Html {
+    let id = u.file.id
+    let (about, buttons) = match u.state {
+        .Exists => (html"<p class=\"meta\">A file of this name is there. Uploading replaces it.</p>", html"${send_again(id, "Replace")}${drop_button(id, "Skip", u.file.name)}"),
+        .Waiting => (html"<p class=\"meta\">Waiting</p>", drop_button(id, "Cancel", u.file.name)),
+        .Sending { sent } => (sending(u.file, sent), drop_button(id, "Cancel", u.file.name)),
+        .Failed { why, again } => (html"<p class=\"error\" role=\"alert\">$why</p>", html"${html.when(again) { send_again(id, "Try again") }}${drop_button(id, "Dismiss", u.file.name)}"),
+    }
+    let to = if u.folder == s.folder { "" } else if u.folder == "" { " to Files" } else { " to ${name_in(u.folder)}" }
+    html"""
+        <li data-key="upload-$id"><div class="item"><div class="grow"><p class="strong">${u.file.name}<span class="meta"> ${size_of(u.file.size)}$to</span></p>$about</div>
+        <div class="actions">$buttons</div></div></li>
+        """
+}
+
+fn send_again(id: u64, label: str) -> html.Html { stinger.ui.button(label, do_it(FilesPage.Msg.Send { id }), look: .Outline, size: .Small) }
+
+fn drop_button(id: u64, label: str, name: str) -> html.Html {
+    stinger.ui.button(label, do_it(FilesPage.Msg.Drop { id }), look: .Quiet, size: .Small, more: html.Attrs.new().set("aria-label", "$label $name"))
+}
+
+fn sending(file: Picked, sent: u64) -> html.Html {
+    // All of it is there once the last byte is, and then the server writes it.
+    let percent = if file.size == 0 { 100 } else { std.num.min(sent, file.size) * 100 / file.size }
+    if percent == 100 { return html"<p class=\"meta\">Storing…</p>" }
+    stinger.ui.progress("Uploading", .Some(percent))
+}
+
+// ── The list ────────────────────────────────────────────────────────────────────────────────────
+
+fn toolbar(s: FilesPage) -> html.Html {
+    let files = files_of(s).len()
+    if files == 0 { return html.Html.empty() }
+    let chosen = s.chosen.len()
+    html"""
+        <div class="files-bar" role="group" aria-label="Selection">
+        ${stinger.ui.checkbox("Select all", chosen == files, do_it(if chosen == files { FilesPage.Msg.ChooseNone } else { .ChooseAll }))}
+        ${html.when(chosen > 0) { html"""
+            <span class="meta" role="status">$chosen selected</span>
+            ${stinger.ui.button("Delete", do_it(FilesPage.Msg.Ask { about: .Delete { paths: s.chosen.clone() } }), look: .Danger, size: .Small, icon: .Trash)}
+            ${stinger.ui.button("Clear", do_it(FilesPage.Msg.ChooseNone), look: .Quiet, size: .Small)}
+            """ }}</div>
+        """
+}
+
+fn rows_of(s: FilesPage) -> html.Html {
+    stinger.ui.loaded(s.list, "the files", loading: stinger.ui.skeleton_table(3, 6), retry: do_it(FilesPage.Msg.Reload)) { l =>
+        if l.folders.is_empty() && l.files.is_empty() {
+            return stinger.ui.empty(if s.folder == "" { "No files yet" } else { "This folder is empty" }, "Upload files, or drop them anywhere on this page.", icon: .Folder, actions: pick_button("Upload files", true))
+        }
+        let rows = [folder_row(s, f) for f in l.folders]
+        for f in l.files { rows.push(file_row(s, f)) }
+        let columns: Vec<stinger.ui.Column> = [stinger.ui.column("Name"), stinger.ui.column("Size", true), stinger.ui.column("Modified (UTC)"), stinger.ui.Column { label: "Actions", right: true, hide_label: true }]
+        html"""
+            ${stinger.ui.card(stinger.ui.table("Files", columns, rows), flush: true)}
+            ${html.when(l.cursor is .Some) { html"<div class=\"files-more\">${stinger.ui.button("Show more", do_it(FilesPage.Msg.More), look: .Outline, busy: s.more)}</div>" }}
+            """
+    }
+}
+
+fn folder_row(s: FilesPage, f: stinger.files.FolderInfo) -> stinger.ui.Row {
+    stinger.ui.row(f.path, [
+        html"<span class=\"file\">${stinger.ui.icon(.Folder)}${folder_link(s, f.path, html"${f.name}")}</span>", html"", html"",
+        html"<span class=\"file-actions\">${icon_link("Download ${f.name} as ZIP", link_to_zip(s, f.path), .Download)}${icon_button("Delete folder ${f.name}", .DeleteFolder { path: f.path.clone() }, .Trash)}</span>",
+    ])
+}
+
+fn file_row(s: FilesPage, f: stinger.files.FileInfo) -> stinger.ui.Row {
+    let chosen = s.chosen.contains(f.path)
+    stinger.ui.row(f.path, [
+        html"<span class=\"file\">${stinger.ui.checkbox("Select ${f.name}", chosen, do_it(FilesPage.Msg.Choose { path: f.path.clone() }), hide_label: true)}${stinger.ui.icon(.File)}${opener(s, f)}</span>",
+        html"${size_of(f.size)}", html"<time datetime=\"${f.modified}\">${time_of(f.modified)}</time>",
+        html"<span class=\"file-actions\">${icon_link("Download ${f.name}", link_to(s, f, false), .Download)}${icon_button("Rename ${f.name}", .Rename { path: f.path.clone() }, .Edit)}${icon_button("Delete ${f.name}", .Delete { paths: [f.path.clone()] }, .Trash)}</span>",
+    ], chosen)
+}
+
+/// The name of a file. It shows what a browser can show safely: a picture here, the rest in a tab of
+/// its own. Everything else is downloaded.
+fn opener(s: FilesPage, f: stinger.files.FileInfo) -> html.Html {
+    if !stinger.files.shows_inline(f.content_type) { return html"<a href=\"${link_to(s, f, false)}\" download>${f.name}</a>" }
+    if f.content_type.starts_with("image/") { return html"<button type=\"button\" class=\"link\" ${do_it(FilesPage.Msg.Ask { about: .Look { path: f.path.clone() } })}>${f.name}</button>" }
+    html"<a href=\"${link_to(s, f, true)}\" target=\"_blank\" rel=\"noopener\">${f.name}${stinger.ui.unseen(" (opens in a new tab)")}</a>"
+}
+
+fn icon_link(label: str, href: str, icon: stinger.ui.Icon) -> html.Html { stinger.ui.link_button(label, href, look: .Quiet, size: .Small, icon: icon.clone(), icon_only: true, more: html.Attrs.new().flag("download")) }
+
+fn icon_button(label: str, about: Ask, icon: stinger.ui.Icon) -> html.Html {
+    let danger = icon == .Trash
+    stinger.ui.button(label, do_it(FilesPage.Msg.Ask { about: about.clone() }), look: .Quiet, size: .Small, icon: icon.clone(), icon_only: true, more: html.Attrs.new().class_if("danger", danger))
+}
+
+fn link_to(s: FilesPage, f: stinger.files.FileInfo, inline: bool) -> str {
+    let out = "${s.api}/files/download?path="
+    std.url.encode_component(mut out, f.path)
+    if inline { out.push("&inline=true") }
+    out
+}
+
+fn link_to_zip(s: FilesPage, folder: str) -> str {
+    let out = "${s.api}/folders/download"
+    if folder != "" { out.push("?path="); std.url.encode_component(mut out, folder) }
+    out
+}
+
+// ── Dialogs ─────────────────────────────────────────────────────────────────────────────────────
+
+/// All of them are drawn all the time, so that the focus finds its way back.
+fn dialogs(s: FilesPage) -> html.Html {
+    let close = do_it(FilesPage.Msg.Close)
+    let (one, many) = match s.ask { .Delete { paths } => (paths[0].clone(), paths.len()), _ => ("", 0u64) }
+    let gone = if s.ask is .DeleteFolder { path } { path.clone() } else { "" }
+    let looked = if s.ask is .Look { path } { files_of(s).find({ f => f.path == path }) } else { Option<stinger.files.FileInfo>.None }
+    html"""
+        ${name_dialog(s, "new-folder", "New folder", "Name", "Create folder", s.ask is .Folder, if s.folder == "" { "" } else { "In ${s.folder.trim_matches("/")}." })}
+        ${name_dialog(s, "rename", "Rename file", "New name", "Rename", s.ask is .Rename { .. }, "")}
+        ${stinger.ui.confirm("delete", if many > 1 { "Delete $many files?" } else { "Delete “${name_in(one)}”?" }, "Delete", do_it(FilesPage.Msg.Confirm), text: "This cannot be undone.", danger: true, busy: s.doing, open: many > 0, close: .Some(close.clone()))}
+        ${stinger.ui.confirm("delete-folder", "Delete the folder “${name_in(gone)}”?", "Delete folder", do_it(FilesPage.Msg.Confirm), text: "Everything in it is deleted too. This cannot be undone.", danger: true, busy: s.doing, open: gone != "", close: .Some(close.clone()))}
+        ${look_dialog(s, looked, close)}
+        """
+}
+
+fn name_dialog(s: FilesPage, id: str, title: str, label: str, action: str, open: bool, text: str) -> html.Html {
+    let input = html.Attrs.new().set("id", "$id-name").set("name", "name").set("value", if open { s.name } else { "" }).set("autocomplete", "off").set("spellcheck", "false").flag("autofocus")
+    let content = html"<form id=\"$id-form\" ${stinger.page.submit(FilesPage.Msg.Confirm)}>${stinger.ui.field(label, input, if open { s.name_error } else { "" }, on: .Some(stinger.page.input({ text => FilesPage.Msg.Name { text: text.clone() } })))}</form>"
+    let footer = html"""
+        ${stinger.ui.button("Cancel", do_it(FilesPage.Msg.Close), look: .Outline)}
+        ${stinger.ui.submit(action, busy: open && s.doing, more: html.Attrs.new().set("form", "$id-form"))}
+        """
+    stinger.ui.dialog(id, title, content, text: text.clone(), footer: footer, open: open, close: .Some(do_it(FilesPage.Msg.Close)))
+}
+
+fn look_dialog(s: FilesPage, file: Option<stinger.files.FileInfo>, close: html.Attr) -> html.Html {
+    let (name, picture, footer) = match file {
+        .Some(f) => (f.name.clone(), html"<img class=\"picture\" src=\"${link_to(s, f, true)}\" alt=\"${f.name}\">", stinger.ui.link_button("Download", link_to(s, f, false), icon: .Download, more: html.Attrs.new().flag("download"))),
+        .None => ("", html"", html""),
+    }
+    stinger.ui.dialog("look", name, picture, footer: footer, wide: true, open: file is .Some, close: .Some(close.clone()))
+}

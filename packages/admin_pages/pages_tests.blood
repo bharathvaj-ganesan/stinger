@@ -1,0 +1,284 @@
+/// The pages without a browser: messages in, state and requests out.
+namespace stinger.admin.pages
+
+fn html_of<S: stinger.page.Page>(s: S) -> str { stinger.page.Page.draw(s).into_str() }
+fn offline() -> stinger.http.Problem { stinger.http.Problem { status: 0, code: "no_answer", title: "" } }
+fn refused(status: u16, detail: str) -> stinger.http.Problem { stinger.http.Problem { status, code: "no", title: "No", detail: detail.clone() } }
+fn invalid(field: str, message: str) -> stinger.http.Problem {
+    stinger.http.Problem { status: 422, code: "validation_failed", title: "", errors: [.{ field: field.clone(), message: message.clone() }] }
+}
+
+fn job(id: str, state: stinger.jobs.State) -> stinger.jobs.Job {
+    stinger.jobs.Job {
+        id: id.clone(), name: "mail", state, priority: 0, attempts: 1, retries: 3, retries_used: 0, retry_delay_seconds: 60, timeout_seconds: 300,
+        singleton_key: .None, run_at: "2027-01-01T07:15:08Z", started_at: .None, finished_at: .None, created_at: "2027-01-01T07:15:08.123Z", error: .None,
+    }
+}
+fn jobs_page(move jobs: Vec<stinger.jobs.Job>) -> JobsPage {
+    let total = jobs.len().to_i64()
+    JobsPage { jobs: stinger.ui.Loaded.ready(stinger.jobs.Page { jobs, total }), stats: stinger.ui.Loaded.ready(stinger.jobs.Stats { failed: 1_234_567 }), kinds: [stinger.jobs.Kind { name: "mail" }, stinger.jobs.Kind { name: "report" }] }
+}
+
+test "filters go into the address and start at the first page with nothing chosen" {
+    let s = jobs_page([job("1", .Failed), job("2", .Completed)])
+    let cmds = stinger.page.Commands.none<JobsPage.Msg>()
+    JobsPage.on(mut s, .Choose { id: "1" }, mut cmds)
+    JobsPage.on(mut s, .Page { to: 3 }, mut cmds)
+    assert cmds.going() == "/admin/jobs?page=3"
+    assert cmds.sent() == ["GET /admin/api/jobs?limit=50&offset=100", "GET /admin/api/jobs/stats"]
+    assert s.chosen.is_empty()
+
+    cmds = stinger.page.Commands.none<JobsPage.Msg>()
+    JobsPage.on(mut s, .Search { text: " a&b " }, mut cmds)
+    assert cmds.sent().is_empty()
+    JobsPage.on(mut s, .Find, mut cmds)
+    assert cmds.going() == "/admin/jobs?search=a%26b"
+    JobsPage.on(mut s, .State { to: "failed" }, mut cmds)
+    JobsPage.on(mut s, .From { to: "2027-01-01" }, mut cmds)
+    JobsPage.on(mut s, .To { to: "2027-01-02" }, mut cmds)
+    assert cmds.going() == "/admin/jobs?state=failed&search=a%26b&from=2027-01-01&to=2027-01-02"
+    assert cmds.sent()[6].contains("state=failed&search=a%26b&from=2027-01-01T00%3A00%3A00Z&to=2027-01-02T23%3A59%3A59.999Z&limit=50&offset=0")
+    JobsPage.on(mut s, .Clear, mut cmds)
+    assert cmds.going() == "/admin/jobs"
+    assert s.search == ""
+}
+
+test "an answer to an earlier question does not replace a later one" {
+    let s = jobs_page([])
+    let cmds = stinger.page.Commands.none<JobsPage.Msg>()
+    JobsPage.on(mut s, .State { to: "failed" }, mut cmds)
+    JobsPage.on(mut s, .State { to: "active" }, mut cmds)
+    JobsPage.on(mut s, .Listed { asked: 2, reply: stinger.page.Reply.ok(stinger.jobs.Page { jobs: [job("new", .Active)], total: 1 }) }, mut cmds)
+    JobsPage.on(mut s, .Listed { asked: 1, reply: stinger.page.Reply.ok(stinger.jobs.Page { jobs: [job("old", .Failed)], total: 1 }) }, mut cmds)
+    assert html_of(s).contains("href=\"/admin/jobs/new\"") && !html_of(s).contains("href=\"/admin/jobs/old\"")
+}
+
+test "a failed load is no empty list, and a failed reload keeps what was there" {
+    let s = jobs_page([])
+    s.jobs = .Loading
+    assert html_of(s).contains("Loading…") && !html_of(s).contains("No jobs yet")
+    let cmds = stinger.page.Commands.none<JobsPage.Msg>()
+    JobsPage.on(mut s, .Listed { asked: 0, reply: stinger.page.Reply.failed(offline()) }, mut cmds)
+    assert html_of(s).contains("Could not load the jobs") && !html_of(s).contains("No jobs yet")
+    s = jobs_page([job("1", .Failed)])
+    JobsPage.on(mut s, .Listed { asked: 0, reply: stinger.page.Reply.failed(offline()) }, mut cmds)
+    assert html_of(s).contains("Could not refresh the jobs") && html_of(s).contains("href=\"/admin/jobs/1\"")
+    // Under another filter the old list would be wrong.
+    JobsPage.on(mut s, .From { to: "20270101" }, mut cmds)
+    JobsPage.on(mut s, .Listed { asked: 1, reply: stinger.page.Reply.failed(invalid("from", "must be a time")) }, mut cmds)
+    assert html_of(s).contains("Could not load the jobs") && html_of(s).contains("From must be a time.") && !html_of(s).contains("href=\"/admin/jobs/1\"")
+}
+
+test "only jobs whose state allows it run again, and the answer says for each" {
+    let s = jobs_page([job("1", .Failed), job("2", .Active), job("3", .Completed)])
+    let cmds = stinger.page.Commands.none<JobsPage.Msg>()
+    JobsPage.on(mut s, .ChooseAll, mut cmds)
+    assert html_of(s).contains("3 chosen, 2 can run again")
+    JobsPage.on(mut s, .RerunChosen, mut cmds)
+    JobsPage.on(mut s, .RerunChosen, mut cmds)
+    assert cmds.sent() == ["POST /admin/api/jobs/rerun {\"ids\":[\"1\",\"3\"]}"]
+    JobsPage.on(mut s, .RerunDone { reply: stinger.page.Reply.ok([stinger.jobs.Rerun { id: "1", new_id: .Some("9"), error: .None }, stinger.jobs.Rerun { id: "3", new_id: .None, error: .Some("Gone.") }]) }, mut cmds)
+    assert cmds.said() == ["1 job queued again", "1 job not queued"]
+    assert s.chosen.is_empty()
+}
+
+test "a row offers what its state allows, and asks before what cannot be undone" {
+    let s = jobs_page([job("1", .Failed)])
+    let cmds = stinger.page.Commands.none<JobsPage.Msg>()
+    for label in ["Retry", "Run again", "Delete"] { assert html_of(s).contains("<span class=\"grow\">$label</span>") }
+    assert !html_of(s).contains("<span class=\"grow\">Cancel job</span>")
+    JobsPage.on(mut s, .Act { id: "1", action: .Delete }, mut cmds)
+    assert cmds.sent().is_empty()
+    assert html_of(s).contains("Delete this job?")
+    JobsPage.on(mut s, .No, mut cmds)
+    JobsPage.on(mut s, .Yes, mut cmds)
+    assert cmds.sent().is_empty()
+    JobsPage.on(mut s, .Act { id: "1", action: .Delete }, mut cmds)
+    JobsPage.on(mut s, .Yes, mut cmds)
+    assert cmds.sent() == ["DELETE /admin/api/jobs/1"]
+    // Somebody else was faster. The person hears why, and the list loads again.
+    JobsPage.on(mut s, .Acted { id: "1", action: .Delete, reply: stinger.page.Reply.failed(refused(404, "There is no such job.")) }, mut cmds)
+    assert cmds.said() == ["The job was not deleted"]
+    assert cmds.sent().len() == 3
+    JobsPage.on(mut s, .Act { id: "1", action: .Retry }, mut cmds)
+    assert cmds.sent()[3] == "POST /admin/api/jobs/1/retry"
+}
+
+test "all jobs of a state are deleted only under that filter" {
+    let s = jobs_page([job("1", .Failed)])
+    let cmds = stinger.page.Commands.none<JobsPage.Msg>()
+    JobsPage.on(mut s, .Purge, mut cmds)
+    assert cmds.sent().is_empty()
+    s.filters.state = "failed"
+    JobsPage.on(mut s, .Purge, mut cmds)
+    assert cmds.sent() == ["DELETE /admin/api/jobs/state/failed"]
+    JobsPage.on(mut s, .Purged { reply: stinger.page.Reply.ok(stinger.jobs.Purged { deleted: 1204 }) }, mut cmds)
+    assert cmds.said() == ["1,204 jobs deleted"]
+}
+
+test "a job by hand is sent once its JSON is right, and the server's words stand at the field" {
+    let s = jobs_page([])
+    let cmds = stinger.page.Commands.none<JobsPage.Msg>()
+    JobsPage.on(mut s, .Order { open: true }, mut cmds)
+    JobsPage.on(mut s, .OrderInput { text: "{\"to\": }" }, mut cmds)
+    JobsPage.on(mut s, .OrderDelay { text: "soon" }, mut cmds)
+    JobsPage.on(mut s, .OrderSend, mut cmds)
+    assert cmds.sent().is_empty()
+    for said in ["Choose a job.", "Line 1, column 8: A value is missing.", "Must be a whole number of seconds."] { assert html_of(s).contains(said) }
+    JobsPage.on(mut s, .OrderName { to: "mail" }, mut cmds)
+    JobsPage.on(mut s, .OrderInput { text: "{\"to\": \"ada\"}" }, mut cmds)
+    JobsPage.on(mut s, .OrderDelay { text: "5" }, mut cmds)
+    JobsPage.on(mut s, .OrderSend, mut cmds)
+    assert cmds.sent()[0].starts_with("POST /admin/api/jobs {\"name\":\"mail\",\"input\":{\"to\":\"ada\"},\"delay_seconds\":5")
+    JobsPage.on(mut s, .Ordered { reply: stinger.page.Reply.failed(invalid("input.to", "expected a number")) }, mut cmds)
+    assert html_of(s).contains("To: expected a number.")
+    JobsPage.on(mut s, .OrderSend, mut cmds)
+    JobsPage.on(mut s, .Ordered { reply: stinger.page.Reply.ok(stinger.jobs.Enqueued { id: "7" }) }, mut cmds)
+    assert cmds.going() == "/admin/jobs/7"
+}
+
+fn line(id: i64) -> stinger.jobs.LogLine { stinger.jobs.LogLine { id, level: "info", message: "line $id.", data: .Null, logged_at: "2027-01-01T07:15:08Z" } }
+fn job_page(state: stinger.jobs.State) -> JobPage {
+    JobPage { id: "1", detail: stinger.ui.Loaded.ready(stinger.jobs.Detail { job: job("1", state), input: .Null, output: .Null }), lines: stinger.ui.Loaded.ready([line(4)]) }
+}
+
+test "a job refreshes while it waits or runs, asks for new lines only, and waits for a slow server" {
+    for state in stinger.jobs.STATES { assert html_of(job_page(state)).contains("data-every=\"2\"") == !state.is_final() }
+    let s = job_page(.Active)
+    let cmds = stinger.page.Commands.none<JobPage.Msg>()
+    JobPage.on(mut s, .Reload, mut cmds)
+    JobPage.on(mut s, .Reload, mut cmds)
+    assert cmds.sent() == ["GET /admin/api/jobs/1", "GET /admin/api/jobs/1/logs?after=4&limit=500"]
+    JobPage.on(mut s, .Logged { reply: stinger.page.Reply.ok([line(5)]) }, mut cmds)
+    JobPage.on(mut s, .Reload, mut cmds)
+    assert cmds.sent().len() == 2
+    JobPage.on(mut s, .Got { reply: stinger.page.Reply.failed(offline()) }, mut cmds)
+    assert html_of(s).contains("Could not refresh the job") && html_of(s).contains("line 4.") && html_of(s).contains("line 5.")
+    JobPage.on(mut s, .Reload, mut cmds)
+    assert cmds.sent()[3] == "GET /admin/api/jobs/1/logs?after=5&limit=500"
+}
+
+test "a long log comes in parts, and the page keeps its end" {
+    let s = job_page(.Active)
+    let cmds = stinger.page.Commands.none<JobPage.Msg>()
+    for part in 0..3i64 { JobPage.on(mut s, .Logged { reply: stinger.page.Reply.ok([line(5 + part * 500 + i) for i in 0..500i64]) }, mut cmds) }
+    assert cmds.sent().len() == 3
+    assert match s.lines { .Ready { value, .. } => value.len() == MOST_LINES && value[999].id == 1504, _ => false }
+    assert html_of(s).contains("Only the last 1000 lines are shown.")
+}
+
+test "a deleted job leads back to the list, and a refused action stays" {
+    let s = job_page(.Failed)
+    let cmds = stinger.page.Commands.none<JobPage.Msg>()
+    JobPage.on(mut s, .Act { action: .Retry }, mut cmds)
+    JobPage.on(mut s, .Act { action: .Retry }, mut cmds)
+    assert cmds.sent() == ["POST /admin/api/jobs/1/retry"]
+    JobPage.on(mut s, .Acted { action: .Retry, reply: stinger.page.Reply.failed(refused(409, "It runs.")) }, mut cmds)
+    assert cmds.said() == ["The job was not retried"]
+    assert cmds.going() == ""
+    JobPage.on(mut s, .Act { action: .Delete }, mut cmds)
+    JobPage.on(mut s, .Yes, mut cmds)
+    JobPage.on(mut s, .Acted { action: .Delete, reply: stinger.page.Reply.ok(stinger.page.Done {}) }, mut cmds)
+    assert cmds.going() == "/admin/jobs"
+}
+
+fn scheduled(name: str) -> stinger.jobs.Scheduled {
+    stinger.jobs.Scheduled { name: name.clone(), cron: "0 3 * * *", time_zone: "UTC", input: std.json.decode<std.json.Value>("{\"a\":1}") ?? .Null, declared: true, next_at: .None, last_at: .None, created_at: "", updated_at: "" }
+}
+
+test "schedules are made, changed and deleted" {
+    let s = SchedulesPage { schedules: stinger.ui.Loaded.ready([scheduled("mail")]), kinds: [stinger.jobs.Kind { name: "mail" }] }
+    let cmds = stinger.page.Commands.none<SchedulesPage.Msg>()
+    SchedulesPage.on(mut s, .New, mut cmds)
+    SchedulesPage.on(mut s, .Save, mut cmds)
+    assert cmds.sent().is_empty()
+    assert html_of(s).contains("Say when, such as 0 3 * * * for every day at 3:00.")
+    SchedulesPage.on(mut s, .Edit { name: "mail" }, mut cmds)
+    assert s.form.input == "{\n  \"a\": 1\n}"
+    SchedulesPage.on(mut s, .Cron { text: "@hourly" }, mut cmds)
+    SchedulesPage.on(mut s, .Zone { text: " " }, mut cmds)
+    SchedulesPage.on(mut s, .Save, mut cmds)
+    assert cmds.sent() == ["PUT /admin/api/jobs/schedules/mail {\"cron\":\"@hourly\",\"time_zone\":\"UTC\",\"input\":{\"a\":1}}"]
+    SchedulesPage.on(mut s, .Saved { reply: stinger.page.Reply.failed(invalid("cron", "is not a schedule")) }, mut cmds)
+    assert s.form.open && html_of(s).contains("Is not a schedule.")
+    SchedulesPage.on(mut s, .Delete { name: "mail" }, mut cmds)
+    SchedulesPage.on(mut s, .Yes, mut cmds)
+    assert cmds.sent()[1] == "DELETE /admin/api/jobs/schedules/mail"
+    SchedulesPage.on(mut s, .Deleted { name: "mail", reply: stinger.page.Reply.ok(stinger.page.Done {}) }, mut cmds)
+    assert cmds.sent()[2] == "GET /admin/api/jobs/schedules"
+}
+
+fn group(state: str) -> stinger.admin.ErrorGroup {
+    stinger.admin.ErrorGroup { id: "f00", route: "GET /x", kind: "stinger.http 500", message: "<b>7</b> broke", state: state.clone(), times: 3, first_seen: 1000, last_seen: 2000, last_request_id: "r/1", resolved_at: 0, resolved_by: "" }
+}
+
+test "errors are filtered, resolved and deleted" {
+    let l = ErrorsPage { errors: stinger.ui.Loaded.ready(stinger.admin.ErrorGroup.List { errors: [group("open")], next: "2000-f00" }) }
+    let cmds = stinger.page.Commands.none<ErrorsPage.Msg>()
+    assert html_of(l).contains("&lt;b&gt;7&lt;/b&gt; broke") && html_of(l).contains("Older")
+    ErrorsPage.on(mut l, .After { mark: "2000-f00" }, mut cmds)
+    assert cmds.going() == "/admin/errors?after=2000-f00"
+    ErrorsPage.on(mut l, .State { to: "resolved" }, mut cmds)
+    assert cmds.sent()[1] == "GET /admin/api/errors?state=resolved"
+
+    let s = ErrorPage { id: "f00", detail: stinger.ui.Loaded.ready(stinger.admin.ErrorGroup.Detail { error: group("open"), occurrences: [stinger.admin.Occurrence {
+        id: "o", at: 2000, message: "7 broke", request_id: "r/1", fields: [stinger.log.Pair { name: "status", value: "500" }], steps: [stinger.log.Step { at: 1999, source: "db", message: "looked" }],
+    }] }) }
+    let one = stinger.page.Commands.none<ErrorPage.Msg>()
+    for part in ["/admin/logs?request_id=r%2F1", "looked", "1970-01-01 00:00:02", "Resolve"] { assert html_of(s).contains(part) }
+    ErrorPage.on(mut s, .Resolve, mut one)
+    ErrorPage.on(mut s, .Resolve, mut one)
+    assert one.sent() == ["POST /admin/api/errors/f00/resolve"]
+    ErrorPage.on(mut s, .Changed { reply: stinger.page.Reply.failed(refused(503, "Later.")) }, mut one)
+    assert one.said() == ["The error was not changed"]
+    ErrorPage.on(mut s, .Resolve, mut one)
+    ErrorPage.on(mut s, .Changed { reply: stinger.page.Reply.ok(group("resolved")) }, mut one)
+    assert html_of(s).contains("Open again")
+    ErrorPage.on(mut s, .Delete, mut one)
+    ErrorPage.on(mut s, .Deleted { reply: stinger.page.Reply.ok(stinger.page.Done {}) }, mut one)
+    assert one.going() == "/admin/errors"
+}
+
+test "logs are searched by text and request" {
+    let s = LogsPage { lines: stinger.ui.Loaded.ready(stinger.admin.LogLine.List { lines: [] }) }
+    let cmds = stinger.page.Commands.none<LogsPage.Msg>()
+    assert html_of(s).contains("Nothing was logged")
+    LogsPage.on(mut s, .Search { text: "slow" }, mut cmds)
+    LogsPage.on(mut s, .Request { text: " r1 " }, mut cmds)
+    LogsPage.on(mut s, .Find, mut cmds)
+    assert cmds.going() == "/admin/logs?q=slow&request_id=r1"
+    assert cmds.sent() == ["GET /admin/api/logs?q=slow&request_id=r1"]
+    LogsPage.on(mut s, .Listed { asked: 1, reply: stinger.page.Reply.ok(stinger.admin.LogLine.List { lines: [] }) }, mut cmds)
+    assert html_of(s).contains("No line fits")
+}
+
+fn setting(key: str, value: str) -> stinger.kv.Setting { stinger.kv.Setting { key: key.clone(), value: std.json.decode<std.json.Value>(value) ?? .Null, description: "", updated_at: "", updated_by: "" } }
+
+test "settings are edited as JSON, and a new one does not replace another" {
+    let s = ConfigurationPage { settings: stinger.ui.Loaded.ready(stinger.kv.Setting.List { settings: [setting("open", "true")], next: "open" }) }
+    let cmds = stinger.page.Commands.none<ConfigurationPage.Msg>()
+    ConfigurationPage.on(mut s, .New, mut cmds)
+    ConfigurationPage.on(mut s, .Key { text: "open" }, mut cmds)
+    ConfigurationPage.on(mut s, .Value { text: "yes" }, mut cmds)
+    ConfigurationPage.on(mut s, .Save, mut cmds)
+    assert cmds.sent().is_empty()
+    assert html_of(s).contains("Is taken by another setting.") && html_of(s).contains("Texts need double quotes.")
+    ConfigurationPage.on(mut s, .Edit { key: "open" }, mut cmds)
+    ConfigurationPage.on(mut s, .Value { text: "[1,2]" }, mut cmds)
+    ConfigurationPage.on(mut s, .Save, mut cmds)
+    assert cmds.sent() == ["PUT /admin/api/settings/open {\"value\":[1,2],\"description\":\"\"}"]
+    ConfigurationPage.on(mut s, .Saved { reply: stinger.page.Reply.failed(offline()) }, mut cmds)
+    assert s.form.open && html_of(s).contains("The server could not be reached.")
+    ConfigurationPage.on(mut s, .More, mut cmds)
+    assert cmds.sent()[1] == "GET /admin/api/settings?after=open"
+    ConfigurationPage.on(mut s, .Next { reply: stinger.page.Reply.ok(stinger.kv.Setting.List { settings: [setting("z", "1")] }) }, mut cmds)
+    assert html_of(s).contains("data-key=\"z\"") && !html_of(s).contains("Show more")
+}
+
+test "numbers, sizes and times for people" {
+    assert [count_of(n) for n in [0i64, 999, 1000, -1234567]] == ["0", "999", "1,000", "-1,234,567"]
+    assert [size(n) for n in [0u64, 1023, 1536, 9_568_256, 5_000_000_000]] == ["0 B", "1023 B", "1.5 KB", "9.1 MB", "4.6 GB"]
+    assert [duration(n) for n in [59u64, 60, 3661, 93_784]] == ["59 s", "1 min", "1 h 1 min", "1 d 2 h"]
+    assert short_id("018f3c9e-7b1a-7000-8000-abcdefabcdef") == "…efabcdef"
+    assert (time_of("")).into_str().contains("—")
+}

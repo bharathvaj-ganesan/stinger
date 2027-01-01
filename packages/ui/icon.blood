@@ -3,7 +3,7 @@
 namespace stinger.ui
 
 /// A picture beside a word. It says nothing to a screen reader: the word does.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub enum Icon {
     /// No icon.
     None,

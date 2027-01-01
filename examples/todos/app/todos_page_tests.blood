@@ -3,7 +3,9 @@ namespace app
 
 fn todo(id: str, title: str) -> Todo { Todo { id: id.clone(), title: title.clone(), done: false, created_at: "" } }
 
-fn opened() -> TodosPage { TodosPage { email: "ada@example.com", todos: [todo("1", "Milk"), todo("2", "<b>Bread</b>")] } }
+fn opened() -> TodosPage { TodosPage { todos: stinger.ui.Loaded.ready([todo("1", "Milk"), todo("2", "<b>Bread</b>")]) } }
+
+fn todos(s: TodosPage) -> Vec<Todo> { match s.todos { .Ready { value, .. } => value.clone(), _ => [] } }
 
 fn html_of(s: TodosPage) -> str { stinger.page.Page.draw(s).into_str() }
 
@@ -16,10 +18,10 @@ test "adding sends the draft and shows the todo that comes back" {
     TodosPage.on(mut s, .Add, mut cmds)
     TodosPage.on(mut s, .Add, mut cmds)
     assert cmds.sent() == ["POST /api/todos {\"title\":\"Eggs\",\"done\":false}"]
-    assert html_of(s).contains("Adding…")
+    assert html_of(s).contains("aria-busy=\"true\"")
     TodosPage.on(mut s, .Added { reply: stinger.page.Reply.ok(todo("3", "Eggs")) }, mut cmds)
     assert s.draft == ""
-    assert s.todos[0].title == "Eggs"
+    assert todos(s)[0].title == "Eggs"
 }
 
 test "a draft that breaks a limit is not sent" {
@@ -35,28 +37,41 @@ test "a change shows at once and is taken back when it fails" {
     let s = opened()
     let cmds = stinger.page.Commands.none<TodosPage.Msg>()
     TodosPage.on(mut s, .Toggle { id: "1" }, mut cmds)
-    assert s.todos[0].done
+    assert todos(s)[0].done
     assert cmds.sent() == ["PUT /api/todos/1 {\"title\":\"Milk\",\"done\":true}"]
     TodosPage.on(mut s, .Changed { id: "1", reply: stinger.page.Reply.failed(offline()) }, mut cmds)
-    assert !s.todos[0].done
-    assert html_of(s).contains("The server could not be reached.")
+    assert !todos(s)[0].done
+    assert cmds.said() == ["The todo was not changed"]
 }
 
 test "deleting takes the todo away once the server has" {
     let s = opened()
     let cmds = stinger.page.Commands.none<TodosPage.Msg>()
     TodosPage.on(mut s, .Delete { id: "2" }, mut cmds)
-    assert s.todos.len() == 2
+    assert todos(s).len() == 2
     TodosPage.on(mut s, .Deleted { id: "2", reply: stinger.page.Reply.ok(stinger.page.Done {}) }, mut cmds)
-    assert s.todos.len() == 1
+    assert todos(s).len() == 1
 }
 
 test "the page shows titles as text, and says when there is nothing" {
     let s = opened()
     assert html_of(s).contains("&lt;b&gt;Bread&lt;/b&gt;")
     assert html_of(s).contains("maxlength=\"200\"")
-    s.todos = []
+    s.todos = stinger.ui.Loaded.ready(Vec.new<Todo>())
     assert html_of(s).contains("Nothing to do")
-    s.loading = true
-    assert html_of(s).contains("aria-busy")
+    s.todos = .Loading
+    assert html_of(s).contains("Loading…")
+    // A list that did not load does not look like an empty one.
+    s.todos.take(.Err(offline()))
+    assert html_of(s).contains("Could not load the todos") && !html_of(s).contains("Nothing to do")
+}
+
+test "the filter is in the address" {
+    let s = opened()
+    let cmds = stinger.page.Commands.none<TodosPage.Msg>()
+    TodosPage.on(mut s, .Filter { to: Filters { show: "done" } }, mut cmds)
+    assert cmds.going() == "/?show=done"
+    assert html_of(s).contains("Nothing is done yet")
+    TodosPage.on(mut s, .Filter { to: Filters {} }, mut cmds)
+    assert html_of(s).contains("&lt;b&gt;Bread")
 }

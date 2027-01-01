@@ -1,0 +1,80 @@
+/// The app around its pages. A page does not know about it.
+namespace stinger.shell
+
+/// What an app says about itself. Every page asks for it, also those that packages bring, so they fit
+/// into any app. Provide it with [[Shell.Of]].
+pub service Shell { fn config() -> Config }
+
+///     stinger.shell.Shell.Of(.{ brand: "Shop", pages: Screens.pages("") })
+pub layer Shell.Of(config: Config): Shell { fn config() -> Config { config.clone() } }
+
+pub struct Config {
+    /// The app's name.
+    pub brand: str,
+    pub pages: Vec<Destination>,
+    /// The sections of the settings, in order. An app adds its own, leaves some out or moves them.
+    pub sections: Vec<Destination> = [],
+    /// Commands beside the pages.
+    pub commands: Vec<Command> = [],
+    /// Where the brand leads.
+    pub home: str = "/",
+}
+
+/// An entry of the command menu that an app adds. It opens an address, such as `/todos?new`.
+pub struct Command {
+    pub label: str,
+    pub path: str,
+    pub icon: stinger.ui.Icon = .None,
+    /// Entries of one group stand together, under its name.
+    pub group: str = "Actions",
+    pub words: str = "",
+    /// Listed first while nothing is typed.
+    pub suggested: bool = false,
+    pub admin: bool = false,
+}
+
+/// Who is signed in.
+priv struct Person { email: str, name: str = "", admin: bool = false }
+
+/// What to call them.
+priv fn called(p: Person) -> str { if p.name != "" { p.name.clone() } else { p.email.clone() } }
+
+/// Opens a page inside the shell. `at` is its path. Use it in the handler in place of
+/// `stinger.page.open`:
+///
+///     fn todos() -> http.Response fails { http.Answered } { stinger.shell.open("/todos", TodosPage { ... })? }
+///
+/// The page draws what goes into `<main>`, and knows nothing of what is around it. See
+/// `packages/shell/README.md`.
+pub fn open<S: stinger.page.Page + std.Json>(at: str, state: S) -> http.Response
+    needs { Shell, stinger.page.Assets, sql.Db, stinger.http.Current } fails { http.Answered } {
+    open_from(at, state, "app.wasm")?
+}
+
+/// The same for a page in another program than the app's own. A package that brings its own program
+/// uses it.
+pub fn open_from<S: stinger.page.Page + std.Json>(at: str, state: S, program: str) -> http.Response
+    needs { Shell, stinger.page.Assets, sql.Db, stinger.http.Current } fails { http.Answered } {
+    let c = Shell.config()
+    let after = " · ${c.brand}"
+    let main = stinger.page.part(state, program).set("data-after", after)
+    stinger.page.document(200, "${stinger.page.Page.title<S>(state)}$after", frame(at, person()?, c, main, stinger.page.Page.draw<S>(state)))
+}
+
+/// Opens a page that is only HTML.
+pub fn open_plain(at: str, title: str, content: html.Html) -> http.Response
+    needs { Shell, stinger.page.Assets, sql.Db, stinger.http.Current } fails { http.Answered } {
+    let c = Shell.config()
+    stinger.page.document(200, "$title · ${c.brand}", frame(at, person()?, c, html.Attrs.new(), content))
+}
+
+/// Who is calling.
+priv fn person() -> Person needs { sql.Db, stinger.http.Current } fails { http.Answered } {
+    let account = stinger.auth.current_account()?
+    Person { email: account.email, admin: account.role == stinger.auth.SUPER_ADMIN }
+}
+
+/// A moment in the words and the time zone of the person, which `app.js` knows. Without scripts it is
+/// the day.
+pub fn time(text: str) -> html.Html { html"<time datetime=\"$text\">${if text.len() > 10 { text[0..10].clone() } else { text.clone() }}</time>" }
+

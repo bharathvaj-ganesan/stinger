@@ -139,11 +139,11 @@ fn own_behaviors() needs { http.App, sql.Db } fails { sql.Error, std.json.Bad } 
 fn own_app() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, std.json.Bad, stinger.http.BadRoutes, std.os.Errno } {
     provide { Named, stinger.limits.Store.Memory(1000), stinger.page.Assets.None, stinger.http.ErrorPages.None, crypto.Unaudited, stinger.http.Current.Live, stinger.db.TestDb(own_schema()) } {
         provide {
-            Passwords.Argon2(CHEAP, 2), Sessions, Leaving.Traced, Pages.Live("Test"), Me.Live, Users.Live(.Some(std.Redacted.new("$KEY"))), Own.Live, Own.Http.App,
+            Passwords.Argon2(CHEAP, 2), Sessions, Leaving.Traced, Pages.Live("Test", ""), Me.Live, Users.Live(.Some(std.Redacted.new("$KEY"))), Own.Live, Own.Http.App,
             stinger.http.Stack(own_rules(), .{}),
         } { own_behaviors()? }
         provide {
-            Passwords.Argon2(CHEAP, 2), Sessions, Leaving.Traced, Pages.Live("Test"), Me.Live, Users.Live(.None), Own.Live, Own.Http.App,
+            Passwords.Argon2(CHEAP, 2), Sessions, Leaving.Traced, Pages.Live("Test", ""), Me.Live, Users.Live(.None), Own.Live, Own.Http.App,
             stinger.http.Stack(own_rules(), .{}),
         } { assert json_code(with_key(.Get, "", "", ""))? == "not_found" }
     }

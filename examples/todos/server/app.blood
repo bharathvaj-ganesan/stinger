@@ -30,6 +30,6 @@ fn serve(c: stinger.start.Config) -> u8
         stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None,
         stinger.page.Assets.Live(app.built_assets(), ".stinger/web"),
         app.Todos.Sql, app.TodoJobs.Live, app.TodoJobs.Jobs.Handlers, app.TodoTools.Live, app.TodoTools.Mcp,
-        app.Site.Live, app.Site.Http.App,
+        stinger.shell.Shell.Of(app.shell()), app.Screens.Live, app.Site.Live, app.Site.Http.App,
     } { stinger.start.serve(c, app.access_rules()) }
 }

@@ -1,0 +1,89 @@
+/// The sections of the settings that every app has, and the page where somebody lets an AI client in.
+namespace stinger.settings
+
+/// Mount it at `/`. `Settings.pages("")` goes into the pages of the app and `Settings.sections("")`
+/// into its sections.
+@derive(http.Api, stinger.http.Declared, stinger.shell.Pages, stinger.shell.Sections)
+pub service Settings {
+    /// Goes on to the first section.
+    @http.get(path: "/settings") @stinger.http.session
+    @stinger.shell.page(label: "Settings", icon: .Settings, shortcut: "mod+,", words: "preferences options")
+    fn index() -> http.Response fails { http.Answered }
+
+    @http.get(path: "/settings/account") @stinger.http.session
+    @stinger.shell.section(label: "Account", group: "Personal", icon: .User, words: "profile me user", finds: "Email, Change password, Sessions, Sign out everywhere")
+    fn account() -> http.Response fails { http.Answered }
+
+    @http.get(path: "/settings/appearance") @stinger.http.session
+    @stinger.shell.section(label: "Appearance", group: "Personal", icon: .Sun, words: "theme color mode", finds: "Dark theme, Light theme, System theme")
+    fn appearance() -> http.Response fails { http.Answered }
+
+    @http.get(path: "/settings/security") @stinger.http.session
+    @stinger.shell.section(label: "Security", group: "Personal", icon: .Lock, text: "Passkeys let you sign in without a password.", words: "webauthn face id touch id fingerprint login sign in", finds: "Add a passkey, Your passkeys")
+    fn security() -> http.Response fails { http.Answered }
+
+    @http.get(path: "/settings/mcp") @stinger.http.session
+    @stinger.shell.section(label: "MCP", group: "Personal", icon: .Link, text: "Let AI clients such as Claude, ChatGPT or Cursor use this app as you.", words: "ai agent oauth token claude model context protocol", finds: "Server address, API keys, Connected apps")
+    fn mcp() -> http.Response fails { http.Answered }
+
+    /// Where the OAuth server of `stinger.mcp` sends the browser.
+    @http.get(path: "/connect") @stinger.http.session
+    @http.query_params(request, error, error_description)
+    fn connect(request: Option<str>, error: Option<str>, error_description: Option<str>) -> http.Response fails { http.Answered }
+}
+
+pub layer Settings.Live: Settings
+    needs { stinger.shell.Shell, stinger.auth.Me, stinger.passkeys.Passkeys, stinger.mcp.Connections, stinger.page.Assets, sql.Db, stinger.http.Current } {
+    fn index() -> http.Response fails { http.Answered } {
+        let account = stinger.auth.current_account()?
+        let admin = account.role == stinger.auth.SUPER_ADMIN
+        let first = "/"
+        for x in stinger.shell.Shell.config().sections { if !x.admin || admin { first = x.path.clone(); break } }
+        http.Response.empty(303).with_header("Location", first)
+    }
+    fn account() -> http.Response fails { http.Answered } {
+        stinger.shell.open_from("/settings/account", AccountPage { me: stinger.auth.Me.info()?, sessions: stinger.ui.Loaded.ready(stinger.auth.Me.sessions()?) }, PROGRAM)?
+    }
+    fn appearance() -> http.Response fails { http.Answered } { stinger.shell.open_plain("/settings/appearance", "Appearance", appearance_content())? }
+    fn security() -> http.Response fails { http.Answered } {
+        let state = SecurityPage { passkeys: stinger.ui.Loaded.ready(stinger.passkeys.Passkeys.list()?), script: stinger.passkeys.script_url("/api/passkeys/ceremony") }
+        stinger.shell.open_from("/settings/security", state, PROGRAM)?
+    }
+    fn mcp() -> http.Response fails { http.Answered } {
+        let state = McpPage { address: stinger.mcp.Connections.server().url, keys: stinger.ui.Loaded.ready(stinger.mcp.Connections.list_keys()?), apps: stinger.ui.Loaded.ready(stinger.mcp.Connections.list_connections()?) }
+        stinger.shell.open_from("/settings/mcp", state, PROGRAM)?
+    }
+    fn connect(request: Option<str>, error: Option<str>, error_description: Option<str>) -> http.Response fails { http.Answered } {
+        let page = ConnectPage { brand: stinger.shell.Shell.config().brand, email: stinger.auth.current_account()?.email }
+        if error is .Some(code) { return nothing_to_answer(page, "This app cannot connect", error_description ?? code) }
+        let .Some(id) = request else { return nothing_to_answer(page, "Nothing to approve", "Start connecting from your AI client. It opens this page for you.") }
+        match try stinger.mcp.Connections.consent(id) {
+            .Ok(consent) => stinger.page.open(ConnectPage { ask: .Some(consent), ..page }, PROGRAM),
+            .Err(e) => { if e.answer.status != 404 { fail e }; nothing_to_answer(page, OUTDATED, START_AGAIN) },
+        }
+    }
+}
+
+priv fn nothing_to_answer(page: ConnectPage, problem: str, text: str) -> http.Response needs { stinger.page.Assets } {
+    stinger.page.open(ConnectPage { problem: problem.clone(), text: text.clone(), ..page.clone() }, PROGRAM)
+}
+
+/// The WebAssembly that has the pages of this package.
+priv const PROGRAM: str = "settings.wasm"
+
+/// The theme needs no page behind it: `ui.js` keeps the choice and shows it at once.
+priv fn appearance_content() -> html.Html {
+    let choices = [("", "System", stinger.ui.Icon.Monitor), ("light", "Light", .Sun), ("dark", "Dark", .Moon)]
+    let buttons: Vec<html.Html> = [html"<button type=\"button\" data-theme-choice=\"$value\">${stinger.ui.icon(icon)}<span>$label</span></button>" for (value, label, icon) in choices]
+    stinger.ui.card(stinger.ui.item("Theme", text: "Kept in this browser.", end: html"<div class=\"toggles themes\" role=\"group\" aria-label=\"Theme\">$buttons</div>"))
+}
+
+/// Things about one row, under its title.
+priv fn facts(parts: Vec<html.Html>) -> html.Html { html"<p class=\"meta facts-line\">${[html"<span>$p</span>" for p in parts]}</p>" }
+
+priv fn last_used(at: Option<str>) -> html.Html { match at { .Some(t) => html"Last used ${stinger.shell.time(t)}", .None => html"Never used" } }
+
+/// A row with a title, facts under it and buttons at its end.
+priv fn fact_row(key: str, icon: stinger.ui.Icon, title: str, about: Vec<html.Html>, end: html.Html, busy: bool) -> html.Html {
+    stinger.ui.list_row(key, html"<div class=\"item\">${stinger.ui.icon(icon)}<div class=\"grow\"><p class=\"strong\">$title</p>${facts(about)}</div><div class=\"actions\">$end</div></div>", busy: busy)
+}

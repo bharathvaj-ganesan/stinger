@@ -56,6 +56,12 @@ pub fn tabs(id: str, label: str, options: [(str, str)], value: str, on: (str) ->
         """
 }
 
+/// Pages that belong together, each `(address, label)`, as links that look like tabs. `here` is the
+/// address of the one that is open.
+pub fn tab_links(label: str, options: [(str, str)], here: str) -> html.Html {
+    html"<nav class=\"tab-list\" aria-label=\"$label\">${[html"<a href=\"$to\" ${html.attr_if("aria-current", "page", to == here)}>$text</a>" for (to, text) in options]}</nav>"
+}
+
 /// A group is one stop of the Tab key: what is chosen, or the first. `ui.js` adds the arrow keys.
 priv fn stop(options: [(str, str)], v: str, value: str) -> str {
     let chosen = options.any({ o => o.0 == value })

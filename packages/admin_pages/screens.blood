@@ -1,0 +1,129 @@
+/// The pages of the internal area, which `stinger.start` mounts at /admin for an app that lists
+/// [[entry]] among its pages. To everybody but administrators they are not there.
+namespace stinger.admin.pages
+
+/// Where the area is. The pages know it, and the APIs below it, so mount it nowhere else.
+pub const BASE: str = "/admin"
+
+const ADMIN: stinger.admin.Admin.Calls = stinger.admin.Admin.Calls { base: "/admin/api" }
+const JOBS: stinger.jobs.Admin.Calls = stinger.jobs.Admin.Calls { base: "/admin/api/jobs" }
+const SETTINGS: stinger.kv.Settings.Calls = stinger.kv.Settings.Calls { base: "/admin/api/settings" }
+
+/// The area as one entry of an app's pages, which only administrators see. It turns the area on:
+///
+///     let pages = Screens.pages("")
+///     pages.push(stinger.admin.pages.entry())
+pub fn entry() -> stinger.shell.Destination {
+    .{ label: "Admin", path: BASE, icon: .Monitor, admin: true, words: "overview jobs queue schedules errors logs system configuration settings" }
+}
+
+/// The pages. They are open to anyone signed in, because a refusal by the access rules would tell that
+/// they exist. Each operation asks [[visitor]] first, and a test holds them to it.
+@derive(http.Api, stinger.http.Declared)
+pub service Screens {
+    @http.get(path: "/") @stinger.http.session
+    fn overview() -> http.Response fails { http.Answered }
+
+    @http.get(path: "/jobs") @stinger.http.session
+    @http.query_struct(filters)
+    fn jobs(filters: JobFilters) -> http.Response fails { http.Answered }
+
+    @http.get(path: "/jobs/{id}") @stinger.http.session
+    fn job(id: str) -> http.Response fails { http.Answered }
+
+    @http.get(path: "/schedules") @stinger.http.session
+    fn schedules() -> http.Response fails { http.Answered }
+
+    @http.get(path: "/errors") @stinger.http.session
+    @http.query_struct(filters)
+    fn errors(filters: ErrorFilters) -> http.Response fails { http.Answered }
+
+    @http.get(path: "/errors/{id}") @stinger.http.session
+    fn error(id: str) -> http.Response fails { http.Answered }
+
+    @http.get(path: "/logs") @stinger.http.session
+    @http.query_struct(filters)
+    fn logs(filters: LogFilters) -> http.Response fails { http.Answered }
+
+    @http.get(path: "/system") @stinger.http.session
+    fn system() -> http.Response fails { http.Answered }
+
+    @http.get(path: "/configuration") @stinger.http.session
+    fn configuration() -> http.Response fails { http.Answered }
+}
+
+pub layer Screens.Live: Screens
+    needs { stinger.admin.Admin, stinger.jobs.Admin, stinger.kv.Settings, stinger.shell.Shell, stinger.page.Assets, stinger.http.Current, sql.Db } {
+    fn overview() -> http.Response fails { http.Answered } {
+        visitor()?
+        show(BASE, OverviewPage { overview: stinger.ui.Loaded.ready(stinger.admin.Admin.overview()) })?
+    }
+    fn jobs(filters: JobFilters) -> http.Response fails { http.Answered } {
+        visitor()?
+        let f = filters.clone()
+        let state = JobsPage {
+            search: f.search.clone(), stats: fetched(try stinger.jobs.Admin.stats()), names: stinger.jobs.Admin.names() ?? [], kinds: stinger.jobs.Admin.kinds(),
+            jobs: fetched(try stinger.jobs.Admin.list(some(f.state), some(f.name), some(f.search), f.since(), f.until(), .Some(JOBS_PER_PAGE), .Some(f.offset()))),
+            filters: f,
+        }
+        show("$BASE/jobs", state)?
+    }
+    fn job(id: str) -> http.Response fails { http.Answered } {
+        visitor()?
+        let detail = stinger.jobs.Admin.get(id)?
+        let lines = fetched(try stinger.jobs.Admin.logs(id, .None, .None))
+        show("$BASE/jobs/$id", JobPage { id: id.clone(), detail: stinger.ui.Loaded.ready(detail), lines })?
+    }
+    fn schedules() -> http.Response fails { http.Answered } {
+        visitor()?
+        show("$BASE/schedules", SchedulesPage { schedules: fetched(try stinger.jobs.Admin.schedules()), kinds: stinger.jobs.Admin.kinds() })?
+    }
+    fn errors(filters: ErrorFilters) -> http.Response fails { http.Answered } {
+        visitor()?
+        let f = filters.clone()
+        let errors = fetched(try stinger.admin.Admin.errors(some(f.state), some(f.q), some(f.after)))
+        show("$BASE/errors", ErrorsPage { errors, search: f.q.clone(), filters: f })?
+    }
+    fn error(id: str) -> http.Response fails { http.Answered } {
+        visitor()?
+        let detail = stinger.admin.Admin.error(id)?
+        show("$BASE/errors/$id", ErrorPage { id: id.clone(), detail: stinger.ui.Loaded.ready(detail) })?
+    }
+    fn logs(filters: LogFilters) -> http.Response fails { http.Answered } {
+        visitor()?
+        let f = filters.clone()
+        let lines = fetched(try stinger.admin.Admin.logs(some(f.level), some(f.q), some(f.request_id), some(f.after)))
+        show("$BASE/logs", LogsPage { lines, search: f.q.clone(), request: f.request_id.clone(), filters: f })?
+    }
+    fn system() -> http.Response fails { http.Answered } {
+        visitor()?
+        show("$BASE/system", SystemPage { system: stinger.ui.Loaded.ready(stinger.admin.Admin.system()) })?
+    }
+    fn configuration() -> http.Response fails { http.Answered } {
+        visitor()?
+        show("$BASE/configuration", ConfigurationPage { settings: fetched(try stinger.kv.Settings.list(.None)) })?
+    }
+}
+
+/// "Not found" for everybody who is no administrator.
+priv fn visitor() needs { stinger.http.Current } fails { http.Answered } {
+    let admin = match stinger.http.Current.caller() { .Some(c) => c.admin, .None => false }
+    if !admin { fail stinger.http.problem(404, "not_found", "") }
+}
+
+priv fn show<S: stinger.page.Page + std.Json>(at: str, state: S) -> http.Response
+    needs { stinger.shell.Shell, stinger.page.Assets, sql.Db, stinger.http.Current } fails { http.Answered } {
+    stinger.shell.open_from(at, state, "admin.wasm")?
+}
+
+/// What an operation answered, as a page keeps it. A page that did not get its data says so itself.
+priv fn fetched<T: std.Storable>(move answer: Result<T, http.Answered>) -> stinger.ui.Loaded<T> {
+    match move answer {
+        .Ok(value) => stinger.ui.Loaded.ready(move value),
+        .Err(a) => {
+            let text = match a.answer.body { .Text(t) => t.clone(), _ => "" }
+            let problem = std.json.decode<stinger.http.Problem>(text) ?? stinger.http.Problem { status: a.answer.status, code: "failed", title: "" }
+            .Failed { problem, again: false }
+        },
+    }
+}

@@ -30,7 +30,8 @@ stinger.ui.button` explains one, `blood map --sig 'stinger.ui.*'` lists them all
 | Actions | `button`, `submit`, `link_button`, `menu`, `context_menu`, `tip` |
 | A form with names | `field`, `area`, `select`, `check_field`, `toggle_field`, `radio_field`, `form_problem`, `error_of`, `problem` |
 | A choice in the page's state | `checkbox`, `toggle`, `radios`, `toggle_group`, `tabs`, `search_select` |
-| Data | `table`, `list`, `item`, `facts`, `stat`, `stat_filter`, `pagination`, `pagination_here`, `status`, `badge` |
+| Pages that belong together | `tab_links` |
+| Data | `table`, `list`, `item`, `facts`, `stat`, `stat_filter`, `stat_link`, `pagination`, `pagination_here`, `status`, `badge` |
 | Data on its way | `Loaded` with `loaded` or `loaded_list`, `skeleton_list`, `skeleton_table`, `skeleton_card`, `spinner`, `progress` |
 | Nothing, or a failure | `empty`, `failed`, `alert` |
 | Over the page | `dialog`, `confirm`, `opens`, `closes`, `toasts` |

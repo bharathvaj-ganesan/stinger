@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { start } from './chrome.mjs'
 
 const [base, setupPath, shots] = process.argv.slice(2)
-const { tab, step, stop } = await start(base, shots)
+const { tab, step, stop, complaints } = await start(base, shots)
 const settled = `!document.querySelector('.list [aria-busy=true]')`
 const titles = `[...document.querySelectorAll('.list .text')].map(e => e.textContent)`
 
@@ -49,11 +49,11 @@ try {
 
   await step('a todo that breaks a limit is refused before it is sent', async () => {
     await t.type('   '); await t.enter()
-    await t.until(`document.querySelector('.field-error')?.textContent === 'Must not be empty.'`)
+    await t.until(`document.querySelector('.add .error')?.textContent === 'Must not be empty.'`)
     assert.equal(await t.run(`document.querySelector('.add input').maxLength`), 200)
     await t.run(`document.querySelector('.add input').select()`); await t.type('')
     await t.press('Backspace', 'Backspace', 8)
-    await t.until(`!document.querySelector('.field-error')`)
+    await t.until(`!document.querySelector('.add .error')`)
   })
 
   await step('typing keeps its place while the page changes around it', async () => {
@@ -80,9 +80,9 @@ try {
   })
 
   await step('todos are completed and deleted, and a full load shows the same', async () => {
-    await t.click('li:nth-child(2) .check')
-    await t.until(`document.querySelector('li:nth-child(2)').className === 'done'`)
-    await t.click('li:nth-child(1) .danger')
+    await t.click('.list li:nth-child(2) .check')
+    await t.until(`document.querySelector('.list li:nth-child(2)').className === 'done'`)
+    await t.click('.list li:nth-child(1) .icon-only')
     await t.until(`${titles}.length === 3`)
     await t.until(settled)
     const before = await t.run(`document.querySelector('main').innerText`)
@@ -107,19 +107,91 @@ try {
     await t.until(`document.querySelector('.check').getAttribute('aria-checked') === 'false' && ${settled}`)
   })
 
+  const key = (key, code, modifiers = 0, windowsVirtualKeyCode = 0) => Promise.all(['keyDown', 'keyUp'].map(type => t.cdp('Input.dispatchKeyEvent', { type, key, code, modifiers, windowsVirtualKeyCode })))
+  const mod = await t.run(`/Mac/.test(navigator.platform) ? 4 : 2`)
+
+  await step('the filter is in the address, and a reload keeps it', async () => {
+    await t.click('.toggles button:nth-child(3)')
+    await t.until(`location.search === '?show=done' && document.querySelector('.empty')?.innerText.includes('Nothing is done yet')`)
+    await t.open('/?show=done'); await t.ready()
+    await t.until(`document.querySelector('.toggles [aria-checked=true]').textContent === 'Done'`)
+    await t.click('.toggles button:nth-child(1)')
+    await t.until(`location.search === '' && ${titles}.length === 3`)
+  })
+
+  await step('the command menu works with the keyboard alone', async () => {
+    await t.click('h1')
+    await key('k', 'KeyK', mod, 75)
+    await t.until(`document.activeElement.closest('#commands') && document.activeElement.matches('input')`)
+    await t.shot('commands')
+    for (const name of ['ArrowDown', 'ArrowDown', 'ArrowUp']) await key(name, name)
+    const active = `document.getElementById(document.activeElement.getAttribute('aria-activedescendant'))`
+    await t.until(`${active}.textContent.startsWith('Settings') && ${active}.ariaSelected === 'true'`)
+    await t.type('drk')
+    await t.until(`${active}.textContent === 'Dark theme'`)
+    await t.shot('commands-found')
+    await t.enter()
+    await t.until(`document.documentElement.dataset.theme === 'dark' && !document.querySelector('#commands').open`)
+    await key('k', 'KeyK', mod, 75)
+    await t.until(`document.querySelector('#commands').open`)
+    await t.type('zzz')
+    await t.until(`document.querySelector('#commands').innerText.includes('Nothing found.')`)
+    await key('Escape', 'Escape', 0, 27)
+    await t.until(`!document.querySelector('#commands').open`)
+    await key('k', 'KeyK', mod, 75)
+    await t.type('system')
+    await t.until(`${active}?.textContent === 'System theme'`)
+    await t.enter()
+    await t.until(`!document.documentElement.dataset.theme && !document.querySelector('#commands').open`)
+  })
+
+  await step('the frame works with the keyboard alone, and every control has a name', async () => {
+    assert.deepEqual(await complaints(t), [])
+    await t.open('/'); await t.ready()
+    await key('Tab', 'Tab', 0, 9)
+    await t.until(`document.activeElement.textContent === 'Skip to the content'`)
+    await t.enter()
+    await t.until(`document.activeElement.id === 'content'`)
+    await t.run(`document.querySelector('.account').focus()`)
+    await t.enter()
+    // The menu opens upwards, with signing out first and so the farthest away.
+    await t.until(`document.activeElement.innerText.trim() === 'Sign out' && !!document.activeElement.closest('#account')`)
+    await t.shot('account-menu')
+    await key('End', 'End', 0, 35)
+    await t.until(`document.activeElement.innerText.startsWith('Settings')`)
+    await key('Escape', 'Escape', 0, 27)
+    await t.until(`document.activeElement.matches('.account')`)
+  })
+
+  await step('on a phone the navigation is a drawer', async () => {
+    await t.look(390, 'light')
+    await t.click('[popovertarget=side]')
+    await t.until(`document.querySelector('#side').matches(':popover-open') && document.querySelector('#side').getBoundingClientRect().left === 0`)
+    await t.click('.account')
+    await t.until(`document.querySelector('#account').matches(':popover-open')`)
+    await new Promise(r => setTimeout(r, 200))
+    await t.shot('drawer-phone')
+    await key('Escape', 'Escape', 0, 27)
+    await key('Escape', 'Escape', 0, 27)
+    await t.until(`!document.querySelector('#side').matches(':popover-open')`)
+    await t.look(1200, 'light')
+  })
+
   await step('a server that cannot be reached is said, and the change is taken back', async expect => {
     expect('ERR_INTERNET_DISCONNECTED')
     await t.cdp('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 })
     await t.click('.check')
-    await t.until(`document.querySelector('.notice')?.textContent.includes('could not be reached')`)
+    await t.until(`document.querySelector('[data-news-here] .toast')?.textContent.includes('could not be reached')`)
     assert.equal(await t.run(`document.querySelector('.check').getAttribute('aria-checked')`), 'false')
     await t.shot('failed')
-    await t.cdp('Network.emulateNetworkConditions', { offline: false, latency: 300, downloadThroughput: -1, uploadThroughput: -1 })
-    await t.click('.notice button')
-    await t.until(`!!document.querySelector('.skeleton')`)
-    await t.shot('loading')
-    await t.until(`${titles}.length === 3 && !document.querySelector('.notice')`)
+    await t.click('[data-news-here] .toast button')
+    await t.until(`!document.querySelector('[data-news-here] .toast')`)
+    // Coming back after a while loads the list again. What is there stays when that fails.
+    await t.run(`(() => { const now = Date.now; dispatchEvent(new Event('blur')); Date.now = () => now() + 20000; dispatchEvent(new Event('focus')); Date.now = now })()`)
+    await t.until(`document.querySelector('.alert')?.textContent.includes('Could not refresh the todos') && ${titles}.length === 3`)
     await t.cdp('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 })
+    await t.click('.alert button')
+    await t.until(`${titles}.length === 3 && !document.querySelector('.alert')`)
   })
 
   await step('scripts cannot read the session, and inline scripts do not run', async expect => {
@@ -143,12 +215,17 @@ try {
     await plain.click('[name=password]'); await plain.type('correct horse')
     await plain.enter()
     await plain.until(`location.search === '?from=mail' && ${titles}.length === 3`)
-    await plain.click('.who button')
+    await plain.click('[popovertarget=side]')
+    await plain.until(`document.querySelector('#side').getBoundingClientRect().left === 0`)
+    await plain.click('.account')
+    await new Promise(r => setTimeout(r, 300))
+    await plain.click('#account button')
     await plain.until(`location.pathname === '/login'`)
   })
 
   await step('signing out ends the session', async () => {
-    await t.click('.who button')
+    await t.click('.account')
+    await t.click('#account button')
     await t.until(`location.pathname === '/login'`)
     await t.shot('login-light')
     await t.open('/')
