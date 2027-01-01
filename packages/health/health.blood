@@ -52,7 +52,7 @@ pub layer Shutdown.Live: Shutdown {
 }
 
 /// Starts the shutdown when a signal arrives that the program watches. `stinger.http.serve` watches
-/// SIGINT and SIGTERM, so provide this around it.
+/// SIGINT and SIGTERM, so provide this around it, and set its `linger_ms` so that probes can see the 503.
 pub layer Shutdown.OnSignal: std.sys.Signals needs { std.sys.Signals, Shutdown } {
     fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
         let got = std.sys.Signals.try_recv(w)?
