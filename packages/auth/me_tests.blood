@@ -70,7 +70,9 @@ fn own_behaviors() needs { http.App, sql.Db } fails { sql.Error, std.json.Bad } 
     assert !bob.super_admin
     assert with_key(.Post, "", "{\"email\": \"BOB@example.com\", \"password\": \"battery staple\"}").status == 409
     assert with_key(.Post, "", "{\"email\": \"no\", \"password\": \"short\"}").status == 422
-    assert std.json.decode<Users.List>(text(with_key(.Get, "")))?.users == [ada.clone(), bob.clone()]
+    // Made in the same millisecond, they have no order.
+    let users = std.json.decode<Users.List>(text(with_key(.Get, "")))?.users
+    assert users == [ada.clone(), bob.clone()] || users == [bob.clone(), ada.clone()]
     assert !text(with_key(.Get, "")).contains("argon2")
 
     // Sessions: each sees and ends only their own.
