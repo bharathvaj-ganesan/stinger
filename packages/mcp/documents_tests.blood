@@ -1,0 +1,113 @@
+/// Slow and unwilling addresses of client documents.
+namespace stinger.mcp
+
+/// Holds every fetch until the test lets go.
+service Gate { fn count() -> u64; fn let_go() }
+
+layer Documents.Held: Documents, Gate needs { std.tasks.Tasks } {
+    let waiting: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn count() -> u64 { waiting.load(.Acquire) }
+    fn let_go() { open.store(1, .Release) }
+    fn fetch(_url: str) -> str fails { NoDocument } {
+        let _ = waiting.fetch_add(1, .AcqRel)
+        while open.load(.Acquire) == 0 { std.tasks.sleep(std.time.millis(5)) ?? () }
+        fail NoDocument {}
+    }
+}
+
+fn port_of(lines: log.Ring.Buffer) -> u16 needs { std.tasks.Tasks } {
+    while true {
+        for r in lines.snapshot() { for f in r.fields { if f.key == "port" && f.value is .Uint(n) { return n.to_u16() } } }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    0
+}
+
+fn ask_raw(port: u16, path: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+    move fd
+}
+
+fn answer_of(move fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 4096)? > 0 {}
+    got.to_str() ?? "not text"
+}
+
+/// What an unrelated request got while 32 documents are asked for, twice as many as there are
+/// workers, and then the answers to those.
+fn flood(lines: log.Ring.Buffer) -> Vec<str> needs { Gate, std.sys.Net, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    defer std.sys.Signals.Test.inject(.Term)
+    let port = port_of(lines)
+    let open = Vec.new_linear<std.os.Fd>()
+    for i in 0..32 { match try ask_raw(port, "/oauth/authorize?client_id=https://n$i.example/x") { .Ok(fd) => open.push_linear(move fd), .Err(_) => {} } }
+    let out: Vec<str> = [match try ask_raw(port, "/.well-known/oauth-authorization-server") { .Ok(fd) => answer_of(move fd) ?? "failed", .Err(_) => "failed" }]
+    out.push("${Gate.count()}")
+    Gate.let_go()
+    for fd in move open { out.push(answer_of(move fd) ?? "failed") }
+    out
+}
+
+@timeout(ms: 20000)
+test "slow client documents hold up nobody else" {
+    let lines = log.Ring.Buffer.new(200)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } { provide {
+        std.Log.Null, log.Ring(lines), std.sys.Signals.Test, stinger.http.Current.Live, stinger.http.Streams.None, stinger.db.TestDb(schema()), People.Two,
+        Documents.Held, Limits.None, AllTools,
+    } { provide {
+        Auth(settings()), Protocol.Live(settings()), Connections.Live(settings()), App.Live, App.Http.App,
+        stinger.http.Stack(app_rules(), .{}), Front(settings()),
+    } {
+        scope {
+            let client = fork { flood(lines) }
+            let ended = try { stinger.http.serve(0)?; true } catch { stinger.http.BadRoutes { .. } | std.sys.IoError { .. } => false }
+            let heard = client.join_ok()
+            assert ended
+            assert heard.len() == 34
+            assert heard[0].starts_with("HTTP/1.1 200")
+            assert heard[1] == "2"
+            assert heard.filter({ h => h.contains("error=temporarily_unavailable") }).len() == 30
+            assert heard.filter({ h => h.contains("error=invalid_client") }).len() == 2
+        }
+    } } }
+}
+
+/// Counts the fetches of each address. `https://good.example/` has a document.
+layer Documents.Counted(asked: std.sync.Shared<std.sync.Mutex<u64>>): Documents {
+    fn fetch(url: str) -> str fails { NoDocument } {
+        std.sync.Shared.with_mutex<u64, ()>(asked) { mut n => n += 1 }
+        if url.starts_with("https://good.example/") { "text" } else { fail NoDocument {} }
+    }
+}
+
+fn outcome(l: Library, url: str) -> str needs { Documents, std.sys.Clock } { try { read_known(l, url)? } catch { Refusal { code, .. } => code } }
+
+test "a document and a failure are remembered for a while, and not without end" {
+    let asked = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Clock.Test, Documents.Counted(asked) } {
+        let l = open_library()
+        defer close_library(move l)
+        for _ in 0..3 { assert outcome(l, "https://good.example/1") == "text" }
+        for _ in 0..3 { assert outcome(l, "https://bad.example/1") == "invalid_client" }
+        assert count(asked) == 2
+        std.sys.Clock.Test.advance(std.time.seconds(FAILED_SECONDS))
+        let _ = outcome(l, "https://good.example/1")
+        let _ = outcome(l, "https://bad.example/1")
+        assert count(asked) == 3
+        for i in 0..500 { let _ = outcome(l, "https://bad.example/$i") }
+        assert l.known.with { mut all => all.len() } == MAX_KNOWN
+        // Failures do not push out what is good.
+        let before = count(asked)
+        assert outcome(l, "https://good.example/1") == "text"
+        assert count(asked) == before
+        std.sys.Clock.Test.advance(std.time.seconds(FRESH_SECONDS))
+        let _ = outcome(l, "https://good.example/1")
+        assert count(asked) == before + 1
+    }
+}

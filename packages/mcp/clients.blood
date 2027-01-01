@@ -176,11 +176,11 @@ priv fn is_document_id(id: str) -> bool {
 }
 
 /// The client that `id` names.
-priv fn find_client(settings: Settings, id: str) -> Client
-    needs { Documents, sql.Db, stinger.http.Current } fails { Refusal, http.Answered } {
+priv fn find_client(settings: Settings, library: Library, id: str) -> Client
+    needs { Documents, sql.Db, stinger.http.Current, std.sys.Clock } fails { Refusal, http.Answered } {
     if id.starts_with("https:") {
         if !settings.metadata_documents { fail refuse("invalid_client", "Client metadata documents are not accepted here.") }
-        return read_client(id)?
+        return read_client(library, id)?
     }
     let row = registered_client(id)?
     Client {
@@ -200,9 +200,9 @@ struct Document {
     token_endpoint_auth_method: Option<str>,
 }
 
-priv fn read_client(id: str) -> Client needs { Documents } fails { Refusal } {
+priv fn read_client(library: Library, id: str) -> Client needs { Documents, std.sys.Clock } fails { Refusal } {
     if !is_document_id(id) { fail refuse("invalid_client", "The client ID is not a plain HTTPS URL of a document.") }
-    let text = Documents.fetch(id) catch { NoDocument {} => fail refuse("invalid_client", "The client metadata document could not be fetched.") }
+    let text = read_known(library, id)?
     let doc = std.json.decode<Document>(text) catch { _ => fail refuse("invalid_client", "The client metadata document is not valid.") }
     if doc.client_id != id { fail refuse("invalid_client", "The client metadata document names another client ID.") }
     if (doc.token_endpoint_auth_method ?? "none") != "none" { fail refuse("invalid_client", "A client with a metadata document cannot have a secret.") }

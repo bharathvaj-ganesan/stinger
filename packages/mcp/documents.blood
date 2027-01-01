@@ -1,0 +1,54 @@
+/// How often and how long the server goes out for client metadata documents. Strangers name their
+/// addresses, and a name server of theirs can take as long as it likes, since looking up a name has
+/// no time limit in the operating system. So few requests wait for it, and the others never do.
+namespace stinger.mcp
+
+/// Requests that may fetch at the same time.
+priv const FETCHES: u64 = 2
+/// How long a document is used again without asking, and how long an address that failed is not
+/// asked again.
+priv const FRESH_SECONDS: i64 = 300
+priv const FAILED_SECONDS: i64 = 30
+priv const MAX_KNOWN: u64 = 100
+
+/// `text` is `None` for an address that failed.
+priv struct Known { text: Option<str>, until: i64 }
+
+priv struct Library { slots: std.sync.Semaphore, known: std.sync.Mutex<Map<str, Known>> }
+
+priv fn open_library() -> Library {
+    Library { slots: std.sync.Semaphore.new(FETCHES), known: std.sync.Mutex.new(Map.new<str, Known>()) }
+}
+
+priv fn close_library(move l: Library) {
+    let Library { known, .. } = move l
+    let _ = std.sync.Mutex.into_inner(move known)
+}
+
+/// The document at `url`. It never waits for the fetches of others.
+priv fn read_known(l: Library, url: str) -> str needs { Documents, std.sys.Clock } fails { Refusal } {
+    let before = now()
+    let known: Option<Option<str>> = l.known.with { mut all => match all.get_view(url) { .Some(k) if k.until > before => .Some(k.text.clone()), _ => .None } }
+    if known is .Some(text) { return text ?? fail unfetched() }
+    if !l.slots.try_acquire_one() {
+        fail refuse("temporarily_unavailable", "Too many client metadata documents are being fetched. Try again in a moment.", 503)
+    }
+    defer l.slots.release(1)
+    let text = (try Documents.fetch(url)).ok()
+    let after = now()
+    l.known.with { mut all => keep(mut all, url, text, after) }
+    text ?? fail unfetched()
+}
+
+priv fn unfetched() -> Refusal { refuse("invalid_client", "The client metadata document could not be fetched.") }
+
+priv fn keep(mut all: Map<str, Known>, url: str, text: Option<str>, now: i64) {
+    if all.len() >= MAX_KNOWN { for old in all.keys_view().to_vec() { if all.get_view(old) is .Some(k) && k.until <= now { let _ = all.remove(old) } } }
+    if all.len() >= MAX_KNOWN {
+        // Failures are cheap to make, so they do not push out a document.
+        if text is .None { return }
+        all.clear()
+    }
+    let seconds = if text.is_some() { FRESH_SECONDS } else { FAILED_SECONDS }
+    all.insert(url.clone(), Known { text: text.clone(), until: now + seconds })
+}
