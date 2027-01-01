@@ -114,12 +114,15 @@ if [ -n "$targets" ]; then
   start_database
   part 1800 "tests on PostgreSQL" env STINGER_TEST_DATABASE_URL="$server/postgres" blood test $targets --tag postgres
 fi
-project='^(cli|templates|examples/todos|scripts|packages/(page|ui|auth|http|start))/'
+project='^(cli|templates|examples/todos|scripts|packages/(page|ui|auth|http|start|shell|settings|files_page))/'
 if touches "$project"; then
   part 2400 "a new project in Chrome, on SQLite" apart env BROWSER=1 PORT="$(free_port)" scripts/smoke.sh sqlite
 fi
 if touches '^(examples/gallery|packages/(page|ui))/|^scripts/(gallery|chrome)'; then
   part 900 "every component in Chrome" env CHECK=1 scripts/gallery.sh "$(free_port)"
+fi
+if touches '^packages/(admin|admin_pages|admin_trial|shell|page|ui)/|^scripts/(admin|chrome)'; then
+  part 1200 "the internal area in Chrome" apart env CHECK=1 scripts/admin.sh "$(free_port)"
 fi
 if touches '^packages/(jobs|jobs_trial|start)/'; then
   part 900 "a worker that is killed" packages/jobs_trial/run.sh
