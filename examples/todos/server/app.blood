@@ -1,0 +1,35 @@
+/// The app and what it stands on. Everything around it is in `stinger.start.serve`.
+namespace server
+
+/// The tables of the framework, and then those of the app.
+pub fn migrations() -> Vec<sql.Migration> {
+    let all = stinger.start.migrations()
+    for m in app.migrations() { all.push(m.clone()) }
+    all
+}
+
+/// `server` serves. `server db ...` reviews and applies migrations, and `server admin ...` says who is a
+/// super admin. Returns the exit status.
+fn run(args: Vec<str>, env: stinger.start.Env) -> u8
+    needs { stinger.start.Machine, sql.Db } fails { sql.Error } {
+    let c = stinger.start.Config { name: "Todos", env: env.clone(), migrations: migrations(), shell: .Some(stinger.shell.App.shell<app.Shop>()) }
+    if !args.is_empty() { return stinger.start.command(args, c)? }
+    try { serve(c)? } catch {
+        stinger.files.Fault.Unavailable { cause } => stinger.start.stop("FILES_DIR cannot be used: $cause."),
+        stinger.files.Fault.Missing | stinger.files.Fault.Changed | stinger.files.Fault.TooLong => stinger.start.stop("FILES_DIR cannot be used."),
+        std.os.Errno { .. } => stinger.start.stop("The system gave no random bytes."),
+    }
+}
+
+/// A new resource adds its layer here, and its jobs or tools two: its own and the one derived from it.
+fn serve(c: stinger.start.Config) -> u8
+    needs { stinger.start.Machine, sql.Db } fails { stinger.files.Fault, std.os.Errno } {
+    provide {
+        // Errors are kept for the internal area, and no secret gets into the log.
+        stinger.admin.Inbox.Live(2000), stinger.start.Logs,
+        stinger.start.Base, stinger.files.Files.Disk(c.env.files_dir), stinger.mcp.Documents.None,
+        stinger.page.Assets.Live(app.built_assets(), ".stinger/web"),
+        app.Todos.Sql, app.TodoJobs.Live, app.TodoJobs.Jobs.Handlers, app.TodoTools.Live, app.TodoTools.Mcp,
+        app.Screens.Live, app.Site.Live, app.Site.Http.App,
+    } { stinger.start.serve(c, app.access_rules()) }
+}

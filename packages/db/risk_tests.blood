@@ -14,6 +14,8 @@ test "each statement gets a risk, and what is not recognised is unknown" {
         ("ALTER TABLE a ADD COLUMN b INTEGER NOT NULL", "caution"),
         ("CREATE INDEX i ON a (b, c DESC)", "caution"),
         ("CREATE INDEX i ON a (b) WHERE b > 1", "unknown"),
+        ("CREATE TABLE a (b BIGINT); CREATE UNIQUE INDEX i ON a (b) WHERE b IN (1, 2)", "safe safe"),
+        ("CREATE TABLE a (b BIGINT); CREATE INDEX i ON a (b) USING x", "safe unknown"),
         ("CREATE INDEX i ON a (f(b))", "unknown"),
         ("ALTER TABLE a ADD COLUMN b BIGSERIAL", "unknown"),
         ("ALTER TABLE a ADD COLUMN b TEXT DEFAULT f()", "unknown"),

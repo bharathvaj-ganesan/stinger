@@ -1,0 +1,5 @@
+namespace stinger.mcp
+
+/// Deletes what has expired. The OAuth endpoints do this by themselves, at most once a minute, so
+/// this is for an app whose endpoints nobody calls any more.
+pub fn cleanup() needs { sql.Db, std.sys.Clock } { sweep() }

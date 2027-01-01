@@ -1,47 +1,15 @@
-/// Everything below /admin behind one mount: the pages and the APIs they call.
-///
-///     @http.mount(path: "/admin")
-///     fn admin(mut r: http.At<stinger.admin.pages.Area.Http.Routes>) -> http.Response
-///
-/// Only administrators get in. To others the pages are not there, and the APIs refuse them.
+/// The pages of the internal area, which `stinger.start` mounts at /admin for an app that lists
+/// [[entry]] among its pages. To everybody but administrators they are not there.
 namespace stinger.admin.pages
 
-/// Where the area is. The pages know it, so mount it nowhere else.
-const BASE: str = "/admin"
+/// Where the area is. The pages know it, and the APIs below it, so mount it nowhere else.
+pub const BASE: str = "/admin"
 
 const ADMIN: stinger.admin.Admin.Calls = stinger.admin.Admin.Calls { base: "/admin/api" }
 const JOBS: stinger.jobs.Admin.Calls = stinger.jobs.Admin.Calls { base: "/admin/api/jobs" }
 const SETTINGS: stinger.kv.Settings.Calls = stinger.kv.Settings.Calls { base: "/admin/api/settings" }
 
-@derive(http.Api)
-pub service Area {
-    @http.mount(path: "/")
-    fn screens(mut r: http.At<Screens.Http.Routes>) -> http.Response
-    @http.mount(path: "/api")
-    fn admin(mut r: http.At<stinger.admin.Admin.Http.Routes>) -> http.Response
-    @http.mount(path: "/api/jobs")
-    fn jobs(mut r: http.At<stinger.jobs.Admin.Http.Routes>) -> http.Response
-    @http.mount(path: "/api/settings")
-    fn settings(mut r: http.At<stinger.kv.Settings.Http.Routes>) -> http.Response
-}
-
-pub layer Area.Live: Area needs { Screens, stinger.admin.Admin, stinger.jobs.Admin, stinger.kv.Settings } {
-    fn screens(mut r: http.At<Screens.Http.Routes>) -> http.Response { Screens.Http.handle(mut r) }
-    fn admin(mut r: http.At<stinger.admin.Admin.Http.Routes>) -> http.Response { stinger.admin.Admin.Http.handle(mut r) }
-    fn jobs(mut r: http.At<stinger.jobs.Admin.Http.Routes>) -> http.Response { stinger.jobs.Admin.Http.handle(mut r) }
-    fn settings(mut r: http.At<stinger.kv.Settings.Http.Routes>) -> http.Response { stinger.kv.Settings.Http.handle(mut r) }
-}
-
-/// The access rules of the area, for `stinger.http.Stack`.
-pub fn rules() -> Vec<stinger.http.Rule> {
-    let all = stinger.http.rules(BASE, Screens.Http.contract(), Screens.access())
-    for r in stinger.http.rules("$BASE/api", stinger.admin.Admin.Http.contract(), stinger.admin.Admin.access()) { all.push(r.clone()) }
-    for r in stinger.jobs.admin_rules("$BASE/api/jobs") { all.push(r.clone()) }
-    for r in stinger.http.rules("$BASE/api/settings", stinger.kv.Settings.Http.contract(), stinger.kv.Settings.access()) { all.push(r.clone()) }
-    all
-}
-
-/// The area as one entry of an app's pages, which only administrators see:
+/// The area as one entry of an app's pages, which only administrators see. It turns the area on:
 ///
 ///     let pages = Screens.pages("")
 ///     pages.push(stinger.admin.pages.entry())
@@ -159,19 +127,4 @@ priv fn fetched<T: std.Storable>(move answer: Result<T, http.Answered>) -> sting
             .Failed { problem, again: false }
         },
     }
-}
-
-/// The numbers of the queue for the overview of `stinger.admin`. Provide it after
-/// `stinger.admin.Extras.None` and `stinger.jobs.Admin.Sql`.
-pub layer Queue: stinger.admin.Extras needs { stinger.admin.Extras, stinger.jobs.Admin } {
-    fn entries() -> Vec<stinger.admin.Entry> {
-        let all = stinger.admin.Extras.entries()
-        if (try stinger.jobs.Admin.stats()) is .Ok(s) {
-            all.push(.{ key: "jobs.failed", label: "Failed jobs", value: s.failed, alarm: s.failed > 0, path: "/jobs?state=failed" })
-            all.push(.{ key: "jobs.waiting", label: "Jobs waiting", value: s.created, path: "/jobs?state=created" })
-            all.push(.{ key: "jobs.running", label: "Jobs running", value: s.active, path: "/jobs?state=active" })
-        }
-        all
-    }
-    ..
 }

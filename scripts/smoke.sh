@@ -52,7 +52,7 @@ say "the server does not start while a migration is pending"
 ends 1 stinger db status
 ends 1 ./bin/server 2>refused.txt
 cat refused.txt
-has "Pending: 1 accounts, 2 todos" <refused.txt
+has "Pending: 1 accounts, 2 sessions, 3 key_value_store" <refused.txt
 
 say "processes that migrate together apply it once"
 stinger db plan
@@ -60,7 +60,7 @@ pids=()
 for i in 1 2 3 4; do ./bin/server db migrate >"migrate$i.txt" 2>&1 & pids+=($!); done
 for pid in "${pids[@]}"; do wait "$pid"; done
 cat migrate?.txt
-[ "$(cat migrate?.txt | grep -c '^Applied 1, 2\.$')" = 1 ]
+[ "$(cat migrate?.txt | grep -c '^Applied 1, 2, 3, 4, 5, 6, 7, 8\.$')" = 1 ]
 ends 0 stinger db status
 
 # call STATUS METHOD PATH [curl arguments]: the answer is also left in answer.txt.
@@ -123,12 +123,12 @@ say "a destructive migration needs approval of exactly that plan"
 add_migration() {
   awk -v item="$1" '/^    \]$/ { print item } { print }' app/migrations.blood >m.tmp && mv m.tmp app/migrations.blood
 }
-add_migration '        sql.Migration { version: 3, name: "drop_todos", up: "DROP TABLE todos;" },'
+add_migration '        sql.Migration { version: 9, name: "drop_todos", up: "DROP TABLE todos;" },'
 ends 1 stinger db migrate | tee plan.txt
 has "[destructive]" <plan.txt
 plan_hash() { stinger db plan --json | sed -n 's/.*"hash":"\([0-9a-f]*\)".*/\1/p'; }
 hash=$(plan_hash)
-add_migration '        sql.Migration { version: 4, name: "tags", up: "CREATE TABLE tags (name TEXT PRIMARY KEY);" },'
+add_migration '        sql.Migration { version: 10, name: "tags", up: "CREATE TABLE tags (name TEXT PRIMARY KEY);" },'
 ends 1 stinger db migrate --approve "$hash" 2>other.txt >/dev/null
 cat other.txt
 has "that approval is for another plan" <other.txt
@@ -139,7 +139,7 @@ say "an edited migration that was applied is refused"
 sed -i.bak 's/DROP TABLE todos;/DROP TABLE  todos;/' app/migrations.blood
 ends 1 stinger db migrate 2>edited.txt
 cat edited.txt
-has "Edited after they were applied: 3 drop_todos" <edited.txt
+has "Edited after they were applied: 9 drop_todos" <edited.txt
 mv app/migrations.blood.bak app/migrations.blood
 
 say "a route without an access rule keeps the server from starting"

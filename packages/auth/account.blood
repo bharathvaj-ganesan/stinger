@@ -43,12 +43,13 @@ pub fn verify(email: str, password: str) -> Option<str> needs { sql.Db, Password
 
 priv fn busy() -> http.Answered { stinger.http.problem(503, "sign_in_busy", "Many people are signing in. Try again in a moment.") }
 
-/// Starts a session and returns its token, which exists nowhere else.
-pub fn start_session(account_id: str) -> str needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { http.Answered } {
+/// Starts a session and returns its token, which exists nowhere else. `device` is what the browser
+/// calls itself, so that people recognize their sessions.
+pub fn start_session(account_id: str, device: str = "") -> str needs { sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { http.Answered } {
     let token = new_secret(32)?
     let now = now_ms()
     let _ = stinger.http.db(try sql"DELETE FROM sessions WHERE account_id = $account_id AND expires_at <= $now".exec())?
-    let _ = stinger.http.db(try sql"INSERT INTO sessions (token_hash, account_id, created_at, expires_at) VALUES (${digest(token)}, $account_id, $now, ${now + SESSION_MS})".exec())?
+    let _ = stinger.http.db(try sql"INSERT INTO sessions (token_hash, account_id, created_at, expires_at, device, last_seen_at) VALUES (${digest(token)}, $account_id, $now, ${now + SESSION_MS}, ${short(device)}, $now)".exec())?
     token
 }
 
@@ -63,20 +64,37 @@ pub fn current_account() -> Account needs { sql.Db, stinger.http.Current } fails
 }
 
 @derive(sql.Row)
-priv struct Session.Row { id: str, role: str }
+priv struct Session.Row { id: str, role: str, last_seen_at: i64 }
 
 /// Knows callers by their session, from the cookie or from `Authorization: Bearer`.
-pub layer Sessions: stinger.http.Auth needs { sql.Db, std.sys.Clock } {
+pub layer Sessions: stinger.http.Auth, ThisSession needs { sql.Db, std.sys.Clock } {
+    let using: std.sync.Mutex<Map<u64, str>> = std.sync.Mutex.new(Map.new<u64, str>())
+    defer close_using(move using)
+
+    /// A job answers one request after another, so this does not grow with the requests.
+    fn hash() -> str { using.with { mut all => all.get(std.tasks.job_id()) ?? "" } }
+
     fn identify(req: http.Request) -> Option<stinger.http.Caller> fails { stinger.http.AuthUnavailable } {
-        let .Some(token) = session_token(req) else { return .None }
-        let found = try sql"SELECT a.id, a.role FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE s.token_hash = ${digest(token)} AND s.expires_at > ${now_ms()}".query_opt<Session.Row>()
+        let hash = match session_token(req) { .Some(token) => digest(token), .None => "" }
+        using.with { mut all => all.insert(std.tasks.job_id(), hash.clone()) }
+        if hash == "" { return .None }
+        let now = now_ms()
+        let found = try sql"SELECT a.id, a.role, s.last_seen_at FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE s.token_hash = $hash AND s.expires_at > $now".query_opt<Session.Row>()
         match found {
-            .Ok(.Some(row)) => .Some(stinger.http.Caller { id: row.id, admin: row.role == SUPER_ADMIN }),
+            .Ok(.Some(row)) => {
+                // Once in five minutes is enough to recognize a session, and not knowing is no reason to refuse it.
+                if now - row.last_seen_at > SEEN_EVERY_MS { let _ = (try sql"UPDATE sessions SET last_seen_at = $now WHERE token_hash = $hash".exec()).ok() }
+                .Some(stinger.http.Caller { id: row.id, admin: row.role == SUPER_ADMIN })
+            },
             .Ok(.None) => .None,
             .Err(_) => fail stinger.http.AuthUnavailable {},
         }
     }
 }
+
+priv const SEEN_EVERY_MS: i64 = 300_000
+
+priv fn close_using(move using: std.sync.Mutex<Map<u64, str>>) { let _ = std.sync.Mutex.into_inner(move using) }
 
 /// Setup is open until the first account exists, and never again.
 pub fn needs_setup() -> bool needs { sql.Db } fails { sql.Error } {

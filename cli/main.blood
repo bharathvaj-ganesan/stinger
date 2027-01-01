@@ -11,6 +11,7 @@ const USAGE: str = """
       stinger db status [--json]                  compare the database with the migrations
       stinger db plan [--json]                    show pending SQL and its risk
       stinger db migrate [--approve HASH] [--json]
+      stinger admin list|add EMAIL|remove EMAIL   say who is a super admin
 
     Exit status: 0 success, 1 a problem was found or the command was refused, 2 wrong usage.
 
@@ -45,7 +46,7 @@ fn run(args: Vec<str>) -> u8
         "build" => build_project(rest)?,
         "check" => check_project(rest)?,
         "test" => test_project(rest)?,
-        "db" => run_db(rest)?,
+        "db" | "admin" => run_app(args)?,
         "help" | "--help" | "-h" => { std.sys.Stdio.write_out(USAGE)?; 0 },
         other => fail wrong_usage("There is no command \"$other\"."),
     }

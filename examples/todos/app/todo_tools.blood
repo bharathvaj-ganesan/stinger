@@ -1,0 +1,27 @@
+/// What AI clients can do with the todos of the person who connected them. The tools use the same
+/// service as the API, so the same limits and the same owner apply.
+namespace app
+
+@derive(stinger.mcp.Tools)
+pub service TodoTools {
+    /// Lists every todo, newest first.
+    @stinger.mcp.tool(read_only, idempotent)
+    fn list_todos() -> Vec<Todo> fails { http.Answered }
+
+    /// Adds a todo. The title says what needs doing.
+    @stinger.mcp.tool
+    fn create_todo(title: str) -> Todo fails { http.Answered }
+
+    /// Marks a todo done, or opens it again.
+    @stinger.mcp.tool(idempotent)
+    fn set_todo_done(id: str, done: bool) -> Todo fails { http.Answered }
+}
+
+pub layer TodoTools.Live: TodoTools needs { Todos } {
+    fn list_todos() -> Vec<Todo> fails { http.Answered } { Todos.list()? }
+    fn create_todo(title: str) -> Todo fails { http.Answered } { Todos.create(Todo.Input { title: title.clone() })? }
+    fn set_todo_done(id: str, done: bool) -> Todo fails { http.Answered } {
+        let todo = Todos.get(id)?
+        Todos.update(id, Todo.Input { title: todo.title, done })?
+    }
+}

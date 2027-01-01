@@ -1,0 +1,83 @@
+/// Accounts for programs, such as a script that invites a team. The key comes from the environment of
+/// the server and opens only these routes, which no session opens.
+///
+/// After the admin API of Groot, https://github.com/AshikNesin/groot, MIT, Ashik Nesin.
+namespace stinger.auth
+
+@derive(std.Json, stinger.http.Input)
+pub struct NewUser {
+    @stinger.http.Input(required: true, max: 254, email: true) pub email: str,
+    @stinger.http.Input(required: true, min: 8, max: 200) pub password: str,
+    pub super_admin: bool = false,
+}
+
+/// `next` asks for the accounts after these, if there may be more.
+@derive(std.Json)
+pub struct Users.List { pub users: Vec<Me.Info>, @std.Json(omit_empty) pub next: str = "" }
+
+pub const KEY_HEADER: str = "X-Admin-Auth-Key"
+
+/// Mount it at `/api/users`. Every operation checks the key by itself.
+@derive(http.Api, stinger.http.Declared)
+pub service Users {
+    @http.get(path: "/") @stinger.http.public
+    @http.query_params(after) @http.request(req)
+    fn list(after: Option<str>, req: http.Request) -> Users.List fails { http.Answered }
+
+    @http.post(path: "/", status: 201, max_body: 8192) @stinger.http.public
+    @http.body(user) @http.request(req)
+    fn create(user: NewUser, req: http.Request) -> Me.Info fails { http.Answered }
+
+    @http.delete(path: "/{id}", status: 204) @stinger.http.public
+    @http.request(req)
+    fn delete(id: str, req: http.Request) fails { http.Answered }
+}
+
+priv const PAGE: u64 = 100
+
+/// Without a `key`, the routes are as good as not there.
+pub layer Users.Live(key: Option<std.Redacted<str>>): Users
+    needs { sql.Db, Passwords, Leaving, stinger.http.Current, std.sys.Clock, std.sys.Random, std.Log } {
+    fn list(after: Option<str>, req: http.Request) -> Users.List fails { http.Answered } {
+        check_key(key, req)?
+        let from = after ?? ""
+        let found = stinger.http.db(try sql"SELECT id, email, role, created_at FROM accounts WHERE id > $from ORDER BY id LIMIT $PAGE".query_as<Account>())?
+        Users.List { users: [info_of(a) for a in found], next: if found.len() == PAGE { found[found.len() - 1].id.clone() } else { "" } }
+    }
+
+    fn create(user: NewUser, req: http.Request) -> Me.Info fails { http.Answered } {
+        check_key(key, req)?
+        stinger.http.valid(user)?
+        let hash = Passwords.hash(user.password) catch { PasswordsBusy { .. } => fail busy() }
+        let id = match try std.Uuid.v7() { .Ok(new) => "$new", .Err(_) => fail stinger.http.problem(503, "no_randomness", "Try again.") }
+        let account = Account { id, email: same_email(user.email), role: if user.super_admin { SUPER_ADMIN } else { MEMBER }, created_at: std.time.format_rfc3339(std.sys.Clock.wall()) }
+        let made = match try add_account(account, hash) {
+            .Err(.UniqueViolation) => fail stinger.http.problem(409, "already_exists", "An account with this email exists already."),
+            other => stinger.http.db(other)?,
+        }
+        std.Log.log(.Info, "stinger.auth", "account created with the admin key", [.Str("account", made.id)])
+        info_of(made)
+    }
+
+    fn delete(id: str, req: http.Request) fails { http.Answered } {
+        check_key(key, req)?
+        remove_or_refuse(id)?
+    }
+}
+
+/// The very first account is a super admin, and ends the setup of a new deployment.
+priv fn add_account(a: Account, hash: str) -> Account needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Account {
+        let first = tx.exec(sql"INSERT INTO setup (key) VALUES (${"done"}) ON CONFLICT (key) DO NOTHING")? == 1
+        let role = if first { SUPER_ADMIN } else { a.role.clone() }
+        let _ = tx.exec(sql"INSERT INTO accounts (id, email, password_hash, role, created_at) VALUES (${a.id}, ${a.email}, $hash, $role, ${a.created_at})")?
+        Account { role, ..a.clone() }
+    })?
+}
+
+priv fn info_of(a: Account) -> Me.Info { Me.Info { id: a.id.clone(), email: a.email.clone(), super_admin: a.role == SUPER_ADMIN, created_at: a.created_at.clone() } }
+
+priv fn check_key(key: Option<std.Redacted<str>>, req: http.Request) fails { http.Answered } {
+    let .Some(right) = key else { fail stinger.http.problem(404, "not_found", "") }
+    if !right.eq_str(req.header(KEY_HEADER) ?? "") { fail stinger.http.problem(401, "wrong_admin_key", "$KEY_HEADER is missing or wrong.") }
+}

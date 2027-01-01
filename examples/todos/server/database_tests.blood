@@ -1,5 +1,5 @@
 namespace server
 
 test "the app" {
-    provide { std.sys.Host, std.Log.Null, crypto.awslc.Sys, crypto.awslc.Live, sql.sqlite.Memory, stinger.db.TestDb(app.migrations()) } { app.checks()? }
+    provide { std.sys.Host, std.Log.Null, crypto.awslc.Sys, crypto.awslc.Live, sql.sqlite.Memory, stinger.db.TestDb(migrations()) } { app.checks()? }
 }

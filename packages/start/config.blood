@@ -1,0 +1,91 @@
+/// What an app decides, and what its surroundings tell it.
+namespace stinger.start
+
+/// From the environment, or `.env` in the current folder. Every problem is reported at once.
+@derive(config.Config)
+pub struct Env {
+    @config.Config(env: "DATABASE_URL") pub database_url: str,
+    @config.Config(env: "PORT") pub port: u16 = 8080,
+    /// `0.0.0.0` accepts connections from other machines.
+    @config.Config(env: "HOST") pub host: str = "127.0.0.1",
+    /// What the address bar shows, such as `https://app.example.com`. Passkeys and AI clients belong to it.
+    @config.Config(env: "ORIGIN") pub origin: Option<str>,
+    /// Addresses of proxies, separated by commas. Only these may say who a client is.
+    @config.Config(env: "TRUSTED_PROXIES") pub trusted_proxies: str = "",
+    /// Opens `/api/users` to programs. At least 32 characters. Without it, those routes do not exist.
+    @config.Config(env: "ADMIN_AUTH_KEY") pub admin_key: Option<std.Redacted<str>>,
+    /// The folder of uploaded files.
+    @config.Config(env: "FILES_DIR") pub files_dir: str = "files",
+    /// How long to go on answering after a stop signal, so that a load balancer notices.
+    @config.Config(env: "LINGER_MS") pub linger_ms: u64 = 0,
+}
+
+const NAMES: [str; 8] = ["DATABASE_URL", "PORT", "HOST", "ORIGIN", "TRUSTED_PROXIES", "ADMIN_AUTH_KEY", "FILES_DIR", "LINGER_MS"]
+
+pub fn Env.load() -> Env needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    config.Loader.new().with_dotenv_file(".env", true).with_env_keys(NAMES).decode<Env>()?
+}
+
+pub fn Env.origin_or_local(e: Env) -> str { match e.origin { .Some(o) => o.clone(), .None => "http://localhost:${e.port}" } }
+
+/// Parts of the framework that an app can do without. What is off answers 404.
+@derive(Copy, Eq, Show)
+pub struct Features {
+    /// Uploads and downloads at `/api/files`.
+    pub files: bool = true,
+    /// AI clients at `/mcp`.
+    pub mcp: bool = true,
+    pub passkeys: bool = true,
+}
+
+pub struct Config {
+    /// What people see as the name of the app.
+    pub name: str,
+    pub env: Env,
+    /// Those of [[migrations]] first, then those of the app.
+    pub migrations: Vec<sql.Migration>,
+    pub features: Features = Features {},
+    /// The frame around the pages. With `stinger.admin.pages.entry()` among its pages, the app has /admin.
+    pub shell: Option<stinger.shell.Config> = .None,
+    pub limits: Vec<stinger.limits.Limit> = usual_limits(),
+    pub version: str = "",
+    /// Such as the commit the program was built from.
+    pub build: str = "",
+    /// Jobs at the same time in this process. 0 leaves them to other processes.
+    pub job_workers: u64 = 4,
+    /// Two hashes at once keep memory and other requests safe when many people sign in.
+    pub passwords: crypto.argon2.Params = stinger.auth.STRONG,
+}
+
+/// Against guessing and flooding. Those of AI clients that sign in are in `OauthLimits`.
+pub fn usual_limits() -> Vec<stinger.limits.Limit> {
+    [
+        .{
+            name: "sign-in", max: 20, window_s: 900,
+            routes: ["POST /login", "POST /setup", "POST /api/passkeys/ceremony/login/*", "PUT /api/me/password", "POST /api/me/delete"],
+        },
+        .{ name: "admin-key", routes: ["/api/users", "/api/users/*"], max: 10, window_s: 900 },
+        .{ name: "upload", routes: ["POST /api/files/upload"], max: 50, window_s: 900, by: .Caller },
+    ]
+}
+
+/// The app cannot start like this.
+@derive(Eq, Show)
+pub struct BadStart { pub reason: str }
+
+/// What the layers below need, checked before anything opens.
+priv struct Checked { proxies: stinger.limits.Proxies, party: stinger.passkeys.RelyingParty, mcp: stinger.mcp.Settings, addr: u32 }
+
+priv fn checked(c: Config) -> Checked fails { BadStart } {
+    let origin = c.env.origin_or_local()
+    if c.env.admin_key is .Some(key) && key.expose().len() < 32 { fail BadStart { reason: "ADMIN_AUTH_KEY must have at least 32 characters." } }
+    let ip = std.sys.Ipv4Addr.parse(c.env.host) catch { _ => fail BadStart { reason: "HOST must be an IPv4 address such as 127.0.0.1 or 0.0.0.0, not \"${c.env.host}\"." } }
+    Checked {
+        proxies: stinger.limits.Proxies.parse([p.trim() for p in c.env.trusted_proxies.split(",") if p.trim() != ""]) catch {
+            stinger.limits.BadProxy { reason } => fail BadStart { reason: "TRUSTED_PROXIES: $reason" },
+        },
+        party: stinger.passkeys.RelyingParty.new(c.name, origin) catch { e => fail BadStart { reason: "ORIGIN must be the public address of the app, such as https://app.example.com, not \"$origin\"." } },
+        mcp: stinger.mcp.Settings { origin, name: c.name.clone(), version: if c.version == "" { "1.0.0" } else { c.version.clone() }, metadata_documents: c.features.mcp },
+        addr: ip.bits(),
+    }
+}

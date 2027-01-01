@@ -1,0 +1,146 @@
+/// What people do with their own accounts, and what the admin key does with all.
+namespace stinger.auth
+
+@derive(http.Api, stinger.http.Declared)
+service Own {
+    @http.mount(path: "/")
+    fn accounts(mut r: http.At<Pages.Http.Routes>) -> http.Response
+    @http.mount(path: "/me")
+    fn me(mut r: http.At<Me.Http.Routes>) -> http.Response
+    @http.mount(path: "/users")
+    fn users(mut r: http.At<Users.Http.Routes>) -> http.Response
+}
+layer Own.Live: Own needs { Pages, Me, Users } {
+    fn accounts(mut r: http.At<Pages.Http.Routes>) -> http.Response { Pages.Http.handle(mut r) }
+    fn me(mut r: http.At<Me.Http.Routes>) -> http.Response { Me.Http.handle(mut r) }
+    fn users(mut r: http.At<Users.Http.Routes>) -> http.Response { Users.Http.handle(mut r) }
+}
+
+fn own_rules() -> Vec<stinger.http.Rule> {
+    let all = stinger.http.rules("", Pages.Http.contract(), Pages.access())
+    for r in stinger.http.rules("/me", Me.Http.contract(), Me.access()) { all.push(r.clone()) }
+    for r in stinger.http.rules("/users", Users.Http.contract(), Users.access()) { all.push(r.clone()) }
+    all
+}
+
+/// Leaves a trace in the table `left`, or fails for the account "stuck".
+layer Leaving.Traced: Leaving needs { sql.Db } {
+    fn leave(tx: u64, account_id: str) fails { sql.Error } {
+        provide { sql.InTx(tx) } { let _ = sql"INSERT INTO left_accounts (id) VALUES ($account_id)".exec()? }
+        if account_id == "stuck" { fail .Internal }
+    }
+}
+
+fn own_schema() -> Vec<sql.Migration> {
+    let all = schema()
+    all.push(sql.Migration { version: 3, name: "left", up: "CREATE TABLE left_accounts (id TEXT PRIMARY KEY)" })
+    all
+}
+
+const KEY: str = "an-admin-key-of-thirty-two-bytes"
+
+fn with_key(method: http.Method, path: str, body: str = "", key: str = KEY) -> http.Response needs { http.App } {
+    http.call(method, "/users$path", "$KEY_HEADER: $key", body)
+}
+
+fn as_user(token: str, method: http.Method, path: str, body: str = "") -> http.Response needs { http.App } {
+    http.call(method, "/me$path", "Authorization: Bearer $token", body)
+}
+
+fn json_code(res: http.Response) -> str fails { std.json.Bad } { std.json.decode<stinger.http.Problem>(text(res))?.code }
+
+/// Signs in with a browser of this name and returns the token.
+fn sign_in_as(email: str, password: str, device: str) -> str needs { http.App } {
+    let encoded = ""
+    std.url.encode_form(mut encoded, password)
+    let res = post("/login", "email=$email&password=$encoded", "$HERE\r\nUser-Agent: $device")
+    let parts = cookie(res).split("=")
+    if parts.len() == 2 { parts[1].clone() } else { "" }
+}
+
+fn own_behaviors() needs { http.App, sql.Db } fails { sql.Error, std.json.Bad } {
+    // Without the right key there is nothing to see.
+    for key in ["", "wrong", "${KEY}x"] { assert json_code(with_key(.Get, "", "", key))? == "wrong_admin_key" }
+    // The first account is a super admin whatever was asked for, and closes the setup.
+    let ada = std.json.decode<Me.Info>(text(with_key(.Post, "", "{\"email\": \" Ada@Example.com\", \"password\": \"correct horse\"}")))?
+    assert ada.super_admin
+    assert ada.email == "ada@example.com"
+    assert !needs_setup()?
+    let bob = std.json.decode<Me.Info>(text(with_key(.Post, "", "{\"email\": \"bob@example.com\", \"password\": \"battery staple\"}")))?
+    assert !bob.super_admin
+    assert with_key(.Post, "", "{\"email\": \"BOB@example.com\", \"password\": \"battery staple\"}").status == 409
+    assert with_key(.Post, "", "{\"email\": \"no\", \"password\": \"short\"}").status == 422
+    assert std.json.decode<Users.List>(text(with_key(.Get, "")))?.users == [ada.clone(), bob.clone()]
+    assert !text(with_key(.Get, "")).contains("argon2")
+
+    // Sessions: each sees and ends only their own.
+    let (laptop, phone, other) = (sign_in_as("bob@example.com", "battery staple", "Laptop"), sign_in_as("bob@example.com", "battery staple", "Phone"), sign_in_as("ada@example.com", "correct horse", "Desk"))
+    assert std.json.decode<Me.Info>(text(as_user(laptop, .Get, "")))? == bob
+    let open = std.json.decode<Vec<Session>>(text(as_user(laptop, .Get, "/sessions")))?
+    assert open.len() == 2
+    for s in open { assert s.current == (s.device == "Laptop") }
+    let on_phone = for s in open { if s.device == "Phone" { break s.id.clone() } } else { "" }
+    assert as_user(other, .Delete, "/sessions/$on_phone").status == 404
+    for wrong in ["x", "%25", "${on_phone[..31]}_"] { assert as_user(laptop, .Delete, "/sessions/$wrong").status == 404 }
+    assert as_user(laptop, .Delete, "/sessions/$on_phone").status == 204
+    assert as_user(phone, .Get, "").status == 401
+
+    // A new password ends the other sessions, and needs the old one.
+    let tablet = sign_in_as("bob@example.com", "battery staple", "Tablet")
+    assert as_user(laptop, .Put, "/password", "{\"current\": \"wrong\", \"new\": \"new password\"}").status == 422
+    assert as_user(laptop, .Put, "/password", "{\"current\": \"battery staple\", \"new\": \"short\"}").status == 422
+    assert as_user(tablet, .Get, "").status == 200
+    assert as_user(laptop, .Put, "/password", "{\"current\": \"battery staple\", \"new\": \"new password\"}").status == 204
+    assert as_user(tablet, .Get, "").status == 401
+    assert as_user(laptop, .Get, "").status == 200
+    assert as_user(other, .Get, "").status == 200
+    assert sign_in_as("bob@example.com", "battery staple", "x") == ""
+    let again = sign_in_as("bob@example.com", "new password", "x")
+    assert as_user(again, .Delete, "/sessions").status == 204
+    for token in [again, laptop] { assert as_user(token, .Get, "").status == 401 }
+
+    // The last super admin stays, whoever asks.
+    assert set_super_admin("nobody@example.com", true)? == .Missing
+    assert set_super_admin("ada@example.com", false)? == .LastSuperAdmin
+    assert json_code(as_user(other, .Post, "/delete", "{\"password\": \"correct horse\"}"))? == "last_super_admin"
+    assert json_code(with_key(.Delete, "/${ada.id}"))? == "last_super_admin"
+    assert sql"SELECT count(*) FROM left_accounts".scalar<i64>()? == 0
+    assert set_super_admin(" BOB@example.com", true)? == .Done
+    assert set_super_admin("ada@example.com", false)? == .Done
+    assert !std.json.decode<Me.Info>(text(as_user(other, .Get, "")))?.super_admin
+
+    // Leaving takes everything along, or nothing.
+    assert as_user(other, .Post, "/delete", "{\"password\": \"wrong\"}").status == 422
+    assert as_user(other, .Post, "/delete", "{\"password\": \"correct horse\"}").status == 204
+    assert as_user(other, .Get, "").status == 401
+    assert sql"SELECT id FROM left_accounts".scalar<str>()? == ada.id
+    assert with_key(.Delete, "/${ada.id}").status == 404
+    let _ = sql"INSERT INTO accounts (id, email, password_hash, role, created_at) VALUES ('stuck', 's', '', 'member', '')".exec()?
+    assert with_key(.Delete, "/stuck").status == 500
+    assert sql"SELECT count(*) FROM accounts WHERE id = 'stuck'".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM left_accounts WHERE id = 'stuck'".scalar<i64>()? == 0
+}
+
+fn own_app() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error, std.json.Bad, stinger.http.BadRoutes } {
+    provide { stinger.page.Assets.None, stinger.http.ErrorPages.None, crypto.Unaudited, stinger.http.Current.Live, stinger.db.TestDb(own_schema()) } {
+        provide {
+            Passwords.Argon2(CHEAP, 2), Sessions, Leaving.Traced, Pages.Live("Test"), Me.Live, Users.Live(.Some(std.Redacted.new("$KEY"))), Own.Live, Own.Http.App,
+            stinger.http.Stack(own_rules(), .{}),
+        } { own_behaviors()? }
+        provide {
+            Passwords.Argon2(CHEAP, 2), Sessions, Leaving.Traced, Pages.Live("Test"), Me.Live, Users.Live(.None), Own.Live, Own.Http.App,
+            stinger.http.Stack(own_rules(), .{}),
+        } { assert json_code(with_key(.Get, "", "", ""))? == "not_found" }
+    }
+}
+
+test "people and the admin key manage accounts on sqlite" { provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory } { own_app()? } }
+
+@tag("postgres")
+test "people and the admin key manage accounts on postgres" {
+    provide { std.sys.Host, std.Log.Null, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(server_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { own_app()? }
+    }
+}

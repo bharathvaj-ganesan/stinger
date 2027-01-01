@@ -1,4 +1,4 @@
-/// Every resource and page of the app, where it is mounted and who may call it.
+/// The pages and resources of this app, where they are mounted and who may call them.
 namespace app
 
 /// The pages. A page is declared here once, which makes its route, its place in the sidebar or the
@@ -11,7 +11,7 @@ service Screens {
     fn todos(filters: Filters) -> http.Response fails { http.Answered }
 }
 
-layer Screens.Live: Screens needs { stinger.page.Assets, sql.Db, stinger.http.Current } {
+pub layer Screens.Live: Screens needs { stinger.page.Assets, sql.Db, stinger.http.Current } {
     fn todos(filters: Filters) -> http.Response fails { http.Answered } {
         let todos = todos_of(owner())?
         stinger.shell.open<Shop, TodosPage>("/", stinger.shell.person()?, TodosPage { todos: stinger.ui.Loaded.ready(todos), filters: filters.clone() })
@@ -19,10 +19,16 @@ layer Screens.Live: Screens needs { stinger.page.Assets, sql.Db, stinger.http.Cu
 }
 
 /// What the app says about itself to the frame around its pages.
-struct Shop {}
+@derive(Copy)
+pub struct Shop {}
 
 impl stinger.shell.App for Shop {
-    fn shell() -> stinger.shell.Config { .{ brand: "Todos", pages: Screens.pages("") } }
+    fn shell() -> stinger.shell.Config {
+        let pages = Screens.pages("")
+        // Jobs, errors, logs and settings of the app, for administrators. Without this line there is no /admin.
+        pages.push(stinger.admin.pages.entry())
+        .{ brand: "Todos", pages }
+    }
 }
 
 @derive(http.Api)
@@ -32,29 +38,17 @@ service Site {
 
     @http.mount(path: "/api/todos")
     fn todos(mut r: http.At<Todos.Http.Routes>) -> http.Response
-
-    @http.mount(path: "/assets")
-    fn files(mut r: http.At<stinger.page.Files.Http.Routes>) -> http.Response
-
-    @http.mount(path: "/")
-    fn accounts(mut r: http.At<stinger.auth.Pages.Http.Routes>) -> http.Response
 }
 
-layer Site.Live: Site needs { Screens, Todos, stinger.page.Files, stinger.auth.Pages } {
+layer Site.Live: Site needs { Screens, Todos } {
     fn screens(mut r: http.At<Screens.Http.Routes>) -> http.Response { Screens.Http.handle(mut r) }
     fn todos(mut r: http.At<Todos.Http.Routes>) -> http.Response { Todos.Http.handle(mut r) }
-    fn files(mut r: http.At<stinger.page.Files.Http.Routes>) -> http.Response { stinger.page.Files.Http.handle(mut r) }
-    fn accounts(mut r: http.At<stinger.auth.Pages.Http.Routes>) -> http.Response { stinger.auth.Pages.Http.handle(mut r) }
 }
 
-/// The server does not start unless this covers every route.
-fn access_rules() -> Vec<stinger.http.Rule> {
-    let all: Vec<stinger.http.Rule> = []
-    for part in [
-        stinger.http.rules("", Screens.Http.contract(), Screens.access()),
-        stinger.http.rules("/api/todos", Todos.Http.contract(), Todos.access()),
-        stinger.http.rules("/assets", stinger.page.Files.Http.contract(), stinger.page.Files.access()),
-        stinger.http.rules("", stinger.auth.Pages.Http.contract(), stinger.auth.Pages.access()),
-    ] { for rule in part { all.push(rule.clone()) } }
+/// The server does not start unless this covers every route above. The framework adds its own, which
+/// `stinger.start` lists: signing in, `/api/me`, `/api/files`, `/mcp`, `/admin` and more.
+pub fn access_rules() -> Vec<stinger.http.Rule> {
+    let all = stinger.http.rules("", Screens.Http.contract(), Screens.access())
+    for rule in stinger.http.rules("/api/todos", Todos.Http.contract(), Todos.access()) { all.push(rule.clone()) }
     all
 }

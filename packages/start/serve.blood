@@ -1,0 +1,121 @@
+/// The order of everything around an app. It is written down here and nowhere else.
+namespace stinger.start
+
+/// The log of an app, after the layers that write: errors are kept for the internal area, an error gets
+/// the steps of its request, and no secret is written. Redaction is last in the list and so first to
+/// see a record.
+///
+///     stinger.admin.Inbox.Live(2000), stinger.start.Logs,
+pub layer Logs = { stinger.admin.Capture, stinger.log.Trail.Live, stinger.log.WithSteps, stinger.log.Redact }
+
+/// What `main` has to provide beside a database, for a function of the app to ask for in one word.
+pub layer Machine = { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, crypto.Unaudited, stinger.http.Sockets.Unknown }
+
+/// What the code of an app may use, beside its own: who is calling, the key-value store, and lists that
+/// its jobs and tools are added to.
+pub layer Base = {
+    stinger.http.Current.Live, stinger.kv.Kv.Sql, stinger.jobs.LocalWake, stinger.jobs.SystemZones, stinger.jobs.NoHandlers,
+    Chores.Live, Chores.Jobs.Handlers, stinger.mcp.Toolbox.Empty,
+}
+
+/// Serves the app to its left in `provide` until a stop signal, and returns the exit status. Whatever
+/// keeps it from starting is printed.
+pub fn serve(c: Config, rules: Vec<stinger.http.Rule>) -> u8
+    needs {
+        std.sys.Host, std.Log, std.tasks.Tasks, sql.Db, crypto.Crypto, http.App, stinger.http.Sockets, stinger.admin.Inbox, stinger.log.Trail,
+        stinger.http.Current, stinger.kv.Kv, stinger.jobs.Wake, stinger.jobs.Zones, stinger.jobs.Handlers, stinger.mcp.Toolbox,
+        stinger.mcp.Documents, stinger.files.Files, stinger.page.Assets,
+    } {
+    try { start(c, rules)?; 0 } catch {
+        BadStart { reason } => stop(reason),
+        stinger.http.BadRoutes { reason } => stop(reason),
+        stinger.limits.BadLimits { reason } => stop(reason),
+        stinger.jobs.BadJobs { reason } => stop(reason),
+        stinger.mcp.BadSetup { reason } => stop(reason),
+        stinger.db.NotCurrent { status } => stop("${status.complaint()} See `db plan`, then run `db migrate`."),
+        std.sys.IoError { path, kind } => stop("$kind $path"),
+        std.os.Errno { .. } => stop("The system gave no random bytes."),
+        sql.Error.NotFound => stop("The database did not answer as expected."),
+        e => stop("The database cannot be used: ${stinger.db.reason(e)}."),
+    }
+}
+
+priv fn start(c: Config, app_rules: Vec<stinger.http.Rule>)
+    needs {
+        std.sys.Host, std.Log, std.tasks.Tasks, sql.Db, crypto.Crypto, http.App, stinger.http.Sockets, stinger.admin.Inbox, stinger.log.Trail,
+        stinger.http.Current, stinger.kv.Kv, stinger.jobs.Wake, stinger.jobs.Zones, stinger.jobs.Handlers, stinger.mcp.Toolbox,
+        stinger.mcp.Documents, stinger.files.Files, stinger.page.Assets,
+    }
+    fails {
+        BadStart, stinger.http.BadRoutes, stinger.limits.BadLimits, stinger.jobs.BadJobs, stinger.mcp.BadSetup, stinger.db.NotCurrent,
+        std.sys.IoError, std.os.Errno, sql.Error,
+    } {
+    let known = checked(c)?
+    stinger.db.ensure_current(c.migrations)?
+    stinger.auth.announce_setup()?
+    let rules = [r.clone() for r in app_rules]
+    for r in part_rules() { rules.push(r.clone()) }
+    // A layer stands to the right of those it needs and of the one it wraps, so the last is the
+    // outermost and sees a request first.
+    provide {
+        // Services.
+        stinger.health.Shutdown.Live, stinger.limits.Store.Memory(100_000), stinger.limits.Peer.Socket, stinger.limits.Client.Behind(known.proxies),
+        stinger.auth.Passwords.Argon2(c.passwords, 2), Leaving, PasskeySignIn, Members, OauthLimits,
+        stinger.files.Sender.Streaming(.{}), stinger.jobs.Registered, stinger.admin.Extras.None, JobNumbers,
+
+        // Who is calling. AI clients have keys of their own, which open nothing but `/mcp`.
+        stinger.auth.Sessions, stinger.mcp.Auth(known.mcp),
+
+        // The framework's routes.
+        stinger.auth.Pages.Live(c.name), stinger.auth.Me.Live, stinger.auth.Users.Live(c.env.admin_key),
+        stinger.passkeys.Passkeys.Sql, stinger.passkeys.Ceremonies.Sql(known.party), stinger.files.Api.Live, stinger.page.Files.Live,
+        stinger.mcp.Protocol.Live(known.mcp), stinger.mcp.Connections.Live(known.mcp), stinger.kv.Settings.Live, stinger.jobs.Admin.Sql,
+        stinger.health.Health.Live, stinger.admin.Admin.Live(.{ name: c.name.clone(), version: c.version.clone(), build: c.build.clone(), migrations: c.migrations.clone() }),
+        stinger.admin.pages.Screens.Live(c.shell.clone() ?? .{ brand: c.name.clone(), pages: [] }),
+        PartsLive(c.features, has_admin_pages(c.shell)), WithParts,
+
+        // What a request passes, from the inside out: the limit that its route has, the caller and the
+        // access rules with one log line for the whole, the form that AI clients want errors in, and the
+        // steps that an error is stored with.
+        stinger.limits.Limited(c.limits), stinger.ui.ErrorPages(c.name, "/login"),
+        stinger.http.Stack(rules, .{ quiet: ["/assets/news", "/health", "/ready"] }), stinger.mcp.Front(known.mcp), stinger.log.Traced,
+
+        // `/health` says no as soon as a stop signal is there.
+        stinger.health.Shutdown.OnSignal,
+    } { keep_errors(c, known.addr)? }
+}
+
+/// Outermost, so that errors of the last moments are stored too.
+priv fn keep_errors(c: Config, addr: u32)
+    needs {
+        http.App, stinger.http.Guarded, stinger.http.Sockets, stinger.http.Streams, stinger.admin.Inbox, stinger.jobs.Registry, stinger.jobs.Zones, stinger.jobs.Wake,
+        sql.Db, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Random,
+    } fails { std.sys.IoError, stinger.http.BadRoutes } {
+    stinger.admin.capturing(.{}) { run_jobs(c, addr)? }?
+}
+
+/// The jobs end after the server, so what a last request enqueued is not lost.
+priv fn run_jobs(c: Config, addr: u32)
+    needs {
+        http.App, stinger.http.Guarded, stinger.http.Sockets, stinger.http.Streams, stinger.jobs.Registry, stinger.jobs.Zones, stinger.jobs.Wake,
+        sql.Db, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Random,
+    } fails { std.sys.IoError, stinger.http.BadRoutes } {
+    let options = stinger.http.ServeOptions { addr, linger_ms: c.env.linger_ms }
+    if c.job_workers == 0 { stinger.http.serve_with_peers(c.env.port, options)?; return }
+    stinger.jobs.with_worker(.{ workers: c.job_workers }) { stinger.http.serve_with_peers(c.env.port, options)? }?
+}
+
+/// Says why the program ends.
+pub fn stop(reason: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(reason); 1 }
+
+/// The commands of an app's program: `db ...` for its migrations, `admin ...` for its super admins.
+pub fn command(args: Vec<str>, c: Config) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let rest = args.slice(1, args.len())
+    try {
+        match args[0] {
+            "db" => stinger.db.command(rest, c.migrations)?,
+            "admin" => stinger.auth.admin_command(rest)?,
+            other => { std.sys.Stdio.eprintln("There is no command \"$other\". Without one, this serves. The others are `db` and `admin`."); 2 },
+        }
+    } catch { std.sys.IoError { path, kind } => stop("$kind $path"), e => fail e }
+}
