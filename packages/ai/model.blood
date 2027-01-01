@@ -23,6 +23,7 @@ pub fn Model.new(account: Account, id: str) -> Model { Model { account: account.
 /// What the catalog and the model's own fields say of it.
 pub fn Model.facts(model: Model) -> Facts {
     let found = lookup(provider_of(model.account), model.id) ?? guess(api_of(model), model.id)
+    if !found.known && model.account.unknown is .Some(size) { found.context = size.context; found.max_output = size.max_output }
     Facts {
         context: model.context ?? found.context, max_output: model.max_output ?? found.max_output,
         images: model.images ?? found.images, pdfs: model.pdfs ?? found.pdfs, reasoning: model.reasoning ?? found.reasoning,

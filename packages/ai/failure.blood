@@ -116,7 +116,7 @@ priv const TOO_LONG: [str; 9] = [
 
 /// Out of credits comes as a 400, 402, 403, 412 or 429, and too long as a plain 400, so the words
 /// decide before the type, and the type before the status.
-priv fn classify(status: u16, told: Told) -> FailureKind {
+priv fn kind_from(status: u16, told: Told) -> FailureKind {
     let words = std.text.ascii_lower_str("${told.kind} ${told.message}")
     for phrase in BILLING { if words.contains(phrase) { return .Billing } }
     if status < 500 && status != 429 { for phrase in TOO_LONG { if words.contains(phrase) { return .TooLong } } }
@@ -143,7 +143,7 @@ priv fn miss_of_status(status: u16, headers: http.ClientHeaders, body: [u8], wal
     let value: Option<std.json.Value> = try std.json.Value.parse_bytes(body)
     let told = match value { .Some(v) => read_error(v), .None => Told {} }
     if told.message == "" { told.message = "HTTP $status ${http.reason(status)}".trim() }
-    let out = miss(classify(status, told), told.message)
+    let out = miss(kind_from(status, told), told.message)
     out.failure.status = status
     out.failure.retry_after_ms = retry_after_ms(headers, wall)
     if headers.get("x-should-retry") is .Some(v) { out.again = v == "true" && out.failure.kind != .Billing }
@@ -155,7 +155,7 @@ priv fn miss_of_status(status: u16, headers: http.ClientHeaders, body: [u8], wal
 priv fn miss_of_event(value: std.json.Value) -> Miss {
     let told = read_error(value)
     if told.message == "" { told.message = if told.kind == "" { "The provider ended the answer with an error." } else { told.kind.clone() } }
-    let kind = classify(0, told)
+    let kind = kind_from(0, told)
     miss(if kind is .Rejected && !told.kind.contains("invalid") { .Overloaded } else { kind }, told.message)
 }
 
