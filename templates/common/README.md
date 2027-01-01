@@ -4,9 +4,9 @@ An app made with [Stinger](https://github.com/bharathvaj-ganesan/stinger), which
 Blood's cryptography and TLS are unaudited. The server speaks plain HTTP, so put a proxy that terminates TLS in front of it.
 
 ```sh
+stinger dev      # http://localhost:8080, rebuilt when a file changes
 stinger test
-stinger db migrate
-blood run app.main
+stinger build    # bin/server, one program for a server
 ```
 
 Settings come from the environment or `.env`, which is not committed:
@@ -15,6 +15,9 @@ Settings come from the environment or `.env`, which is not committed:
 | --- | --- |
 | `DATABASE_URL` | The database. Required |
 | `PORT` | 8080 by default |
-| `API_TOKEN` | Whoever sends it as `Authorization: Bearer` is an administrator. Without it only public routes answer |
+
+The server logs a path with a code while there is no account. Open it to make the first one, which may do everything.
+
+To deploy, copy `bin/server` and run `./server db migrate`, then `./server`. The proxy must pass the `Host` header on.
 
 `AGENTS.md` says where things are and how to change them.

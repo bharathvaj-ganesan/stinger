@@ -38,9 +38,9 @@ priv struct Draft {
     expected: str = "", field: Option<str> = .None,
 }
 
-/// Rewrites any error response as a `Problem`, keeping its headers. A server error says nothing
-/// about its cause, unless a handler gave it a code of its own.
-priv fn as_problem(move res: http.Response, request_id: str) -> http.Response {
+/// Reads any error response as a `Problem`. A server error says nothing about its cause, unless a
+/// handler gave it a code of its own.
+priv fn problem_of(res: http.Response, request_id: str) -> Problem {
     let status = if res.status <= 599 { res.status } else { 500 }
     let text = match res.body { .Text(t) => t.clone(), _ => "" }
     let draft = if res.content_type == http.PROBLEM_MEDIA_TYPE { std.json.decode<Draft>(text) ?? Draft {} } else { Draft {} }
@@ -50,9 +50,7 @@ priv fn as_problem(move res: http.Response, request_id: str) -> http.Response {
         if status >= 500 { p.detail = "" }
         if draft.field is .Some(field) { p.errors = [FieldError { field, message: "expected ${draft.expected}" }] }
     }
-    let out = http.Response.problem_json(status, p)
-    out.headers = res.headers
-    out
+    p
 }
 
 /// The result of a query, or the problem to answer: 404 when a query for exactly one row finds

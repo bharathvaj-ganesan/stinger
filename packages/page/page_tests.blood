@@ -1,0 +1,90 @@
+namespace stinger.page
+
+@derive(std.Json, Eq, Show)
+struct Item { id: u64, name: str }
+@derive(std.Json)
+struct Item.Input { name: str }
+
+@derive(http.Api, Calls)
+service Items {
+    @http.get(path: "/") @http.query_params(after, limit: "max")
+    fn list(after: Option<u64>, limit: u64) -> Vec<Item>
+    @http.post(path: "/") @http.body(input)
+    fn add(input: Item.Input) -> Item fails { http.Answered }
+    @http.delete(path: "/{name}", status: 204)
+    fn remove(name: str)
+}
+
+@derive(std.Json)
+enum Msg { Listed { reply: Reply<Vec<Item>> }, Added { note: str, reply: Reply<Item> }, Removed { id: u64, reply: Reply<Done> } }
+
+const ITEMS: Items.Calls = Items.Calls { base: "/api/items" }
+
+fn arrive(c: Commands<Msg>, status: u16, body: str) -> Msg fails { std.json.Bad } {
+    let sent = c.calls[c.calls.len() - 1]
+    std.json.decode<Msg>(fill(sent.message, sent.ticket, status, body))?
+}
+
+test "a typed call delivers a typed reply" {
+    let cmds = Commands.none<Msg>()
+    cmds.call(ITEMS.list(.None, 5), { move r => Msg.Listed { reply: r } })
+    cmds.call(ITEMS.add(Item.Input { name: "a \"b\"" }), { move r => Msg.Added { note: "{\"ok\":null}", reply: r } })
+    assert cmds.sent() == ["GET /api/items?max=5", "POST /api/items {\"name\":\"a \\\"b\\\"\"}"]
+    let .Added { note, reply } = arrive(cmds, 201, "{\"id\":7,\"name\":\"a\"}")? else { assert false; return }
+    assert note == "{\"ok\":null}"
+    assert reply.result() is .Ok(item) && item == Item { id: 7, name: "a" }
+
+    cmds.call(ITEMS.remove("a/b"), { move r => Msg.Removed { id: 3, reply: r } })
+    assert cmds.sent()[2] == "DELETE /api/items/a%2Fb"
+    let .Removed { id, reply } = arrive(cmds, 204, "")? else { assert false; return }
+    assert id == 3
+    assert reply.result().is_ok()
+    let .Removed { reply, .. } = arrive(cmds, 0, "")? else { assert false; return }
+    assert reply.result() is .Err(p) && p.code == "no_answer"
+}
+
+@derive(std.Json)
+struct Counter { n: u64, name: str }
+
+@derive(std.Json)
+enum Count { Up, Name { text: str }, Save, Saved { reply: Reply<Item> } }
+
+impl Page for Counter {
+    fn name() -> str { "counter" }
+    fn title(s: Self) -> str { "Count ${s.n}" }
+    fn draw(s: Self) -> html.Html { html"<input ${input({ text => Count.Name { text: text.clone() } })} value=\"${s.name}\"><button ${click(Count.Up)}>${s.n}</button>" }
+}
+
+fn on(mut s: Counter, move msg: Count, mut cmds: Commands<Count>) {
+    match move msg {
+        .Up => s.n += 1,
+        .Name { text } => s.name = text,
+        .Save => cmds.call(ITEMS.add(Item.Input { name: s.name.clone() }), { move r => Count.Saved { reply: r } }),
+        .Saved { reply } => match reply.result() { .Ok(item) => s.n = item.id, .Err(p) => s.name = p.code },
+    }
+}
+
+fn turn(t: Turn) -> Answer fails { std.json.Bad } {
+    let out: [u8; 4096] = [0; 4096]
+    let input = std.json.encode(t)
+    let n = answer(input, mut out, { x => if x.is<Counter>() { x.run<Counter, Count>(on) } else { x.unknown() } })
+    std.json.decode_bytes<Answer>(out[0..n.to_u64()])?
+}
+
+test "a page lives in the browser from turn to turn" {
+    let live = turn(Turn { op: "start", page: "counter", data: "{\"n\":1,\"name\":\"<b>\"}" })?.live
+    let send: Turn = Turn { op: "send", page: "counter", live: live.clone(), data: "\"Up\"" }
+    let up = turn(send)?
+    assert up.title == "Count 2"
+    assert up.html.contains("value=\"&lt;b&gt;\"")
+    assert up.html.contains("data-click=\"&quot;Up&quot;\"")
+    assert up.html.contains("stinger:typed")
+    let asked = turn(Turn { data: "\"Save\"", ..send.clone() })?
+    assert asked.calls[0].method == "POST"
+    let back = turn(Turn { op: "reply", ticket: asked.calls[0].ticket, status: 201, body: "{\"id\":9,\"name\":\"x\"}", ..send.clone() })?
+    assert back.title == "Count 9"
+    assert turn(Turn { op: "reply", ticket: asked.calls[0].ticket, status: 201, body: "{}", ..send.clone() })?.error != ""
+    assert turn(Turn { page: "other", ..send.clone() })?.error != ""
+    assert turn(Turn { op: "stop", ..send.clone() })?.error == ""
+    assert turn(send)?.error == "the page is gone"
+}

@@ -54,7 +54,7 @@ fn stopped(move server: http.BoundServer, signals: std.sys.SignalWatcher, router
 @timeout(ms: 30000)
 test "after a signal the server answers on for a while, and a second one ends it at once" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide {
-        std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, Exits.Live, Process.Recorded,
+        ErrorPages.None, std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, Exits.Live, Process.Recorded,
         http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
         Gate.Live, Current.Live, Auth.Nobody, Live.App, Live.Http.App, Stack(rules("", Live.Http.contract(), Live.access()), .{}),
     } {
@@ -77,7 +77,7 @@ test "after a signal the server answers on for a while, and a second one ends it
 @timeout(ms: 30000)
 test "a second signal does not wait for a handler" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide {
-        std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, Exits.Live, Process.Recorded,
+        ErrorPages.None, std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, Exits.Live, Process.Recorded,
         http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
         Gate.Live, Current.Live, Auth.Nobody, Live.App, Live.Http.App, Stack(rules("", Live.Http.contract(), Live.access()), .{}),
     } {
@@ -98,7 +98,7 @@ test "a second signal does not wait for a handler" {
 @timeout(ms: 30000)
 test "the server drains by itself when the while is over" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide {
-        std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, Exits.Live, Process.Recorded,
+        ErrorPages.None, std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup, Exits.Live, Process.Recorded,
         http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
         Gate.Live, Current.Live, Auth.Nobody, Live.App, Live.Http.App, Stack(rules("", Live.Http.contract(), Live.access()), .{}),
     } {

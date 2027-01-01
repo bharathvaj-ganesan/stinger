@@ -1,0 +1,36 @@
+/// `stinger build`: one program with everything in it, for a server.
+namespace stinger.cli
+
+fn build_project(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let json = args.len() == 1 && args[0] == "--json"
+    if !args.is_empty() && !json { fail wrong_usage("`stinger build` only takes --json.") }
+    let root = project_root()?
+    let tools = wasm_tools()?
+    build_web(root, ".stinger/release-web", tools, true)?
+
+    // The files go into a copy of the source, so that the project itself does not change.
+    let copy = "$root/.stinger/release"
+    std.sys.Fs.remove_tree(copy) ?? ()
+    for folder in ["app", "server", "vendor"] { copy_tree("$root/$folder", "$copy/$folder")? }
+    for file in ["workspace.blood", "package.lock"] { std.sys.write_text("$copy/$file", read("$root/$file")?)? }
+    std.sys.write_text("$copy/app/assets.blood", assets_source("$root/.stinger/release-web")?)?
+    std.sys.Fs.make_dir_all("$root/bin")?
+    must_build(start("blood", ["build", "server.main", "-o", "../../bin/server"], copy, true)?, "The app does not build.")?
+    std.sys.Fs.remove_tree(copy) ?? ()
+
+    let size = std.sys.Fs.stat("$root/bin/server")?.len
+    report(args, Reply {
+        ok: true, code: "built", data: "{\"path\":\"bin/server\",\"bytes\":$size}",
+        message: "Built bin/server (${size / 1_000_000} MB). It needs no other file. Run `bin/server db migrate`, then `bin/server`.",
+    })?
+    0
+}
+
+fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        if entry.kind is .Dir { copy_tree("$from/${entry.name}", "$to/${entry.name}")? }
+        else { let _ = std.sys.Fs.copy_file("$from/${entry.name}", "$to/${entry.name}")? }
+    }
+}

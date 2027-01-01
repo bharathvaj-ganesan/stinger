@@ -1,0 +1,84 @@
+/// The files for the browser: the app's WebAssembly, the script that runs it and the styles.
+namespace stinger.cli
+
+/// What turns Blood into WebAssembly. Apple's clang cannot, and macOS has no wasm-ld.
+struct WasmTools { clang: str, linker: str }
+
+const LLVM_FOLDERS: [str; 8] = [
+    "/opt/homebrew/opt/llvm/bin", "/opt/homebrew/opt/lld/bin", "/usr/local/opt/llvm/bin", "/usr/local/opt/lld/bin",
+    "/usr/lib/llvm-21/bin", "/usr/lib/llvm-20/bin", "/usr/lib/llvm-19/bin", "/usr/lib/llvm-18/bin",
+]
+
+/// Finds the tools, or says what to install.
+fn wasm_tools() -> WasmTools needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let clangs: Vec<str> = ["clang"]
+    let linkers: Vec<str> = ["wasm-ld"]
+    for folder in LLVM_FOLDERS {
+        if std.sys.Fs.exists("$folder/clang")? { clangs.push("$folder/clang") }
+        if std.sys.Fs.exists("$folder/wasm-ld")? { linkers.push("$folder/wasm-ld") }
+    }
+    // What somebody has set for Blood counts first.
+    if std.sys.Env.var("BLOOD_CC") is .Some(path) { clangs.insert(0, path) ?? () }
+    if std.sys.Env.var("BLOOD_WASM_LD") is .Some(path) { linkers.insert(0, path) ?? () }
+    let clang = first_that(clangs, "--print-targets", "wasm32")
+    let linker = first_that(linkers, "--version", "LLD")
+    if clang == "" || linker == "" {
+        let missing = if clang == "" { if linker == "" { "a clang with the wasm32 target and wasm-ld" } else { "a clang with the wasm32 target" } } else { "wasm-ld" }
+        fail Failure {
+            code: "no_wasm_tools", usage: true,
+            message: "Pages need $missing.\n  macOS:          brew install llvm lld\n  Debian, Ubuntu: sudo apt install clang lld\nOr set BLOOD_CC and BLOOD_WASM_LD to their paths.",
+        }
+    }
+    WasmTools { clang, linker }
+}
+
+fn first_that(programs: Vec<str>, argument: str, says: str) -> str needs { std.sys.Process } {
+    for program in programs {
+        let cmd = std.sys.command(program)
+        cmd.args = [argument.clone()]
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) && "${out.stdout}${out.stderr}".contains(says) { return program.clone() }
+    }
+    ""
+}
+
+/// Writes `app.wasm`, `app.js` and `app.css` of the project at `root` into `folder`.
+fn build_web(root: str, folder: str, tools: WasmTools, release: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/$folder")?
+    let args: Vec<str> = ["build", "app.turn", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "-o", "$folder/app.wasm"]
+    if release { args.push("--opt"); args.push("z") } else { args.push("--dev") }
+    let cmd = std.sys.command("blood")
+    cmd.args = args
+    cmd.cwd = root.clone()
+    cmd.env = .Some(env_with([("BLOOD_CC", tools.clang.clone()), ("BLOOD_WASM_LD", tools.linker.clone())]))
+    must_build(std.sys.Process.run_status(cmd)?, "The pages do not build.")?
+    std.sys.write_text("$root/$folder/app.js", read("$root/vendor/stinger/page/app.js")?)?
+    std.sys.write_text("$root/$folder/app.css", "${read("$root/vendor/stinger/ui/stinger.css")?}\n${read("$root/app/app.css")?}")?
+}
+
+fn must_build(out: std.sys.Output, what: str) fails { Failure } {
+    if status_of(out) != 0 { fail Failure { code: "build_failed", message: "$what\n${out.stdout}${out.stderr}" } }
+}
+
+/// This process's environment with some variables replaced.
+fn env_with(extra: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(entry.key)
+        if extra.find_index({ x => x.0 == name }) is .None { out.push("$name=${std.text.from_utf8_lossy(entry.value)}") }
+    }
+    for (name, value) in extra { out.push("$name=$value") }
+    out
+}
+
+/// Blood source with the files of `folder` inside, compressed.
+fn assets_source(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = "/// Written by `stinger build`.\nnamespace app\n\npub fn built_assets() -> Vec<stinger.page.Asset> {\n    [\n"
+    for name in ["app.css", "app.js", "app.wasm"] {
+        let bytes = std.sys.Fs.read("$folder/$name")?
+        let hash = std.enc.hex_32(std.crypto.sha256(bytes))[0..16]
+        let small = brotli.compress_with(bytes, .{ quality: 6 }) catch { _ => fail std.sys.io(.Invalid, name) }
+        out.push("        stinger.page.Asset.packed(\"$name\", \"$hash\", \"${std.enc.base64_str(small, .Standard)}\", \"${std.enc.base64_str(std.compress.gzip.compress(bytes), .Standard)}\"),\n")
+    }
+    out.push("    ]\n}\n")
+    out
+}

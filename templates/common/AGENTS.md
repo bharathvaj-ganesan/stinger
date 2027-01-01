@@ -5,33 +5,43 @@ A Stinger app in [Blood](https://blood-lang.org) 0.0.29. Blood is new: do not gu
 
 | Path | What |
 | --- | --- |
-| `app/notes.blood` | An example resource: routes, rules, queries. Copy it or delete it |
-| `app/notes_tests.blood` | What that resource must do. `app/database_tests.blood` runs it on the database |
-| `app/routes.blood` | Where each resource is mounted, and the access rules of all of them |
+| `app/todos.blood` | An example resource: routes, rules, limits, queries |
+| `app/todos_page.blood` | Its page: state, messages, drawing. `todos_page_tests.blood` tests it without a browser |
+| `app/routes.blood` | Every resource and page, where it is mounted, and the access rules of all of them |
+| `app/browser.blood` | The pages that go on in the browser |
 | `app/migrations.blood` | The schema, in order |
 | `app/server.blood` | Settings, and everything around the routes |
-| `app/main.blood` | Opens the database and starts the program |
+| `app/app.css` | Styles of this app, after those in `vendor/stinger/ui/stinger.css` |
+| `app/testing.blood` | What the app must do on any database |
+| `server/` | The program: opens the database. `database_tests.blood` runs the checks of the app on it |
 | `vendor/stinger` | The framework. Do not edit it |
 
 ```sh
+stinger dev                  # build, migrate and serve, again after each change
 stinger check                # types, ownership and lint. --json for tools
-stinger test                 # takes the arguments of `blood test`, such as -k notes
+stinger test                 # takes the arguments of `blood test`, such as -k todos
 stinger db status            # exits 1 unless every migration is applied
 stinger db plan              # pending SQL and its risk
 stinger db migrate           # --approve HASH for a destructive or unknown plan
-blood run app.main           # http://127.0.0.1:8080
+stinger build                # bin/server, one program for a server
 ```
 
 ## Rules
 
 - Every operation has one of `@stinger.http.public`, `@stinger.http.session` and `@stinger.http.admin`. The server does not
   start without it. `stinger.http.Current.caller()` is who is calling.
+- Limit every query to what the caller may see, as `owner()` does in `todos.blood`.
 - Put values into SQL as `$name` inside `sql"..."`, never by building text.
 - Wrap queries in `stinger.http.db(try ...)?`. It answers 404, 409 or 503 when it should. For other refusals use
   `stinger.http.problem(status, "stable_code", "For a person.")` and `stinger.http.invalid([...])`.
+- Declare the limits of input once, with `@derive(stinger.http.Input)`. Operations call `stinger.http.valid(input)?`, and
+  pages use `stinger.page.limits(T.fields().name)`.
+- Everything in the state of a page is sent to the browser. Keep secrets out of it.
+- `on` does no I/O. It calls the API with `cmds.call(...)`, and the closure only puts the reply into a message.
+- No inline scripts or styles: the page policy blocks them.
+- `app/` must not depend on a database driver or on native code, because it also runs in the browser.
 - Never edit a migration that was applied anywhere. Add one with the next version. Show a person the plan of a destructive
   one before you approve it.
-- A new resource needs four things: its file, its migration, a mount and its rules in `app/routes.blood`, and its layer in
-  the `provide` of `serve` and of the tests.
-- Test through `http.call`, as `notes_tests.blood` does: that covers the rules and the errors too.
+- A new resource needs its file, its migration, a mount and its rules in `app/routes.blood`, and its layer in the `provide`
+  of `serve` and of `app/testing.blood`. A new page also needs a line in `app/browser.blood`.
 - Nothing in the app needs Node or npm.

@@ -1,0 +1,111 @@
+/// Limits of the text a client sends, declared once. The API refuses what breaks them and a form
+/// on a page shows them.
+///
+///     @derive(std.Json, stinger.http.Input)
+///     struct Todo.Input { @stinger.http.Input(required: true, max: 200) title: str }
+namespace stinger.http
+
+/// What may be declared on a field.
+@derive(Copy)
+pub struct Input.Limits {
+    /// Spaces alone do not count as text.
+    pub required: bool = false,
+    /// The fewest and the most characters, counted like `maxlength` in a browser. 0 is no limit.
+    pub min: u64 = 0,
+    pub max: u64 = 0,
+    pub email: bool = false,
+}
+
+/// A declared field.
+@derive(Eq, Show)
+pub struct Field { pub name: str, pub required: bool, pub min: u64, pub max: u64, pub email: bool }
+
+/// Derive it on a struct. It also writes `{T}.fields()`, which has the [[Field]] of each text field.
+@deriver(
+    derive_input,
+    attrs: Input.Limits,
+    outputs: ["default", "struct {T}.Fields", "fn {T}.fields"],
+    uses: [Field, Field.of, Field.check, FieldError, Vec, no_errors],
+)
+pub trait Input {
+    /// What is wrong with the value, by field.
+    fn problems(v: Self) -> Vec<FieldError>
+}
+
+/// Fails with 422 `validation_failed` unless the value keeps its limits.
+pub fn valid<T: Input>(value: T) fails { http.Answered } {
+    let errors = T.problems(value)
+    if !errors.is_empty() { fail invalid(errors) }
+}
+
+pub fn Field.of(name: str, required: bool, min: u64, max: u64, email: bool) -> Field { Field { name: name.clone(), required, min, max, email } }
+
+pub fn no_errors() -> Vec<FieldError> { [] }
+
+pub fn Field.check(f: Field, text: str, move errors: Vec<FieldError>) -> Vec<FieldError> {
+    let length: u64 = 0
+    for c in text.chars() { let code: u32 = c; length += if code > 0xffff { 2 } else { 1 } }
+    let blank = text.trim() == ""
+    let message = if blank && f.required { "must not be empty" }
+        else if length < f.min && !blank { "must have at least ${f.min} characters" }
+        else if f.max > 0 && length > f.max { "must have at most ${f.max} characters" }
+        else if f.email && !blank && !is_email(text.trim()) { "must be an email address" }
+        else { "" }
+    if message != "" { errors.push(FieldError { field: f.name.clone(), message }) }
+    errors
+}
+
+/// Only an address that receives mail is really one. This catches slips.
+priv fn is_email(text: str) -> bool {
+    let parts = text.split("@")
+    if parts.len() != 2 || parts[0] == "" || parts[1] == "" || text.len() > 254 { return false }
+    for i in 0..text.len() { if text.byte(i) <= ' ' || text.byte(i) == 127 { return false } }
+    true
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_input(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Struct { fields, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "only a struct is an input" } }
+    let b = std.meta.builder(s)
+    let field_def = std.meta.declared_use(s, "stinger.http.Field")?
+    let make = std.meta.declared_use(s, "stinger.http.Field.of")?
+    let check = std.meta.declared_use(s, "stinger.http.Field.check")?
+    let field_ty = std.meta.named_ty(mut b, field_def)
+    let declared: Vec<std.meta.StructField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let errors = std.meta.fn_call(mut b, std.meta.declared_use(s, "stinger.http.no_errors")?, [])
+    for f in fields {
+        if !std.meta.is_str(s, f.ty) {
+            if !f.attrs.is_empty() { fail std.meta.Refused { field: f.name.clone(), reason: "only text fields have limits" } }
+            continue
+        }
+        let made = limits_of(mut b, make, f)?
+        declared.push(std.meta.StructField { name: f.name.clone(), ty: field_ty })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: made })
+        let value = std.meta.param(mut b, 0)
+        let text = std.meta.field_expr(mut b, value, f.name)
+        let limits = limits_of(mut b, make, f)?
+        errors = std.meta.fn_call(mut b, check, [std.meta.read_arg(limits), std.meta.read_arg(text), std.meta.CallArg { convention: .Move, value: errors }])
+    }
+    let fields_ty = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let all = std.meta.push_expr(mut b, .StructInit { ty: std.meta.emitted_def(0), type_args: [], fields: inits })
+    let self_ty = std.meta.named_ty(mut b, s.target)
+    .Items {
+        types: b.types, pats: b.pats, exprs: b.exprs,
+        items: [
+            .Struct { name: "${info.name}.Fields", fields: declared },
+            .Fn { name: "${info.name}.fields", params: [], return_type: fields_ty, needs: [], overflow: .Default, body: all },
+            .Impl { trait_def: s.trait_def, self_type: self_ty, fns: [std.meta.ImplFn { name: "problems", overflow: .Default, body: errors }] },
+        ],
+    }
+}
+
+priv fn limits_of(mut b: std.meta.Builder, make: std.meta.Def, f: std.meta.Field) -> std.meta.Expr fails { std.meta.Refused } {
+    let name = std.meta.str_lit(mut b, f.name)
+    let required = std.meta.bool_lit(mut b, std.meta.attr_bool(f.attrs, "required")?)
+    let min = std.meta.u64_lit(mut b, std.meta.attr_int(f.attrs, "min", 0)?.to_u64())
+    let max = std.meta.u64_lit(mut b, std.meta.attr_int(f.attrs, "max", 0)?.to_u64())
+    let email = std.meta.bool_lit(mut b, std.meta.attr_bool(f.attrs, "email")?)
+    std.meta.fn_call(mut b, make, [std.meta.read_arg(name), std.meta.read_arg(required), std.meta.read_arg(min), std.meta.read_arg(max), std.meta.read_arg(email)])
+}

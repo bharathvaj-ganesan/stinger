@@ -34,7 +34,7 @@ fn serve(settings: Settings)
     let callers: Vec<(std.Redacted<str>, stinger.http.Caller)> = []
     if settings.api_token is .Some(token) { callers.push((token.clone(), .{ id: "api-token", admin: true })) }
     provide {
-        stinger.http.Current.Live, stinger.http.Auth.Tokens(callers), stinger.http.Streams.None, Notes.Sql, Api.Live, Api.Http.App,
+        stinger.http.Current.Live, stinger.http.Auth.Tokens(callers), stinger.http.Streams.None, stinger.http.ErrorPages.None, Notes.Sql, Api.Live, Api.Http.App,
         stinger.http.Stack(access_rules(), .{}),
     } { stinger.http.serve(settings.port)? }
 }

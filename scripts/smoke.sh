@@ -1,23 +1,37 @@
 #!/usr/bin/env bash
 # Makes a project with `stinger new` and uses it the way a person would: check, test, migrate,
-# serve, call, review a destructive migration. Prints every request and answer.
+# serve, sign in, call, review a destructive migration, build a release. Prints every request.
 #
 #   scripts/smoke.sh sqlite
 #   DATABASE_URL=postgres://... scripts/smoke.sh postgres     (an empty database)
+#
+# With BROWSER=1 it also uses `stinger dev` and the release in headless Chrome, which needs Node.
 set -euo pipefail
 
 db=${1:?usage: smoke.sh sqlite|postgres}
 home=$(cd "$(dirname "$0")/.." && pwd)
 port=${PORT:-18080}
-work=$(mktemp -d)
+work=$(cd "$(mktemp -d)" && pwd -P)
 server=
-trap '[ -z "$server" ] || kill "$server" 2>/dev/null || :; rm -rf "$work"' EXIT
+# Blood keeps up to a gigabyte for each project it built, also after the project is gone.
+clean() {
+  [ -z "$server" ] || kill "$server" 2>/dev/null || :
+  rm -rf "$work"
+  local store
+  for store in "${HOME:?}"/.cache/blood/v1/ws/*/; do
+    if grep -qsF "\"physical_path\":\"$work/" "$store/origin"; then chmod -R u+w "$store"; rm -rf "$store"; fi
+  done
+}
+trap clean EXIT
 trap 'echo "smoke: failed at line $LINENO" >&2' ERR
 
 say() { printf '\n== %s\n' "$*"; }
 # Expects a command to end with a status.
 ends() { local want=$1 got=0; shift; "$@" || got=$?; [ "$got" = "$want" ] || { echo "smoke: '$*' ended with $got, not $want" >&2; return 1; }; }
 has() { grep -qF -- "$1" || { echo "smoke: no '$1' in the output" >&2; return 1; }; }
+# The path with the code that opens the setup, from a server's log.
+setup_path() { sed -n 's/.*"path":"\(\/setup?code=[^"]*\)".*/\1/p' "$1" | tail -1; }
+answers() { for _ in $(seq "$1"); do curl -s -o /dev/null "http://127.0.0.1:$port/login" && return; sleep 0.5; done; return 1; }
 
 (cd "$home" && blood build stinger.cli.main --dev -o bin/stinger)
 export PATH="$home/bin:$PATH"
@@ -30,61 +44,71 @@ if [ "$db" = postgres ]; then
   sed -i.bak "s#^DATABASE_URL=.*#DATABASE_URL=${DATABASE_URL:?set it to an empty database}#" .env && rm .env.bak
 fi
 unset DATABASE_URL
-token=$(sed -n 's/^API_TOKEN=//p' .env)
 export PORT=$port
 stinger check
 stinger test
 
 say "the server does not start while a migration is pending"
 ends 1 stinger db status
-ends 1 ./bin/app 2>refused.txt
+ends 1 ./bin/server 2>refused.txt
 cat refused.txt
-has "Pending: 1 create_notes" <refused.txt
+has "Pending: 1 accounts, 2 todos" <refused.txt
 
 say "processes that migrate together apply it once"
 stinger db plan
 pids=()
-for i in 1 2 3 4; do ./bin/app db migrate >"migrate$i.txt" 2>&1 & pids+=($!); done
+for i in 1 2 3 4; do ./bin/server db migrate >"migrate$i.txt" 2>&1 & pids+=($!); done
 for pid in "${pids[@]}"; do wait "$pid"; done
 cat migrate?.txt
-[ "$(cat migrate?.txt | grep -c '^Applied 1\.$')" = 1 ]
+[ "$(cat migrate?.txt | grep -c '^Applied 1, 2\.$')" = 1 ]
 ends 0 stinger db status
 
-start() {
-  ./bin/app 2>server.log & server=$!
-  for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$port/" && return; sleep 0.1; done
-  cat server.log >&2
-  return 1
-}
 # call STATUS METHOD PATH [curl arguments]: the answer is also left in answer.txt.
 call() {
   local want=$1 method=$2 path=$3; shift 3
-  printf '\n> %s %s %s\n' "$method" "$path" "${*//$token/TOKEN}"
-  curl -sS -i -X "$method" "http://127.0.0.1:$port$path" "$@" | tr -d '\r' >answer.txt
-  grep -iE '^(HTTP|content-type|x-request-id|www-auth|$|\{|\[)' answer.txt
-  echo
+  printf '\n> %s %s %s\n' "$method" "$path" "${*//${token:-none}/TOKEN}"
+  curl -sS -i -X "$method" "http://localhost:$port$path" "$@" | tr -d '\r' >answer.txt
+  grep -iE '^(HTTP|content-type|x-request-id|www-auth|location|\{|\[)' answer.txt
   head -1 answer.txt | has " $want "
 }
-auth=(-H "Authorization: Bearer $token")
+
+say "the first account needs the code from the log, and signs in"
+./bin/server 2>server.log & server=$!
+answers 20
+here=(-H "Origin: http://localhost:$port")
+call 303 GET / -H 'Accept: text/html'
+call 422 POST /setup "${here[@]}" -d 'code=guess&email=ada@example.com&password=correct horse'
+call 403 POST /setup -H 'Origin: https://evil.example' -d 'code=guess&email=ada@example.com&password=correct horse'
+code=$(setup_path server.log); code=${code#*code=}
+call 303 POST /setup "${here[@]}" -d "code=$code&email=ada@example.com&password=correct horse"
+call 303 POST /setup "${here[@]}" -d "code=$code&email=eve@example.com&password=correct horse"
+call 422 POST /login "${here[@]}" -d 'email=ada@example.com&password=wrong'
+call 303 POST /login "${here[@]}" -d 'email=ada@example.com&password=correct horse'
+token=$(sed -n 's/^Set-Cookie: session=\([^;]*\);.*/\1/p' answer.txt)
+[ -n "$token" ]
 
 say "the API creates, reads, updates, deletes and lists"
-start
-call 200 GET /notes
-call 201 POST /notes "${auth[@]}" -d '{"title":"First","body":"Hello"}'
+auth=(-H "Authorization: Bearer $token")
+call 200 GET /api/todos "${auth[@]}"
+call 201 POST /api/todos "${auth[@]}" -d '{"title":"First"}'
 id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' answer.txt)
-call 200 GET "/notes/$id"
-call 200 PUT "/notes/$id" "${auth[@]}" -d '{"title":"Changed"}'
-call 200 GET /notes
-has '"title":"Changed"' <answer.txt
+call 200 GET "/api/todos/$id" "${auth[@]}"
+call 200 PUT "/api/todos/$id" "${auth[@]}" -d '{"title":"Changed","done":true}'
+say "the page has the todo in its HTML"
+call 200 GET / -H "Cookie: session=$token"
+has '<span class="text">Changed</span>' <answer.txt
+
 say "and it refuses with typed problems"
-call 401 POST /notes -d '{"title":"No"}'
+call 401 POST /api/todos -d '{"title":"No"}'
 has '"code":"unauthenticated"' <answer.txt
-call 422 POST /notes "${auth[@]}" -d '{"title":""}'
+call 403 POST /api/todos -H "Cookie: session=$token" -H 'Origin: https://evil.example' -d '{"title":"No"}'
+has '"code":"cross_site_request"' <answer.txt
+call 422 POST /api/todos "${auth[@]}" -d '{"title":""}'
 has '"code":"validation_failed"' <answer.txt
-call 404 GET /notes/unknown
+call 404 GET /api/todos/unknown "${auth[@]}"
 has '"code":"not_found"' <answer.txt
-call 204 DELETE "/notes/$id" "${auth[@]}"
-call 404 GET "/notes/$id"
+call 204 DELETE "/api/todos/$id" "${auth[@]}"
+call 404 GET "/api/todos/$id" "${auth[@]}"
 
 say "SIGTERM stops it cleanly, and it logged one line per request"
 kill -TERM "$server"
@@ -93,35 +117,67 @@ server=
 tail -2 server.log
 [ "$(grep -c "$(sed -n 's/^X-Request-Id: //p' answer.txt)" server.log)" = 1 ]
 has '"msg":"stopped"' <server.log
+if grep -F "$token" server.log; then echo "smoke: the log holds a session token" >&2; exit 1; fi
 
 say "a destructive migration needs approval of exactly that plan"
 add_migration() {
   awk -v item="$1" '/^    \]$/ { print item } { print }' app/migrations.blood >m.tmp && mv m.tmp app/migrations.blood
 }
-add_migration '        sql.Migration { version: 2, name: "drop_notes", up: "DROP TABLE notes;" },'
+add_migration '        sql.Migration { version: 3, name: "drop_todos", up: "DROP TABLE todos;" },'
 ends 1 stinger db migrate | tee plan.txt
 has "[destructive]" <plan.txt
-hash=$(stinger db plan --json | sed -n 's/.*"hash":"\([0-9a-f]*\)".*/\1/p')
-add_migration '        sql.Migration { version: 3, name: "tags", up: "CREATE TABLE tags (name TEXT PRIMARY KEY);" },'
+plan_hash() { stinger db plan --json | sed -n 's/.*"hash":"\([0-9a-f]*\)".*/\1/p'; }
+hash=$(plan_hash)
+add_migration '        sql.Migration { version: 4, name: "tags", up: "CREATE TABLE tags (name TEXT PRIMARY KEY);" },'
 ends 1 stinger db migrate --approve "$hash" 2>other.txt >/dev/null
 cat other.txt
 has "that approval is for another plan" <other.txt
 ends 1 stinger db status
-hash=$(stinger db plan --json | sed -n 's/.*"hash":"\([0-9a-f]*\)".*/\1/p')
-stinger db migrate --approve "$hash"
+stinger db migrate --approve "$(plan_hash)"
 
 say "an edited migration that was applied is refused"
-sed -i.bak 's/DROP TABLE notes;/DROP TABLE  notes;/' app/migrations.blood
+sed -i.bak 's/DROP TABLE todos;/DROP TABLE  todos;/' app/migrations.blood
 ends 1 stinger db migrate 2>edited.txt
 cat edited.txt
-has "Edited after they were applied: 2 drop_notes" <edited.txt
+has "Edited after they were applied: 3 drop_todos" <edited.txt
 mv app/migrations.blood.bak app/migrations.blood
 
 say "a route without an access rule keeps the server from starting"
-sed -i.bak 's/ @stinger.http.admin//' app/notes.blood && rm app/notes.blood.bak
-blood build app.main --dev -o bin/app
-ends 1 ./bin/app 2>undeclared.txt
+sed -i.bak 's/\(@http.delete.*\) @stinger.http.session/\1/' app/todos.blood && rm app/todos.blood.bak
+blood build server.main --dev -o bin/server
+ends 1 ./bin/server 2>undeclared.txt
 cat undeclared.txt
-has "No access rule for DELETE /notes/{id}" <undeclared.txt
+has "No access rule for DELETE /api/todos/{id}" <undeclared.txt
+
+if [ "$db" = sqlite ]; then
+  say "a release is one program that runs in an empty folder"
+  cd "$work" && stinger new release --db sqlite >/dev/null && cd release
+  stinger build
+  mkdir "$work/empty" && cp bin/server "$work/empty/" && cd "$work/empty"
+  export DATABASE_URL=app.db
+  ./server db migrate
+  ./server 2>server.log & server=$!
+  answers 20
+  call 200 GET "/setup"
+  for file in $(grep -o '/assets/[^"]*' answer.txt); do
+    curl -sS -o /dev/null -w "$file %{http_code}, %{size_download} bytes\n" -H 'Accept-Encoding: br, gzip' "http://localhost:$port$file" | tee file.txt
+    has " 200," <file.txt
+  done
+  if [ -n "${BROWSER:-}" ]; then
+    say "the release in a browser"
+    node "$home/scripts/browser.mjs" "http://127.0.0.1:$port" "$(setup_path server.log)" "${SHOTS:-}"
+  fi
+  kill -TERM "$server"; ends 0 wait "$server"; server=
+  unset DATABASE_URL
+
+  if [ -n "${BROWSER:-}" ]; then
+    say "stinger dev in a browser"
+    cd "$work" && stinger new dev --db sqlite >/dev/null && cd dev
+    stinger dev >dev.txt 2>&1 & server=$!
+    answers 240 || { cat dev.txt; exit 1; }
+    node "$home/scripts/dev.mjs" "http://127.0.0.1:$port" "$(setup_path dev.txt)" "$PWD" || { cat dev.txt; exit 1; }
+    kill -INT "$server"; ends 0 wait "$server"; server=
+  fi
+fi
 
 say "smoke: $db passed"
