@@ -80,10 +80,11 @@ export async function start(base, shots) {
   }
   const stop = async () => {
     const ended = new Promise(resolve => browser.once('exit', resolve))
-    socket.close()
+    await sending('Browser.close').catch(() => {})
+    await Promise.race([ended, new Promise(resolve => setTimeout(resolve, 5000))])
     browser.kill()
-    await ended
-    rmSync(profile, { recursive: true, force: true, maxRetries: 5 })
+    // Chrome's helpers may write for a moment longer. What stays is in the temporary folder.
+    try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) } catch { }
   }
   return { tab, step, stop }
 }
