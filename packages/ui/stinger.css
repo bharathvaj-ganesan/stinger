@@ -171,7 +171,8 @@
   }
   textarea.input { padding-block: 0.5rem; field-sizing: content; min-height: 4.5rem; max-height: 50dvh; resize: vertical; }
   .input::placeholder { color: var(--muted-foreground); opacity: 1; }
-  .input:focus-visible, .input-group:has(> .input:focus-visible) { outline: 2px solid var(--ring); outline-offset: -1px; }
+  /* The button of the calendar inside a date is a stop of its own, which only `:focus-within` knows. */
+  .input:focus-visible, .input[type="date"]:focus-within, .input-group:has(> .input:focus-visible) { outline: 2px solid var(--ring); outline-offset: -1px; }
   .input[aria-invalid], .input-group:has(> [aria-invalid]) { border-color: var(--destructive); outline-color: var(--destructive); }
   .input:disabled { opacity: 0.55; cursor: default; }
   .number { font-variant-numeric: tabular-nums; }
