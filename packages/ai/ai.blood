@@ -13,6 +13,8 @@ pub shareable service Models {
     fn stream(model: Model, request: Request, on: |Event| -> bool) -> Reply fails { Failure }
     /// One vector for each text, in their order.
     fn embed(account: Account, model: str, texts: Vec<str>) -> Vec<Vec<f32>> fails { Failure }
+    /// The answers of a model that only judges. See `classify`.
+    fn classify(model: Model, case: Case) -> Verdict fails { Failure }
 }
 
 /// Asks the providers through `http.Client`. To see an answer while it is written, provide
@@ -21,6 +23,7 @@ pub layer Models.Live: Models needs { http.Client, std.sys.Clock, std.sys.Random
     fn reply(model: Model, request: Request) -> Reply fails { Failure } { ask_live(model, request, false, |_| true)? }
     fn stream(model: Model, request: Request, on: |Event| -> bool) -> Reply fails { Failure } { ask_live(model, request, true, on)? }
     fn embed(account: Account, model: str, texts: Vec<str>) -> Vec<Vec<f32>> fails { Failure } { embed_live(account, model, texts)? }
+    fn classify(model: Model, case: Case) -> Verdict fails { Failure } { classify_live(model, case)? }
 }
 
 /// The text a model answers to a prompt.
