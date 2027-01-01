@@ -1,0 +1,105 @@
+/// A text area for JSON that shows where the text is wrong, and why, while it is typed.
+namespace stinger.admin.pages
+
+/// Where a text stops being JSON.
+@derive(Eq, Show)
+struct Mistake {
+    line: u64, column: u64,
+    why: str,
+    /// The line of the mistake: before it, the character that is wrong, and after it.
+    before: str, wrong: str, after: str,
+}
+
+/// The first mistake in `text`, if there is one.
+fn mistake_in(text: str) -> Option<Mistake> {
+    let bad = match try std.json.decode<std.json.Value>(text) { .Ok(_) => return .None, .Err(b) => b }
+    let bytes: [u8] = text
+    let at = std.num.min(bad.at, bytes.len())
+    let at_end = at == bytes.len() || bad.found is .End
+    // A text that ends too early is wrong at its end and not where its last word began.
+    if at_end { at = text.trim_end().len() }
+    let from = at
+    while from > 0 && bytes[from - 1] != '\n' { from -= 1 }
+    let to = at
+    while to < bytes.len() && bytes[to] != '\n' { to += 1 }
+    let next = at
+    if next < to { next += 1; while next < to && bytes[next] & 0xc0 == 0x80 { next += 1 } }
+    let line: u64 = 1
+    for i in 0..from { if bytes[i] == '\n' { line += 1 } }
+    let column: u64 = 1
+    for i in from..at { if bytes[i] & 0xc0 != 0x80 { column += 1 } }
+    .Some(Mistake { line, column, why: why_of(text, bytes, at, at_end, bad.expected), before: text[from..at].clone(), wrong: text[at..next].clone(), after: text[next..to].clone() })
+}
+
+priv fn why_of(text: str, b: [u8], at: u64, at_end: bool, expected: str) -> str {
+    if text.trim() == "" { return "There is nothing here yet." }
+    if at_end {
+        return match expected {
+            "`:`" => "The text ends where a : is missing.",
+            "`,` or `}`" => "The text ends where a } is missing.",
+            "`,` or `]`" => "The text ends where a ] is missing.",
+            _ => if quote_open(b) { "A text in double quotes does not end." } else { "The text ends too early." },
+        }
+    }
+    let c = b[at]
+    if expected == "the end of the input" { return "There is something after the end." }
+    if expected == "`:`" { return "A : is missing after the name." }
+    if expected == "`,` or `}`" || expected == "`,` or `]`" { return "A comma is missing, or the bracket does not fit." }
+    if (c == '}' || c == ']') && last_before(b, at) == ',' { return "Take out the comma before the ${if c == '}' { "}" } else { "]" }}." }
+    if c == '\'' { return "Texts and names need double quotes, not single ones." }
+    if expected == "str" { return "Names need double quotes." }
+    if c == '}' || c == ']' || c == ',' { return "A value is missing." }
+    if c == '/' { return "JSON has no comments." }
+    if c == '0' || c >= '1' && c <= '9' || c == '-' || c == '.' || at > 0 && b[at - 1] >= '0' && b[at - 1] <= '9' { return "This is no number that JSON knows." }
+    if c == '"' || c < ' ' { return "A text may not have a line break or a tab in it. Write \\n or \\t." }
+    if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' { return "Texts need double quotes. Without them there are only true, false and null." }
+    "A value is missing, or this does not belong here."
+}
+
+priv fn last_before(b: [u8], at: u64) -> u8 {
+    let i = at
+    while i > 0 { i -= 1; if b[i] > ' ' { return b[i] } }
+    0
+}
+
+priv fn quote_open(b: [u8]) -> bool {
+    let open = false
+    let skip = false
+    for c in b {
+        if skip { skip = false; continue }
+        if open && c == '\\' { skip = true }
+        if c == '"' { open = !open }
+    }
+    open
+}
+
+/// What the editor shows. `error` is what the server had to say.
+struct Editor { label: str, name: str, text: str, error: str }
+
+/// The editor. `on` hears what is typed, and `tidy` formats it.
+fn json_editor(e: Editor, on: Option<html.Attr>, tidy: html.Attr) -> html.Html {
+    let Editor { label, name, text, error } = e
+    let mistake = mistake_in(text)
+    let said = match mistake { .Some(m) => "Line ${m.line}, column ${m.column}: ${m.why}", .None => error.clone() }
+    let input = html.Attrs.new().set("name", name).set("spellcheck", "false").set("autocapitalize", "off").set("autocomplete", "off").class("code")
+    html"""
+        <div class="stack json">${stinger.ui.area(label, input, text, if text.trim() == "" { error.clone() } else { said }, on: on.clone())}
+        ${if mistake is .Some(m) && text.trim() != "" { snippet(m) } else { html.Html.empty() }}
+        <div>${stinger.ui.button("Format", tidy, look: .Quiet, size: .Small, disabled: mistake is .Some)}</div></div>
+        """
+}
+
+priv fn snippet(m: Mistake) -> html.Html {
+    html"""
+        <pre class="code-block" aria-hidden="true"><code><span class="meta">${m.line} </span>${m.before}<mark>${if m.wrong == "" { " " } else { m.wrong.clone() }}</mark>${m.after}</code></pre>
+        """
+}
+
+/// The text as JSON, or what to say about it.
+fn json_of(text: str) -> Result<std.json.Value, str> {
+    if mistake_in(text) is .Some(m) { return .Err("Line ${m.line}, column ${m.column}: ${m.why}") }
+    match try std.json.decode<std.json.Value>(text) { .Ok(v) => .Ok(v), .Err(_) => .Err("This is no JSON.") }
+}
+
+/// The text with its lines and spaces in order, or as it is while it has a mistake.
+fn tidied(text: str) -> str { std.json.format_pretty(text) ?? text.clone() }

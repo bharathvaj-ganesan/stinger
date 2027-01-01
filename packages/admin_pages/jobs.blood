@@ -1,0 +1,338 @@
+/// The queue: how many jobs are in each state, the jobs themselves, and what may be done to them.
+///
+/// After the dashboard of Groot's packages/jobs, https://github.com/AshikNesin/groot, MIT, Ashik Nesin.
+namespace stinger.admin.pages
+
+const JOBS_PER_PAGE: u64 = 50
+
+/// Which jobs the page shows. They are in the address.
+@derive(http.Query, std.Json, Eq, Show)
+pub struct JobFilters {
+    pub state: str = "", pub name: str = "", pub search: str = "",
+    /// Days such as 2026-01-31, in UTC, both included.
+    pub from: str = "", pub to: str = "",
+    pub page: Option<u64> = .None,
+}
+
+fn JobFilters.offset(f: JobFilters) -> u64 { (std.num.clamp(f.page ?? 1, 1, 1_000_000) - 1) * JOBS_PER_PAGE }
+fn JobFilters.since(f: JobFilters) -> Option<str> { if f.from == "" { .None } else { .Some("${f.from}T00:00:00Z") } }
+fn JobFilters.until(f: JobFilters) -> Option<str> { if f.to == "" { .None } else { .Some("${f.to}T23:59:59.999Z") } }
+fn JobFilters.is_set(f: JobFilters) -> bool { f.state != "" || f.name != "" || f.search != "" || f.from != "" || f.to != "" }
+
+@derive(std.Json)
+pub struct JobsPage {
+    jobs: stinger.ui.Loaded<stinger.jobs.Page>,
+    stats: stinger.ui.Loaded<stinger.jobs.Stats>,
+    filters: JobFilters = .{},
+    names: Vec<str> = [],
+    kinds: Vec<stinger.jobs.Kind> = [],
+    /// What is in the search field. It counts when it is sent.
+    search: str = "",
+    chosen: Vec<str> = [],
+    /// Tells the answer to the last question from those to earlier ones.
+    asked: u64 = 0, answered: u64 = 0,
+    sure: Option<Sure> = .None,
+    order: OrderForm = .{},
+    doing: stinger.shell.Doing = stinger.shell.Doing.none(),
+}
+
+/// An action that waits for a second click.
+@derive(std.Json)
+struct Sure { id: str, action: stinger.jobs.Action }
+
+/// A job that somebody adds by hand.
+@derive(std.Json)
+struct OrderForm { open: bool = false, name: str = "", input: str = "{}", delay: str = "", errors: Vec<stinger.http.FieldError> = [], problem: str = "" }
+
+@derive(std.Json)
+pub enum JobsPage.Msg {
+    Search { text: str }, Find,
+    State { to: str }, Name { to: str }, From { to: str }, To { to: str }, Page { to: u64 }, Clear,
+    Reload,
+    Listed { asked: u64, reply: stinger.page.Reply<stinger.jobs.Page> },
+    Counted { reply: stinger.page.Reply<stinger.jobs.Stats> },
+    Choose { id: str }, ChooseAll,
+    RerunChosen, RerunDone { reply: stinger.page.Reply<Vec<stinger.jobs.Rerun>> },
+    /// Does it, or asks first where it cannot be undone.
+    Act { id: str, action: stinger.jobs.Action }, Yes, No,
+    Acted { id: str, action: stinger.jobs.Action, reply: stinger.page.Reply<stinger.page.Done> },
+    Copied { id: str, reply: stinger.page.Reply<stinger.jobs.Enqueued> },
+    Purge, Purged { reply: stinger.page.Reply<stinger.jobs.Purged> },
+    Order { open: bool }, OrderName { to: str }, OrderInput { text: str }, OrderDelay { text: str }, OrderTidy, OrderSend,
+    Ordered { reply: stinger.page.Reply<stinger.jobs.Enqueued> },
+}
+
+fn JobsPage.on(mut s: JobsPage, move msg: JobsPage.Msg, mut cmds: stinger.page.Commands<JobsPage.Msg>) {
+    match move msg {
+        .Search { text } => s.search = text,
+        .Find => filter(mut s, JobFilters { search: s.search.trim(), ..s.filters.clone() }, mut cmds),
+        .State { to } => filter(mut s, JobFilters { state: to, ..s.filters.clone() }, mut cmds),
+        .Name { to } => filter(mut s, JobFilters { name: to, ..s.filters.clone() }, mut cmds),
+        .From { to } => filter(mut s, JobFilters { from: to, ..s.filters.clone() }, mut cmds),
+        .To { to } => filter(mut s, JobFilters { to, ..s.filters.clone() }, mut cmds),
+        .Clear => { s.search = ""; filter(mut s, .{}, mut cmds) },
+        .Page { to } => { s.filters.page = if to > 1 { .Some(to) } else { .None }; go(mut s, mut cmds) },
+        .Reload => load(mut s, mut cmds),
+        // Only the answer to the last question counts: an earlier one may come later.
+        .Listed { asked, reply } => if asked == s.asked {
+            s.answered = asked
+            s.jobs.take(reply.result())
+            let shown: Vec<str> = [j.id.clone() for j in jobs_of(s)]
+            s.chosen.retain({ id => shown.contains(id) })
+        },
+        .Counted { reply } => s.stats.take(reply.result()),
+        .Choose { id } => if s.chosen.contains(id) { s.chosen.retain({ c => c != id }) } else { s.chosen.push(id) },
+        .ChooseAll => { let all: Vec<str> = [j.id.clone() for j in jobs_of(s)]; s.chosen = if s.chosen.len() == all.len() { [] } else { all } },
+        .RerunChosen => {
+            let ids = can_rerun(s)
+            if !ids.is_empty() && s.doing.start("rerun") { cmds.call(JOBS.rerun_all(stinger.jobs.Selection { ids }), { move reply => JobsPage.Msg.RerunDone { reply } }) }
+        },
+        .RerunDone { reply } => if s.doing.end("rerun", reply, mut cmds, failed: "The jobs were not run again") is .Some(all) {
+            let failed: Vec<str> = [r.error.clone() ?? "" for r in all if r.error is .Some]
+            let done = all.len() - failed.len()
+            if done > 0 { cmds.say(.{ title: "${jobs_words(done)} queued again" }) }
+            if !failed.is_empty() { cmds.say(.{ title: "${jobs_words(failed.len())} not queued", text: failed[0].clone(), failed: true }) }
+            s.chosen = []
+            load(mut s, mut cmds)
+        },
+        .Act { id, action } => if asks_first(action) { s.sure = .Some(Sure { id, action }) } else { act(mut s, id, action, mut cmds) },
+        .Yes => if s.sure is .Some(x) { let (id, action) = (x.id.clone(), x.action); s.sure = .None; act(mut s, id, action, mut cmds) },
+        .No => s.sure = .None,
+        .Acted { id, action, reply } => { let _ = s.doing.end(id, reply, mut cmds, done: done_words(action), failed: failed_words(action)); load(mut s, mut cmds) },
+        .Copied { id, reply } => { let _ = s.doing.end(id, reply, mut cmds, done: done_words(.Rerun), failed: failed_words(.Rerun)); load(mut s, mut cmds) },
+        .Purge => if s.filters.state != "" && s.doing.start("purge") { cmds.call(JOBS.purge(s.filters.state), { move reply => JobsPage.Msg.Purged { reply } }) },
+        .Purged { reply } => {
+            if s.doing.end("purge", reply, mut cmds, failed: "The jobs were not deleted") is .Some(p) { cmds.say(.{ title: "${jobs_words(p.deleted)} deleted" }) }
+            load(mut s, mut cmds)
+        },
+        .Order { open } => s.order = OrderForm { open, name: if s.kinds.len() == 1 { s.kinds[0].name.clone() } else { "" } },
+        .OrderName { to } => { s.order.name = to; s.order.errors = [] },
+        .OrderInput { text } => { s.order.input = text; s.order.errors = [] },
+        .OrderDelay { text } => { s.order.delay = text; s.order.errors = [] },
+        .OrderTidy => s.order.input = tidied(s.order.input),
+        .OrderSend => send_order(mut s, mut cmds),
+        .Ordered { reply } => match s.doing.settle("order", reply) {
+            .Ok(made) => { s.order = .{}; cmds.visit("$BASE/jobs/${made.id}") },
+            .Err(p) => { s.order.errors = p.errors.clone(); s.order.problem = if p.errors.is_empty() { stinger.ui.reason(p) } else { "" } },
+        },
+    }
+}
+
+/// Another filter starts at the first page with nothing chosen.
+priv fn filter(mut s: JobsPage, move to: JobFilters, mut cmds: stinger.page.Commands<JobsPage.Msg>) {
+    to.page = .None
+    s.filters = to
+    go(mut s, mut cmds)
+}
+
+priv fn go(mut s: JobsPage, mut cmds: stinger.page.Commands<JobsPage.Msg>) {
+    s.chosen = []
+    cmds.address(stinger.page.address("$BASE/jobs", s.filters))
+    load(mut s, mut cmds)
+}
+
+priv fn load(mut s: JobsPage, mut cmds: stinger.page.Commands<JobsPage.Msg>) {
+    s.asked += 1
+    s.jobs.ask()
+    s.stats.ask()
+    let asked = s.asked
+    let f = s.filters.clone()
+    cmds.call(JOBS.list(some(f.state), some(f.name), some(f.search), f.since(), f.until(), .Some(JOBS_PER_PAGE), .Some(f.offset())), { move reply => JobsPage.Msg.Listed { asked, reply } })
+    cmds.call(JOBS.stats(), { move reply => JobsPage.Msg.Counted { reply } })
+}
+
+priv fn act(mut s: JobsPage, id: str, action: stinger.jobs.Action, mut cmds: stinger.page.Commands<JobsPage.Msg>) {
+    if !s.doing.start(id) { return }
+    if action is .Rerun { cmds.call(JOBS.rerun(id), { move reply => JobsPage.Msg.Copied { id: id.clone(), reply } }); return }
+    cmds.call(request_for(id, action), { move reply => JobsPage.Msg.Acted { id: id.clone(), action, reply } })
+}
+
+/// The request of an action that answers nothing, which is every one but a rerun.
+fn request_for(id: str, action: stinger.jobs.Action) -> stinger.page.Request<stinger.page.Done> {
+    match action { .Retry | .Rerun => JOBS.retry(id), .Resume => JOBS.resume(id), .Cancel => JOBS.cancel(id), .Delete => JOBS.delete(id) }
+}
+
+priv fn send_order(mut s: JobsPage, mut cmds: stinger.page.Commands<JobsPage.Msg>) {
+    let errors: Vec<stinger.http.FieldError> = []
+    if s.order.name == "" { errors.push(.{ field: "name", message: "choose a job" }) }
+    let input = input_of(s.order.input, mut errors)
+    let delay: Option<u64> = .None
+    if s.order.delay.trim() != "" {
+        delay = try std.num.parse_u64(s.order.delay.trim())
+        if delay is .None { errors.push(.{ field: "delay_seconds", message: "must be a whole number of seconds" }) }
+    }
+    s.order.errors = errors
+    s.order.problem = ""
+    if !s.order.errors.is_empty() || !s.doing.start("order") { return }
+    cmds.call(JOBS.add(stinger.jobs.Order { name: s.order.name.clone(), input, delay_seconds: delay }), { move reply => JobsPage.Msg.Ordered { reply } })
+}
+
+/// The input of a job from the editor. Nothing written means no input.
+fn input_of(text: str, mut errors: Vec<stinger.http.FieldError>) -> std.json.Value {
+    match json_of(if text.trim() == "" { "{}" } else { text.clone() }) {
+        .Ok(v) => v,
+        .Err(why) => { errors.push(.{ field: "input", message: why }); .Null },
+    }
+}
+
+priv fn jobs_of(s: JobsPage) -> Vec<stinger.jobs.Job> { match s.jobs { .Ready { value, .. } => value.jobs.clone(), _ => [] } }
+
+/// Of the chosen jobs, those whose state lets them run again.
+priv fn can_rerun(s: JobsPage) -> Vec<str> { [j.id.clone() for j in jobs_of(s) if s.chosen.contains(j.id) && stinger.jobs.Action.Rerun.is_allowed(j.state)] }
+
+priv fn jobs_words(n: u64) -> str { if n == 1 { "1 job" } else { "${count_of(n.to_i64())} jobs" } }
+
+/// Nobody gets a deleted job back, and a job that is cancelled may have done half of its work.
+fn asks_first(a: stinger.jobs.Action) -> bool { a is .Delete | .Cancel }
+
+fn action_words(a: stinger.jobs.Action) -> (str, stinger.ui.Icon) {
+    match a { .Retry => ("Retry", .Refresh), .Rerun => ("Run again", .Copy), .Resume => ("Resume", .ArrowRight), .Cancel => ("Cancel job", .Stop), .Delete => ("Delete", .Trash) }
+}
+fn done_words(a: stinger.jobs.Action) -> str {
+    match a { .Retry | .Resume => "The job is queued again", .Rerun => "A copy of the job is queued", .Cancel => "The job is cancelled", .Delete => "The job is deleted" }
+}
+fn failed_words(a: stinger.jobs.Action) -> str {
+    match a { .Retry => "The job was not retried", .Rerun => "The job was not run again", .Resume => "The job was not resumed", .Cancel => "The job was not cancelled", .Delete => "The job was not deleted" }
+}
+
+/// Asks before the action that `sure` holds.
+fn sure_dialog(sure: Option<Sure>, yes: html.Attr, no: html.Attr) -> html.Html {
+    let cancels = match sure { .Some(x) => x.action is .Cancel, .None => false }
+    let (title, text, action) = if cancels { ("Cancel this job?", "If it is running, it is not interrupted, but its result is dropped.", "Cancel job") }
+        else { ("Delete this job?", "Its input, its output and its log are gone for good.", "Delete job") }
+    stinger.ui.confirm("sure", title, action, yes, text: text.clone(), danger: true, open: sure is .Some, close: .Some(no.clone()))
+}
+
+fn job_status(state: stinger.jobs.State) -> html.Html {
+    match state { .Created => stinger.ui.status_as("Waiting", .Neutral), .Active => stinger.ui.status_as("Running", .Info), _ => stinger.ui.status(state.text()) }
+}
+
+fn state_words(state: str) -> str { match state { "" => "All", "created" => "Waiting", "active" => "Running", _ => capital(state) } }
+
+impl stinger.page.Page for JobsPage {
+    fn name() -> str { "stinger.admin.jobs" }
+    fn title(s: Self) -> str { "Jobs" }
+    fn draw(s: Self) -> html.Html {
+        let reload = stinger.page.click(JobsPage.Msg.Reload)
+        let list = stinger.ui.loaded(s.jobs, "the jobs", loading: stinger.ui.skeleton_table(4, 6), retry: reload.clone()) { p => table_of(s, p) }
+        let content = html"""
+            <div class="stack" ${stinger.page.on_return(JobsPage.Msg.Reload)}>${stinger.ui.card(counts(s, reload), flush: true)}${filters_of(s)}
+            ${stinger.ui.card(list, title: "${state_words(s.filters.state)} jobs", text: total_of(s), actions: list_actions(s), flush: true)}${pages_of(s)}</div>
+            ${sure_dialog(s.sure, stinger.page.click(JobsPage.Msg.Yes), stinger.page.click(JobsPage.Msg.No))}
+            ${stinger.ui.confirm("purge", "Delete all ${std.text.lower(state_words(s.filters.state))} jobs?", "Delete jobs", stinger.page.click(JobsPage.Msg.Purge), text: "This is for every job in this state, also those that the other filters hide. Their logs go too.", danger: true)}
+            ${order_dialog(s)}
+            """
+        let actions = html"${refresh(reload, s.asked != s.answered)}${stinger.ui.button("Add a job", stinger.page.click(JobsPage.Msg.Order { open: true }), icon: .Plus)}"
+        frame("/admin/jobs", "Jobs", content, actions: actions)
+    }
+}
+
+priv fn counts(s: JobsPage, reload: html.Attr) -> html.Html {
+    stinger.ui.loaded(s.stats, "the counts", loading: stinger.ui.skeleton_card(2), retry: reload.clone()) { n =>
+        let all: Vec<(str, i64, stinger.ui.Tone)> = [
+            ("", n.created + n.active + n.completed + n.failed + n.cancelled, .Neutral), ("active", n.active, .Info), ("created", n.created, .Neutral),
+            ("failed", n.failed, .Danger), ("completed", n.completed, .Success), ("cancelled", n.cancelled, .Neutral),
+        ]
+        // Color marks a count worth a look. A zero stays quiet.
+        stinger.ui.stats([stinger.ui.stat_filter(state_words(state), count_of(count), s.filters.state == state, stinger.page.click(JobsPage.Msg.State { to: state.clone() }), tone: if count > 0 { tone } else { .Neutral }) for (state, count, tone) in all])
+    }
+}
+
+priv fn filters_of(s: JobsPage) -> html.Html {
+    let f = s.filters
+    let names: Vec<(str, str)> = [("", "Every job")]
+    for n in s.names { names.push((n.clone(), n.clone())) }
+    if f.name != "" && !s.names.contains(f.name) { names.push((f.name.clone(), f.name.clone())) }
+    let day = html.Attrs.new().set("type", "date")
+    html"""
+        <form class="filters" role="search" aria-label="Filter the jobs" method="get" action="/admin/jobs" ${stinger.page.submit(JobsPage.Msg.Find)}>
+        ${stinger.ui.field("Search", search_field("search", s.search, "Name or ID"), "", before: stinger.ui.icon(.Search), on: on_type({ text => JobsPage.Msg.Search { text: text.clone() } }))}
+        ${stinger.ui.select("Job", html.Attrs.new().set("name", "name"), names, f.name, "", on: on_type({ text => JobsPage.Msg.Name { to: text.clone() } }))}
+        ${stinger.ui.field("Created from", day.clone().set("name", "from").set("value", f.from), "", on: on_type({ text => JobsPage.Msg.From { to: text.clone() } }))}
+        ${stinger.ui.field("Created to", day.set("name", "to").set("value", f.to), "", on: on_type({ text => JobsPage.Msg.To { to: text.clone() } }))}
+        ${html.when(f.state != "") { html"<input type=\"hidden\" name=\"state\" value=\"${f.state}\">" }}
+        <div class="actions">${stinger.ui.submit("Search", look: .Outline)}${html.when(f.is_set()) { stinger.ui.button("Clear", stinger.page.click(JobsPage.Msg.Clear), look: .Quiet) }}</div></form>
+        """
+}
+
+priv fn total_of(s: JobsPage) -> str { match s.jobs { .Ready { value, .. } => "${jobs_words(value.total.to_u64())}, newest first. Times are in UTC.", _ => "" } }
+
+priv fn list_actions(s: JobsPage) -> html.Html {
+    let able = can_rerun(s).len()
+    html"""
+        ${html.when(!s.chosen.is_empty()) { html"<span class=\"meta\" role=\"status\">${s.chosen.len()} chosen${if able < s.chosen.len() { ", $able can run again" } else { "" }}</span>${stinger.ui.button("Run again", stinger.page.click(JobsPage.Msg.RerunChosen), look: .Outline, size: .Small, icon: .Copy, busy: s.doing.is("rerun"), disabled: able == 0)}" }}
+        ${html.when(s.filters.state != "") { stinger.ui.button("Delete all ${std.text.lower(state_words(s.filters.state))}", stinger.ui.opens("purge"), look: .Danger, size: .Small, icon: .Trash, busy: s.doing.is("purge")) }}
+        """
+}
+
+priv fn table_of(s: JobsPage, p: stinger.jobs.Page) -> html.Html {
+    if p.jobs.is_empty() {
+        return if s.filters.is_set() { stinger.ui.empty("No job fits", "Change the filters or clear them.", icon: .Filter, actions: stinger.ui.button("Clear the filters", stinger.page.click(JobsPage.Msg.Clear), look: .Outline)) }
+            else { stinger.ui.empty("No jobs yet", "A job shows up here when the app queues one.", icon: .Clock) }
+    }
+    let columns = [
+        stinger.ui.column("Job"), stinger.ui.column("State"), stinger.ui.column("Created"), stinger.ui.column("Started"), stinger.ui.column("Attempts", true),
+        stinger.ui.Column { label: "Actions", right: true, hide_label: true },
+    ]
+    html"""
+        <div class="choose-all">${stinger.ui.checkbox("Choose all ${p.jobs.len()} on this page", s.chosen.len() == p.jobs.len(), stinger.page.click(JobsPage.Msg.ChooseAll))}</div>
+        ${stinger.ui.table("Jobs", columns, [job_row(s, j) for j in p.jobs])}
+        """
+}
+
+priv fn job_row(s: JobsPage, j: stinger.jobs.Job) -> stinger.ui.Row {
+    let id = j.id
+    let called = "${j.name} ${short_id(id)}"
+    let chosen = s.chosen.contains(id)
+    let items: Vec<html.Html> = []
+    for a in j.state.actions() {
+        let (label, icon) = action_words(a)
+        items.push(stinger.ui.menu_item(label, stinger.page.click(JobsPage.Msg.Act { id: id.clone(), action: a }), icon: icon, danger: a is .Delete))
+    }
+    let name = html"""
+        <div class="job-name">${stinger.ui.checkbox("Choose $called", chosen, stinger.page.click(JobsPage.Msg.Choose { id: id.clone() }), hide_label: true)}
+        <div><a class="strong" href="/admin/jobs/$id">${j.name}</a><div class="meta">${stinger.ui.code(short_id(id))}</div></div></div>
+        """
+    stinger.ui.row(id, [
+        name, job_status(j.state), time_of(j.created_at), maybe_time(j.started_at), html"${j.attempts}",
+        stinger.ui.menu("job-$id", "Actions for $called", items, look: .Quiet, size: .Small, icon: .More, icon_only: true, busy: s.doing.is(id)),
+    ], chosen)
+}
+
+priv fn pages_of(s: JobsPage) -> html.Html {
+    let total = match s.jobs { .Ready { value, .. } => value.total.to_u64(), _ => 0 }
+    stinger.ui.pagination_here(s.filters.page ?? 1, (total + JOBS_PER_PAGE - 1) / JOBS_PER_PAGE, { n => stinger.page.click(JobsPage.Msg.Page { to: n }) })
+}
+
+/// The jobs of the program as the options of a select.
+fn kind_options(kinds: [stinger.jobs.Kind]) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [("", "Choose a job…")]
+    for k in kinds { all.push((k.name.clone(), k.name.clone())) }
+    all
+}
+
+priv fn order_dialog(s: JobsPage) -> html.Html {
+    let o = s.order
+    let form = html"""
+        <form class="stack" id="order-form" ${stinger.page.submit(JobsPage.Msg.OrderSend)}>${stinger.ui.problem(o.problem)}
+        ${stinger.ui.select("Job", html.Attrs.new().set("name", "order-name"), kind_options(s.kinds), o.name, stinger.ui.error_of(o.errors, "name"), on: on_type({ text => JobsPage.Msg.OrderName { to: text.clone() } }))}
+        ${json_editor(Editor { label: "Input", name: "order-input", text: o.input.clone(), error: input_error(o.errors) }, on_type({ text => JobsPage.Msg.OrderInput { text: text.clone() } }), stinger.page.click(JobsPage.Msg.OrderTidy))}
+        ${stinger.ui.field("Wait before it starts", html.Attrs.new().set("name", "order-delay").set("inputmode", "numeric").set("value", o.delay).set("placeholder", "0"), stinger.ui.error_of(o.errors, "delay_seconds"), after: html"seconds", on: on_type({ text => JobsPage.Msg.OrderDelay { text: text.clone() } }))}</form>
+        """
+    let close = stinger.page.click(JobsPage.Msg.Order { open: false })
+    stinger.ui.dialog("order", "Add a job", form, text: "It runs as if the app had queued it.", footer: form_buttons("order-form", "Add the job", close, s.doing.is("order")), wide: true, open: o.open, close: .Some(close), keep: true)
+}
+
+/// The buttons under a form in a dialog.
+fn form_buttons(form: str, label: str, close: html.Attr, busy: bool) -> html.Html {
+    html"${stinger.ui.button("Cancel", close, look: .Outline)}${stinger.ui.submit(label, busy: busy, more: html.Attrs.new().set("form", form))}"
+}
+
+/// What the server says about the JSON as a whole or about a field in it.
+fn input_error(errors: [stinger.http.FieldError]) -> str {
+    for e in errors {
+        if e.field == "input" || e.field == "value" { return e.message.clone() }
+        if e.field.starts_with("input.") { return "${e.field[6..e.field.len()]}: ${e.message}" }
+    }
+    ""
+}

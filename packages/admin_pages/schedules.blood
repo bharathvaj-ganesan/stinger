@@ -1,0 +1,137 @@
+/// The jobs that run by themselves, and when.
+namespace stinger.admin.pages
+
+@derive(std.Json)
+pub struct SchedulesPage {
+    schedules: stinger.ui.Loaded<Vec<stinger.jobs.Scheduled>>,
+    kinds: Vec<stinger.jobs.Kind> = [],
+    asking: bool = false,
+    form: ScheduleForm = .{},
+    /// The schedule that waits for a second click to go.
+    going: str = "",
+    doing: stinger.shell.Doing = stinger.shell.Doing.none(),
+}
+
+@derive(std.Json)
+struct ScheduleForm {
+    open: bool = false,
+    /// Changes the schedule of this job. Each job has one at most, so its name stays.
+    editing: bool = false,
+    name: str = "", cron: str = "", time_zone: str = "UTC", input: str = "{}",
+    errors: Vec<stinger.http.FieldError> = [], problem: str = "",
+}
+
+@derive(std.Json)
+pub enum SchedulesPage.Msg {
+    Reload, Loaded { reply: stinger.page.Reply<Vec<stinger.jobs.Scheduled>> },
+    New, Edit { name: str }, Close,
+    Name { to: str }, Cron { text: str }, Zone { text: str }, Input { text: str }, Tidy,
+    Save, Saved { reply: stinger.page.Reply<stinger.jobs.Scheduled> },
+    Delete { name: str }, Yes, No, Deleted { name: str, reply: stinger.page.Reply<stinger.page.Done> },
+}
+
+fn SchedulesPage.on(mut s: SchedulesPage, move msg: SchedulesPage.Msg, mut cmds: stinger.page.Commands<SchedulesPage.Msg>) {
+    match move msg {
+        .Reload => load_schedules(mut s, mut cmds),
+        .Loaded { reply } => { s.asking = false; s.schedules.take(reply.result()) },
+        .New => s.form = ScheduleForm { open: true },
+        .Edit { name } => {
+            let all: Vec<stinger.jobs.Scheduled> = match s.schedules { .Ready { value, .. } => value.clone(), _ => [] }
+            for x in all { if x.name == name { s.form = ScheduleForm { open: true, editing: true, name: x.name.clone(), cron: x.cron.clone(), time_zone: x.time_zone.clone(), input: std.json.encode_pretty(x.input) } } }
+        },
+        .Close => s.form.open = false,
+        .Name { to } => { s.form.name = to; s.form.errors = [] },
+        .Cron { text } => { s.form.cron = text; s.form.errors = [] },
+        .Zone { text } => { s.form.time_zone = text; s.form.errors = [] },
+        .Input { text } => { s.form.input = text; s.form.errors = [] },
+        .Tidy => s.form.input = tidied(s.form.input),
+        .Save => save_schedule(mut s, mut cmds),
+        .Saved { reply } => match s.doing.settle("save", reply) {
+            .Ok(x) => { s.form.open = false; cmds.say(.{ title: "${x.name} is scheduled" }); load_schedules(mut s, mut cmds) },
+            .Err(p) => { s.form.errors = p.errors.clone(); s.form.problem = if p.errors.is_empty() { stinger.ui.reason(p) } else { "" } },
+        },
+        .Delete { name } => s.going = name,
+        .No => s.going = "",
+        .Yes => {
+            let name = s.going.clone()
+            s.going = ""
+            if name != "" && s.doing.start(name) { cmds.call(JOBS.remove_schedule(name), { move reply => SchedulesPage.Msg.Deleted { name: name.clone(), reply } }) }
+        },
+        .Deleted { name, reply } => { let _ = s.doing.end(name, reply, mut cmds, done: "The schedule is deleted", failed: "The schedule was not deleted"); load_schedules(mut s, mut cmds) },
+    }
+}
+
+priv fn load_schedules(mut s: SchedulesPage, mut cmds: stinger.page.Commands<SchedulesPage.Msg>) {
+    if s.asking { return }
+    s.asking = true
+    s.schedules.ask()
+    cmds.call(JOBS.schedules(), { move reply => SchedulesPage.Msg.Loaded { reply } })
+}
+
+priv fn save_schedule(mut s: SchedulesPage, mut cmds: stinger.page.Commands<SchedulesPage.Msg>) {
+    let errors: Vec<stinger.http.FieldError> = []
+    if s.form.name == "" { errors.push(.{ field: "name", message: "choose a job" }) }
+    if s.form.cron.trim() == "" { errors.push(.{ field: "cron", message: "say when, such as 0 3 * * * for every day at 3:00" }) }
+    let input = input_of(s.form.input, mut errors)
+    s.form.errors = errors
+    s.form.problem = ""
+    if !s.form.errors.is_empty() || !s.doing.start("save") { return }
+    let zone = s.form.time_zone.trim()
+    let schedule = stinger.jobs.Scheduled.Input { cron: s.form.cron.trim(), time_zone: if zone == "" { "UTC" } else { zone }, input }
+    cmds.call(JOBS.set_schedule(s.form.name, schedule), { move reply => SchedulesPage.Msg.Saved { reply } })
+}
+
+impl stinger.page.Page for SchedulesPage {
+    fn name() -> str { "stinger.admin.schedules" }
+    fn title(s: Self) -> str { "Schedules" }
+    fn draw(s: Self) -> html.Html {
+        let reload = stinger.page.click(SchedulesPage.Msg.Reload)
+        let none = stinger.ui.empty("Nothing runs by itself", "Add a schedule here, or declare one with the job.", icon: .Calendar)
+        let list = stinger.ui.loaded_list(s.schedules, "the schedules", none, loading: stinger.ui.skeleton_table(4, 3), retry: reload.clone()) { all =>
+            stinger.ui.table("Schedules", [
+                stinger.ui.column("Job"), stinger.ui.column("When"), stinger.ui.column("Next"), stinger.ui.column("Last"), stinger.ui.Column { label: "Actions", right: true, hide_label: true },
+            ], [schedule_row(x, s.doing.is(x.name)) for x in all])
+        }
+        let sure = stinger.ui.confirm("unschedule", "Delete the schedule of ${s.going}?", "Delete schedule", stinger.page.click(SchedulesPage.Msg.Yes),
+            text: "Jobs that are queued already still run. A schedule that the code declares stays deleted until the declaration changes.", danger: true, open: s.going != "", close: .Some(stinger.page.click(SchedulesPage.Msg.No)))
+        let content = html"<div class=\"stack\" ${stinger.page.on_return(SchedulesPage.Msg.Reload)}>${stinger.ui.card(list, flush: true)}</div>${schedule_dialog(s)}$sure"
+        frame("/admin/schedules", "Schedules", content, text: "Jobs that the app queues by itself. Next and last are in UTC.",
+            actions: html"${refresh(reload, s.asking)}${stinger.ui.button("Add a schedule", stinger.page.click(SchedulesPage.Msg.New), icon: .Plus)}")
+    }
+}
+
+priv fn schedule_row(x: stinger.jobs.Scheduled, busy: bool) -> stinger.ui.Row {
+    let name = x.name
+    stinger.ui.row(name, [
+        html"<div><span class=\"strong\">$name</span>${html.when(x.declared) { html"<div class=\"meta\">Declared in the code</div>" }}</div>",
+        html"<div>${stinger.ui.code(x.cron)}<div class=\"meta\">${x.time_zone}</div></div>", maybe_time(x.next_at), maybe_time(x.last_at),
+        edit_and_delete("the schedule of $name", stinger.page.click(SchedulesPage.Msg.Edit { name: name.clone() }), stinger.page.click(SchedulesPage.Msg.Delete { name: name.clone() }), busy),
+    ])
+}
+
+/// Two small buttons at the end of a row.
+fn edit_and_delete(what: str, edit: html.Attr, delete: html.Attr, busy: bool) -> html.Html {
+    html"""
+        <div class="actions end">${stinger.ui.button("Edit $what", edit, look: .Quiet, size: .Small, icon: .Edit, icon_only: true, busy: busy)}
+        ${stinger.ui.button("Delete $what", delete, look: .Quiet, size: .Small, icon: .Trash, icon_only: true, busy: busy)}</div>
+        """
+}
+
+/// The attributes of a field for a name or an expression.
+fn exact(name: str, value: str, hint: str) -> html.Attrs {
+    html.Attrs.new().set("name", name).set("value", value).set("placeholder", hint).set("autocomplete", "off").set("autocapitalize", "off").set("spellcheck", "false")
+}
+
+priv fn schedule_dialog(s: SchedulesPage) -> html.Html {
+    let f = s.form
+    let job = if f.editing { stinger.ui.facts([("Job", html"${f.name}")]) }
+        else { stinger.ui.select("Job", html.Attrs.new().set("name", "schedule-name"), kind_options(s.kinds), f.name, stinger.ui.error_of(f.errors, "name"), about: "A job has one schedule at most. This replaces the one it has.", on: on_type({ text => SchedulesPage.Msg.Name { to: text.clone() } })) }
+    let form = html"""
+        <form class="stack" id="schedule-form" ${stinger.page.submit(SchedulesPage.Msg.Save)}>${stinger.ui.problem(f.problem)}$job
+        ${stinger.ui.field("When", exact("schedule-cron", f.cron, "0 3 * * *"), stinger.ui.error_of(f.errors, "cron"), about: "Minute, hour, day, month and weekday, or @hourly, @daily and the like.", on: on_type({ text => SchedulesPage.Msg.Cron { text: text.clone() } }))}
+        ${stinger.ui.field("Time zone", exact("schedule-zone", f.time_zone, "UTC"), stinger.ui.error_of(f.errors, "time_zone"), about: "Such as Asia/Kolkata.", on: on_type({ text => SchedulesPage.Msg.Zone { text: text.clone() } }))}
+        ${json_editor(Editor { label: "Input", name: "schedule-input", text: f.input.clone(), error: input_error(f.errors) }, on_type({ text => SchedulesPage.Msg.Input { text: text.clone() } }), stinger.page.click(SchedulesPage.Msg.Tidy))}</form>
+        """
+    let close = stinger.page.click(SchedulesPage.Msg.Close)
+    stinger.ui.dialog("schedule", if f.editing { "Edit the schedule" } else { "Add a schedule" }, form, footer: form_buttons("schedule-form", "Save", close, s.doing.is("save")), wide: true, open: f.open, close: .Some(close), keep: true)
+}

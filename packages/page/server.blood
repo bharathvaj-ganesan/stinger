@@ -1,7 +1,7 @@
 /// Pages on the server: the first drawing, and the files the browser needs to go on.
 namespace stinger.page
 
-/// A file for the browser: `app.js`, `app.css`, `app.wasm` or `shell.wasm`, already compressed.
+/// A file for the browser: `app.js`, `app.css`, `app.wasm`, `shell.wasm` or `admin.wasm`, already compressed.
 pub struct Asset { pub name: str, pub hash: str, pub brotli: Vec<u8>, pub gzip: Vec<u8> }
 
 /// Where the browser gets its files.
@@ -46,7 +46,7 @@ pub layer Assets.None: Assets {
     fn build_news() -> str { "" }
 }
 
-pub const ASSET_NAMES: [str; 4] = ["app.css", "app.js", "app.wasm", "shell.wasm"]
+pub const ASSET_NAMES: [str; 5] = ["app.css", "app.js", "app.wasm", "shell.wasm", "admin.wasm"]
 
 priv fn hash_of(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes))[0..16].clone() }
 

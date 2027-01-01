@@ -51,7 +51,8 @@ knows nothing of the shell. It needs its line in `app/browser.blood`, like every
 if t.is<TodosPage>() { return t.run<TodosPage, TodosPage.Msg>(TodosPage.on) }
 ```
 
-A package that brings pages (`/admin`, files) declares them in a service of its own, and the app joins the lists.
+A package that brings pages (`/admin`, files) declares them in a service of its own, and the app joins the lists. Its handlers get
+the app's `shell()` as a parameter of their layer and answer with `stinger.shell.open_with(config, at, person, state, program)`.
 
 ## The app
 

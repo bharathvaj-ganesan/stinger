@@ -64,7 +64,12 @@ pub fn open<A: App, S: stinger.page.Page + std.Json>(at: str, person: Person, st
 
 /// The same for a page in another program than the app's own.
 priv fn open_from<A: App, S: stinger.page.Page + std.Json>(at: str, person: Person, state: S, program: str) -> http.Response needs { stinger.page.Assets } {
-    let c = A.shell()
+    open_with<S>(A.shell(), at, person, state, program)
+}
+
+/// The same for a package that brings pages. It gets the app's `shell()` from the app, and has a
+/// program of its own, which the browser loads only for its pages.
+pub fn open_with<S: stinger.page.Page + std.Json>(c: Config, at: str, person: Person, state: S, program: str) -> http.Response needs { stinger.page.Assets } {
     let after = " · ${c.brand}"
     let main = stinger.page.part(state, program).set("data-after", after)
     stinger.page.document(200, "${stinger.page.Page.title<S>(state)}$after", frame(at, person, c, main, stinger.page.Page.draw<S>(state)))

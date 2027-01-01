@@ -1,0 +1,80 @@
+/// What runs, since when, and on which database.
+namespace stinger.admin.pages
+
+@derive(std.Json)
+pub struct SystemPage { system: stinger.ui.Loaded<stinger.admin.SystemInfo>, asking: bool = false }
+
+@derive(std.Json)
+pub enum SystemPage.Msg { Reload, Loaded { reply: stinger.page.Reply<stinger.admin.SystemInfo> } }
+
+fn SystemPage.on(mut s: SystemPage, move msg: SystemPage.Msg, mut cmds: stinger.page.Commands<SystemPage.Msg>) {
+    match move msg {
+        .Reload => {
+            if s.asking { return }
+            s.asking = true
+            s.system.ask()
+            cmds.call(ADMIN.system(), { move reply => SystemPage.Msg.Loaded { reply } })
+        },
+        .Loaded { reply } => { s.asking = false; s.system.take(reply.result()) },
+    }
+}
+
+impl stinger.page.Page for SystemPage {
+    fn name() -> str { "stinger.admin.system" }
+    fn title(s: Self) -> str { "System" }
+    fn draw(s: Self) -> html.Html {
+        let reload = stinger.page.click(SystemPage.Msg.Reload)
+        let content = stinger.ui.loaded(s.system, "the system", loading: stinger.ui.skeleton_card(5), retry: reload.clone()) { x => system_cards(x) }
+        frame("/admin/system", "System", html"<div class=\"stack\">$content</div>", text: "Times are in UTC.", actions: refresh(reload, s.asking))
+    }
+}
+
+priv fn system_cards(x: stinger.admin.SystemInfo) -> html.Html {
+    let program: Vec<(str, html.Html)> = [
+        ("App", html"${x.name}"), ("Version", html"${or_dash(x.version)}"), ("Build", stinger.ui.code(or_dash(x.build))),
+        ("Started", time_ms(x.started_at)), ("Up for", html"${duration(x.uptime_s)}"),
+    ]
+    if x.memory is .Some(now) { program.push(("Memory", html"${size(now)}")) }
+    if x.memory_peak is .Some(most) { program.push(("Most memory", html"${size(most)}")) }
+    let db = x.database
+    let database: Vec<(str, html.Html)> = [("Kind", html"${match db.kind { "sqlite" => "SQLite", "postgres" => "PostgreSQL", other => other.clone() }}"), ("Version", html"${or_dash(db.version)}")]
+    if db.size is .Some(n) { database.push(("Size", html"${size(n.to_u64())}")) }
+    html"""
+        ${stinger.ui.card(stinger.ui.facts(program), title: "Program")}
+        ${stinger.ui.card(stinger.ui.facts(database), title: "Database")}
+        ${stinger.ui.card(migrations_of(db.migrations), title: "Migrations", flush: true)}
+        ${stinger.ui.card(checks_list(x.checks), title: "Health", flush: true)}
+        """
+}
+
+priv fn migrations_of(status: Option<stinger.db.Status>) -> html.Html {
+    let .Some(m) = status else { return stinger.ui.failed("Not known", "The database did not answer.", html.Html.empty()) }
+    let rows: Vec<html.Html> = []
+    for a in m.applied {
+        let name = "${a.version} ${a.name}"
+        rows.push(migration(name, if m.edited.contains(name) { stinger.ui.status_as("Edited since", .Danger) } else { stinger.ui.status_as("Applied", .Success) }))
+    }
+    for p in m.pending { rows.push(migration(p, if m.misplaced.contains(p) { stinger.ui.status_as("Out of order", .Danger) } else { stinger.ui.status_as("Pending", .Warning) })) }
+    if rows.is_empty() { stinger.ui.empty("No migrations", "") } else { stinger.ui.list("Migrations", rows) }
+}
+
+priv fn migration(name: str, state: html.Html) -> html.Html { stinger.ui.list_row(name, stinger.ui.item(name, end: state.clone())) }
+
+priv fn or_dash(text: str) -> str { if text == "" { "—" } else { text.clone() } }
+
+/// 93784 seconds are "1 d 2 h".
+fn duration(seconds: u64) -> str {
+    if seconds < 60 { return "$seconds s" }
+    if seconds < 3600 { return "${seconds / 60} min" }
+    if seconds < 86_400 { return "${seconds / 3600} h ${seconds % 3600 / 60} min" }
+    "${seconds / 86_400} d ${seconds % 86_400 / 3600} h"
+}
+
+/// 1536 bytes are "1.5 KB".
+fn size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let value = bytes
+    let unit = "KB"
+    for next in ["MB", "GB", "TB"] { if value >= 1024 * 1024 { value /= 1024; unit = next.clone() } }
+    "${value / 1024}.${value % 1024 * 10 / 1024} $unit"
+}
