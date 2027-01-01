@@ -33,15 +33,13 @@ pub layer Auth.Tokens(callers: Vec<(std.Redacted<str>, Caller)>): Auth {
 }
 
 /// The request being answered.
-priv struct Context { request_id: str, caller: Option<Caller>, cause: str = "", cookies: str = "" }
+priv struct Context { request_id: str, caller: Option<Caller>, cause: str = "" }
 
 /// What a handler may ask about the request it answers. A task it forks has no request of its own:
 /// read these first and pass them on.
 pub service Current {
     fn request_id() -> str
     fn caller() -> Option<Caller>
-    /// A cookie of the request, such as the theme that the person chose. Who is calling is for [[caller]].
-    fn cookie(name: str) -> Option<str>
     /// Puts the cause of a failure on the log line of this request. The client never sees it.
     fn explain(cause: str)
 
@@ -58,9 +56,6 @@ pub layer Current.Live: Current {
     }
     fn caller() -> Option<Caller> {
         active.with { mut m => match m.get_view(std.tasks.job_id()) { .Some(c) => c.caller.clone(), .None => .None } }
-    }
-    fn cookie(name: str) -> Option<str> {
-        active.with { mut m => match m.get_view(std.tasks.job_id()) { .Some(c) => http.Cookie.get(c.cookies, name), .None => .None } }
     }
     fn explain(cause: str) {
         active.with { mut m =>

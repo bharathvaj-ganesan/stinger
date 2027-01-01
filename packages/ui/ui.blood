@@ -26,7 +26,7 @@ pub fn focus(brand: str, title: str, lead: str, content: html.Html) -> html.Html
 }
 
 /// Draws errors as pages. Somebody who is not signed in goes to `sign_in` and comes back after.
-pub layer ErrorPages(brand: str, sign_in: str): stinger.http.ErrorPages needs { stinger.page.Assets, stinger.http.Current } {
+pub layer ErrorPages(brand: str, sign_in: str): stinger.http.ErrorPages needs { stinger.page.Assets } {
     fn page(req: http.Request, p: stinger.http.Problem) -> Option<http.Response> {
         if p.status == 401 {
             let target = std.bytes.to_str(req.path()) ?? "/"

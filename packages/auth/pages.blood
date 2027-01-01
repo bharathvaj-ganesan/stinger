@@ -84,7 +84,7 @@ priv fn only_from_here(req: http.Request) fails { http.Answered } {
     if !stinger.http.same_origin(req) { fail stinger.http.problem(403, "cross_site_request", "This request came from another site.") }
 }
 
-priv fn login_form(status: u16, brand: str, passkeys: str, input: SignIn, errors: Vec<stinger.http.FieldError>, problem: str) -> http.Response needs { stinger.page.Assets, stinger.http.Current } {
+priv fn login_form(status: u16, brand: str, passkeys: str, input: SignIn, errors: Vec<stinger.http.FieldError>, problem: str) -> http.Response needs { stinger.page.Assets } {
     let fields = SignIn.fields()
     let content = html"""
         <form class="stack" method="post" action="/login">
@@ -109,7 +109,7 @@ priv fn with_passkey(script: str, next: str) -> html.Html {
         """
 }
 
-priv fn setup_form(status: u16, brand: str, input: Setup, errors: Vec<stinger.http.FieldError>) -> http.Response needs { stinger.page.Assets, stinger.http.Current } {
+priv fn setup_form(status: u16, brand: str, input: Setup, errors: Vec<stinger.http.FieldError>) -> http.Response needs { stinger.page.Assets } {
     let fields = Setup.fields()
     let content = html"""
         <form class="stack" method="post" action="/setup">

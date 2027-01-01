@@ -15,7 +15,7 @@ service Site {
     fn files(mut r: http.At<stinger.page.Files.Http.Routes>) -> http.Response
 }
 
-layer Site.Live: Site needs { stinger.page.Files, stinger.page.Assets, stinger.http.Current } {
+layer Site.Live: Site needs { stinger.page.Files, stinger.page.Assets } {
     fn home(_cookies: Option<str>) -> http.Response { stinger.page.open(Gallery {}) }
     fn sent(req: view http.Request) -> http.Response {
         let text = std.bytes.to_str(req.body_bytes()) ?? ""

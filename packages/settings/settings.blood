@@ -64,7 +64,7 @@ pub layer Settings.Live: Settings
     }
 }
 
-priv fn nothing_to_answer(page: ConnectPage, problem: str, text: str) -> http.Response needs { stinger.page.Assets, stinger.http.Current } {
+priv fn nothing_to_answer(page: ConnectPage, problem: str, text: str) -> http.Response needs { stinger.page.Assets } {
     stinger.page.open(ConnectPage { problem: problem.clone(), text: text.clone(), ..page.clone() }, PROGRAM)
 }
 

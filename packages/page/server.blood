@@ -92,7 +92,7 @@ priv const MOST_BYTES: u64 = 67_108_864
 const POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 
 /// Answers with a page that goes on in the browser. It is complete HTML before any script runs.
-pub fn open<S: Page + std.Json>(state: S, program: str = "app.wasm") -> http.Response needs { Assets, stinger.http.Current } {
+pub fn open<S: Page + std.Json>(state: S, program: str = "app.wasm") -> http.Response needs { Assets } {
     document(200, Page.title<S>(state), html"<div ${part(state, program)}>${Page.draw<S>(state)}</div>")
 }
 
@@ -112,16 +112,15 @@ pub fn part<S: Page + std.Json>(state: S, program: str = "app.wasm") -> html.Att
 pub fn part_on_use<S: Page + std.Json>(state: S, program: str = "app.wasm") -> html.Attrs needs { Assets } { part(state, program).flag("data-later") }
 
 /// Answers with a page that is only HTML, such as a form that the browser sends itself.
-pub fn plain(status: u16, title: str, body: html.Html) -> http.Response needs { Assets, stinger.http.Current } { document(status, title, body) }
+pub fn plain(status: u16, title: str, body: html.Html) -> http.Response needs { Assets } { document(status, title, body) }
 
-/// Puts `body` into a complete document with the styles and the script of the app, in the theme that
-/// the person chose.
-pub fn document(status: u16, title: str, body: html.Html) -> http.Response needs { Assets, stinger.http.Current } {
+/// Puts `body` into a complete document with the styles and the script of the app. `stinger.http` puts the
+/// theme that the person chose on `<html>`.
+pub fn document(status: u16, title: str, body: html.Html) -> http.Response needs { Assets } {
     let dev = Assets.build_news() != ""
-    let theme = stinger.http.Current.cookie("theme") ?? ""
     let text = html"""
         <!DOCTYPE html>
-        <html lang="en" ${html.attr_if("data-theme", theme, theme == "light" || theme == "dark")}>
+        <html lang="en">
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">

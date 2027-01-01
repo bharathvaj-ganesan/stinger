@@ -61,7 +61,7 @@ pub layer Stack(rules: Vec<Rule>, options: Options): http.App, Guarded
         if !is_request_id(id) { id = new_request_id() }
         let has_cors = !options.cors.allow_origins.is_empty()
 
-        let outer = Current.swap(.Some(Context { request_id: id.clone(), caller: .None, cookies: req.header("Cookie") ?? "" }))
+        let outer = Current.swap(.Some(Context { request_id: id.clone(), caller: .None }))
         let limit = body_limit(router, req.route_id, options)
         let preflight: Option<http.Response> = if has_cors { req.cors_preflight(options.cors) } else { .None }
         let res = if preflight is .Some(answer) { answer }
@@ -70,14 +70,14 @@ pub layer Stack(rules: Vec<Rule>, options: Options): http.App, Guarded
             else if req.match_status != 200 { http.App.handle(mut req) }
             else if refusal(access[req.route_id.to_u64()], req, id) is .Some(answer) { answer }
             else { http.App.handle(mut req) }
+        let context = Current.swap(outer) ?? Context { request_id: "", caller: .None }
+        let caller = match context.caller { .Some(c) => c.id.clone(), .None => "" }
+
         if res.status >= 400 && !res.content_type.starts_with("text/html") {
             let p = problem_of(res, id)
             let page = if (req.header("Accept") ?? "").contains("text/html") { ErrorPages.page(req, p) } else { Option<http.Response>.None }
             res = match move page { .Some(html) => html, .None => http.Response { headers: res.headers, ..http.Response.problem_json(p.status, p) } }
         }
-        let context = Current.swap(outer) ?? Context { request_id: "", caller: .None }
-        let caller = match context.caller { .Some(c) => c.id.clone(), .None => "" }
-
         if has_cors { req.apply_cors(mut res, options.cors) }
         for (name, value) in options.headers {
             if res.header(name) is .None { res = res.with_added_header(name, value) }
@@ -104,7 +104,7 @@ priv fn refusal(access: Access, req: http.Request, id: str) -> Option<http.Respo
     let (caller, failed): (Option<Caller>, bool) = match try Auth.identify(req) { .Ok(c) => (c, false), .Err(_) => (.None, true) }
     let admin = caller is .Some(c) && c.admin
     let known = caller.is_some()
-    let _ = Current.swap(.Some(Context { request_id: id.clone(), caller, cookies: req.header("Cookie") ?? "" }))
+    let _ = Current.swap(.Some(Context { request_id: id.clone(), caller }))
     if access is .Public { return .None }
     if failed { return .Some(problem(503, "auth_unavailable", "Who is calling could not be checked. Try again.").answer) }
     if !known { return .Some(problem(401, "unauthenticated", "This needs a signed-in caller.").answer.with_header("WWW-Authenticate", "Bearer")) }
