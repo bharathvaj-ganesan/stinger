@@ -57,7 +57,7 @@ test "slow client documents hold up nobody else" {
     let lines = log.Ring.Buffer.new(200)
     defer lines.close()
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } { provide {
-        std.Log.Null, log.Ring(lines), std.sys.Signals.Test, stinger.http.Current.Live, stinger.http.Streams.None, stinger.db.TestDb(schema()), People.Two,
+        std.Log.Null, log.Ring(lines), std.sys.Signals.Test, stinger.http.Current.Live, stinger.http.ErrorPages.None, stinger.http.Streams.None, stinger.db.TestDb(schema()), People.Two,
         Documents.Held, Limits.None, AllTools,
     } { provide {
         Auth(settings()), Protocol.Live(settings()), Connections.Live(settings()), App.Live, App.Http.App,
