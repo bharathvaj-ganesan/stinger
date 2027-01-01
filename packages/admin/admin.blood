@@ -1,0 +1,222 @@
+/// The routes of the internal area, for administrators only.
+namespace stinger.admin
+
+/// Errors that have the same route, kind and message, apart from numbers, IDs and quoted names. Times
+/// are milliseconds since 1970.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct ErrorGroup {
+    pub id: str,
+    /// Such as `GET /notes/{id}`, or empty for an error outside a request.
+    pub route: str,
+    /// The part of the program that logged it, and the status of the answer.
+    pub kind: str,
+    /// As it was the last time.
+    pub message: str,
+    /// `open` or `resolved`. A resolved error that happens again is open again.
+    pub state: str,
+    pub times: i64,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub last_request_id: str,
+    /// 0 and empty if nobody ever resolved it.
+    pub resolved_at: i64,
+    pub resolved_by: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorGroup.List {
+    pub errors: Vec<ErrorGroup>,
+    /// Pass it as `after` to get the next ones. Empty when there are no more.
+    @std.Json(omit_empty) pub next: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Occurrence {
+    pub id: str,
+    pub at: i64,
+    pub message: str,
+    pub request_id: str,
+    pub fields: Vec<stinger.log.Pair>,
+    /// What the request did before.
+    pub steps: Vec<stinger.log.Step>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorGroup.Detail { pub error: ErrorGroup, pub occurrences: Vec<Occurrence> }
+
+@derive(std.Json, Eq, Show)
+pub struct LogLine {
+    pub id: str,
+    pub at: i64,
+    /// `warn` or `error`.
+    pub level: str,
+    pub target: str,
+    pub message: str,
+    pub request_id: str,
+    pub fields: Vec<stinger.log.Pair>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LogLine.List { pub lines: Vec<LogLine>, @std.Json(omit_empty) pub next: str = "" }
+
+/// Mount it where pages of the area can call it, such as `/admin/api`.
+@derive(http.Api, stinger.http.Declared)
+pub service Admin {
+    @http.get(path: "/overview") @stinger.http.admin
+    fn overview() -> Overview
+
+    @http.get(path: "/system") @stinger.http.admin
+    fn system() -> SystemInfo
+
+    /// The errors that happened last, 50 at a time. `state` is `open`, `resolved` or `all`, and `q` is
+    /// a text in the message or the route.
+    @http.get(path: "/errors") @stinger.http.admin
+    @http.query_params(state, q, after)
+    fn errors(state: Option<str>, q: Option<str>, after: Option<str>) -> ErrorGroup.List fails { http.Answered }
+
+    @http.get(path: "/errors/{id}") @stinger.http.admin
+    fn error(id: str) -> ErrorGroup.Detail fails { http.Answered }
+
+    @http.post(path: "/errors/{id}/resolve") @stinger.http.admin
+    fn resolve(id: str) -> ErrorGroup fails { http.Answered }
+
+    @http.post(path: "/errors/{id}/reopen") @stinger.http.admin
+    fn reopen(id: str) -> ErrorGroup fails { http.Answered }
+
+    /// Forgets the error and its occurrences. If it happens again, it is a new one.
+    @http.delete(path: "/errors/{id}", status: 204) @stinger.http.admin
+    fn delete_error(id: str) fails { http.Answered }
+
+    /// The newest warnings and errors, 50 at a time. `q` is a text in the message or a field.
+    @http.get(path: "/logs") @stinger.http.admin
+    @http.query_params(level, q, request_id, after)
+    fn logs(level: Option<str>, q: Option<str>, request_id: Option<str>, after: Option<str>) -> LogLine.List fails { http.Answered }
+}
+
+priv const PAGE: u64 = 50
+
+@derive(sql.Row)
+priv struct OccurrenceRow { id: str, at: i64, message: str, request_id: str, fields: str, steps: str }
+
+@derive(sql.Row)
+priv struct LogRow { id: str, at: i64, level: str, target: str, message: str, request_id: str, fields: str }
+
+pub layer Admin.Live(about: About): Admin
+    needs { sql.Db, Inbox, Extras, stinger.http.Current, std.Log, std.sys.Clock, std.sys.Fs } {
+    let started: Started = started_now()
+
+    fn overview() -> Overview { overview_now() }
+    fn system() -> SystemInfo { system_now(about, started) }
+
+    fn errors(state: Option<str>, q: Option<str>, after: Option<str>) -> ErrorGroup.List fails { http.Answered } {
+        let wanted = state.clone() ?? "open"
+        let conditions: Vec<sql.Query> = []
+        if wanted == "open" || wanted == "resolved" { conditions.push(sql"state = $wanted") }
+        else if wanted != "all" { fail stinger.http.invalid([.{ field: "state", message: "must be open, resolved or all" }]) }
+        if q is .Some(text) {
+            let pattern = contains_pattern(text)?
+            conditions.push(sql"(lower(message) LIKE lower($pattern) ESCAPE '!' OR lower(route) LIKE lower($pattern) ESCAPE '!')")
+        }
+        if after is .Some(mark) {
+            let (at, id) = read_mark(mark)?
+            conditions.push(sql"(last_seen < $at OR last_seen = $at AND id < $id)")
+        }
+        let rows = stinger.http.db(try sql"SELECT ${error_columns()} FROM admin_errors ${sql.where_all(conditions)} ORDER BY last_seen DESC, id DESC LIMIT $PAGE".query_as<ErrorGroup>())?
+        let next = if rows.len() == PAGE { let l = rows[rows.len() - 1]; "${l.last_seen}-${l.id}" } else { "" }
+        ErrorGroup.List { errors: rows, next }
+    }
+
+    fn error(id: str) -> ErrorGroup.Detail fails { http.Answered } {
+        let error = stinger.http.db(try sql"SELECT ${error_columns()} FROM admin_errors WHERE id = ${plain(id)?}".query_one<ErrorGroup>())?
+        let rows = stinger.http.db(try sql"SELECT id, at, message, request_id, fields, steps FROM admin_occurrences WHERE error_id = $id ORDER BY id DESC LIMIT 100".query_as<OccurrenceRow>())?
+        let occurrences: Vec<Occurrence> = []
+        for r in rows {
+            occurrences.push(Occurrence {
+                id: r.id.clone(), at: r.at, message: r.message.clone(), request_id: r.request_id.clone(),
+                fields: std.json.decode<Vec<stinger.log.Pair>>(r.fields) ?? [], steps: std.json.decode<Vec<stinger.log.Step>>(r.steps) ?? [],
+            })
+        }
+        ErrorGroup.Detail { error, occurrences }
+    }
+
+    fn resolve(id: str) -> ErrorGroup fails { http.Answered } {
+        let by = match stinger.http.Current.caller() { .Some(c) => c.id, .None => "" }
+        change(id, sql"state = 'resolved', resolved_at = ${now_ms()}, resolved_by = $by", "error resolved")?
+    }
+
+    fn reopen(id: str) -> ErrorGroup fails { http.Answered } { change(id, sql"state = 'open'", "error reopened")? }
+
+    fn delete_error(id: str) fails { http.Answered } {
+        let gone = stinger.http.db(try delete_group(plain(id)?))?
+        if gone == 0 { fail stinger.http.problem(404, "not_found", "") }
+        log_change("error deleted", id)
+    }
+
+    fn logs(level: Option<str>, q: Option<str>, request_id: Option<str>, after: Option<str>) -> LogLine.List fails { http.Answered } {
+        let conditions: Vec<sql.Query> = []
+        if level is .Some(l) {
+            if l != "warn" && l != "error" { fail stinger.http.invalid([.{ field: "level", message: "must be warn or error" }]) }
+            conditions.push(sql"level = $l")
+        }
+        if q is .Some(text) {
+            let pattern = contains_pattern(text)?
+            conditions.push(sql"(lower(message) LIKE lower($pattern) ESCAPE '!' OR lower(fields) LIKE lower($pattern) ESCAPE '!')")
+        }
+        if request_id is .Some(r) { conditions.push(sql"request_id = ${plain(r)?}") }
+        if after is .Some(mark) { conditions.push(sql"id < ${plain(mark)?}") }
+        let rows = stinger.http.db(try sql"SELECT id, at, level, target, message, request_id, fields FROM admin_logs ${sql.where_all(conditions)} ORDER BY id DESC LIMIT $PAGE".query_as<LogRow>())?
+        let out = LogLine.List { lines: [], next: if rows.len() == PAGE { rows[rows.len() - 1].id.clone() } else { "" } }
+        for r in rows {
+            out.lines.push(LogLine {
+                id: r.id.clone(), at: r.at, level: r.level.clone(), target: r.target.clone(), message: r.message.clone(), request_id: r.request_id.clone(),
+                fields: std.json.decode<Vec<stinger.log.Pair>>(r.fields) ?? [],
+            })
+        }
+        out
+    }
+}
+
+priv fn error_columns() -> sql.Query {
+    sql.frag("id, route, kind, message, state, times, first_seen, last_seen, last_request_id, resolved_at, resolved_by")
+}
+
+priv fn change(id: str, what: sql.Query, done: str) -> ErrorGroup needs { sql.Db, stinger.http.Current, std.Log } fails { http.Answered } {
+    let now = stinger.http.db(try sql"UPDATE admin_errors SET $what WHERE id = ${plain(id)?} RETURNING ${error_columns()}".returning_one<ErrorGroup>())?
+    log_change(done, id)
+    now
+}
+
+priv fn log_change(what: str, id: str) needs { stinger.http.Current, std.Log } {
+    let by = match stinger.http.Current.caller() { .Some(c) => c.id, .None => "" }
+    std.Log.log(.Info, TARGET, what, [.Str("id", id), .Str("caller", by)])
+}
+
+priv fn delete_group(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let gone = tx.exec(sql"DELETE FROM admin_errors WHERE id = $id")?
+        let _ = tx.exec(sql"DELETE FROM admin_occurrences WHERE error_id = $id")?
+        gone
+    })?
+}
+
+/// A `LIKE` pattern for any text with `text` in it. `!` takes the meaning from `%` and `_`.
+priv fn contains_pattern(text: str) -> str fails { http.Answered } {
+    if text.len() > 200 || text.contains("\0") { fail stinger.http.invalid([.{ field: "q", message: "must be at most 200 bytes of text" }]) }
+    "%${text.replace("!", "!!").replace("%", "!%").replace("_", "!_")}%"
+}
+
+/// PostgreSQL refuses a NUL with an error that would look like a fault of ours.
+priv fn plain(text: str) -> str fails { http.Answered } {
+    if text.contains("\0") { fail stinger.http.problem(404, "not_found", "") }
+    text.clone()
+}
+
+/// What `next` of a list of errors holds.
+priv fn read_mark(mark: str) -> (i64, str) fails { http.Answered } {
+    let parts = mark.split("-")
+    if parts.len() == 2 {
+        let at: Option<u64> = try std.num.parse_u64(parts[0])
+        if at is .Some(n) { if n <= std.i64.MAX.to_u64() { return (n.to_i64(), plain(parts[1])?) } }
+    }
+    fail stinger.http.invalid([.{ field: "after", message: "must be what `next` of another page was" }])
+}

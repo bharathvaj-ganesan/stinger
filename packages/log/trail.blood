@@ -108,7 +108,8 @@ pub layer WithSteps: std.Log needs { std.Log, Trail } {
     ..
 }
 
-priv const STEPS: str = "steps"
+/// The name of that field.
+pub const STEPS: str = "steps"
 
 /// An error as the log got it, to keep. Take the records from Blood's `log.Ring` with the lowest
 /// level `.Error`, left of [[WithSteps]] and [[Redact]] in `provide`, which holds a fixed number of
@@ -129,14 +130,18 @@ pub struct ErrorRecord {
 
 /// `None` for a record that is not an error.
 pub fn ErrorRecord.from(r: std.log.Record) -> Option<ErrorRecord> {
-    if !(r.kind is .Event) || !(r.level is .Error) { return .None }
+    if r.kind is .Event && r.level is .Error { .Some(ErrorRecord.read(r)) } else { .None }
+}
+
+/// A record of any level in the same form, so that code can keep warnings beside errors.
+pub fn ErrorRecord.read(r: std.log.Record) -> ErrorRecord {
     let out = ErrorRecord { at: r.ts_ns / 1_000_000, target: r.target.clone(), message: r.msg.clone(), fields: [], steps: [] }
     for f in r.fields {
         let text = show_value(f.value)
         if f.key == STEPS { out.steps = std.json.decode<Vec<Step>>(text) ?? [] }
         else { out.fields.push(Pair { name: f.key.clone(), value: text }) }
     }
-    .Some(out)
+    out
 }
 
 pub fn ErrorRecord.field(e: ErrorRecord, name: str) -> Option<str> {
