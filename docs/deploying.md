@@ -7,14 +7,14 @@ The program speaks plain HTTP on `127.0.0.1:8080`. A proxy in front of it does H
 
 ## On a Linux server
 
-Copy `bin/server` to `/srv/shop/server`, and make a user that runs it:
+Make a user that runs it, and a folder. Then copy `bin/server` to `/srv/shop/server`:
 
 ```sh
 sudo useradd --system --home /srv/shop shop
-sudo chown -R shop /srv/shop
+sudo mkdir -p /srv/shop
 ```
 
-Write `/srv/shop/.env`, readable only by that user:
+Write `/srv/shop/.env`:
 
 ```sh
 DATABASE_URL=/srv/shop/app.db
@@ -23,10 +23,11 @@ FILES_DIR=/srv/shop/files
 LINGER_MS=5000
 ```
 
-Make the tables. The program does not do that by itself:
+Give all of it to that user, so that nobody else can read the settings, and make the tables. The program does not do that by itself:
 
 ```sh
-cd /srv/shop && sudo -u shop ./server db migrate
+sudo chown -R shop /srv/shop && sudo chmod 700 /srv/shop && sudo chmod 600 /srv/shop/.env
+sudo -u shop sh -c 'cd /srv/shop && ./server db migrate'
 ```
 
 Let systemd run it, in `/etc/systemd/system/shop.service`:
@@ -98,7 +99,7 @@ client, and share its limits. Close the app's port to everyone but the proxy.
 
 ## Backups
 
-Back up the database, the files folder and `.env`.
+Back up the database, the files folder and `.env`. Run these as root, and make the folder `/backup` first.
 
 SQLite can be copied while the app runs, but only with its own tool. Copying the file with `cp` can give you a broken copy:
 
@@ -110,7 +111,7 @@ rsync -a /srv/shop/files/ /backup/files/
 For PostgreSQL:
 
 ```sh
-pg_dump --format=custom --file=/backup/shop.dump "$DATABASE_URL"
+pg_dump --format=custom --file=/backup/shop.dump "postgres://…"      # the DATABASE_URL
 ```
 
 To restore, stop the app, put the files back, and for SQLite also delete `app.db-wal` and `app.db-shm` beside the old database. Try it once before you
@@ -118,14 +119,13 @@ need it.
 
 ## Updates
 
+Back up first. Copy the new program to `/srv/shop/server.new`, then:
+
 ```sh
-# 1. Back up.
-# 2. Look at what the new version would change.
-sudo -u shop ./server.new db plan
-# 3. Change over.
+sudo chown shop /srv/shop/server.new
+sudo -u shop sh -c 'cd /srv/shop && ./server.new db plan'      # what it would change
 sudo systemctl stop shop
-mv server.new server
-sudo -u shop ./server db migrate
+sudo -u shop sh -c 'cd /srv/shop && mv server.new server && ./server db migrate'
 sudo systemctl start shop
 ```
 

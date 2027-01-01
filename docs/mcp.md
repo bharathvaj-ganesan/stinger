@@ -28,6 +28,8 @@ pub layer TodoTools.Live: TodoTools needs { Todos } {
 
 Each such service needs two layers in `Resources`, in `app/routes.blood`: `TodoTools.Live, TodoTools.Mcp`.
 
+[Testing](testing.md#a-tool-of-an-ai-client) shows how to test them.
+
 ## Connect a client
 
 Set `ORIGIN` to the public address first, such as `https://app.example.com`. Then give the client this address:

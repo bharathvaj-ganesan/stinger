@@ -21,7 +21,7 @@ A Stinger app in [Blood](https://blood-lang.org) 0.0.29. Blood is new: do not gu
 stinger generate resource project name:text 'due:date?'   # a table, its API, page, tools and tests
 stinger dev                  # build, migrate and serve, again after each change
 stinger check                # types, ownership and lint. --json for tools
-stinger test                 # takes the arguments of `blood test`, such as -k todos
+stinger test                 # takes the arguments of `blood test`, such as -k adding
 stinger db status            # exits 1 unless every migration is applied
 stinger db plan              # pending SQL and its risk
 stinger db migrate           # --approve HASH for a destructive or unknown plan

@@ -71,4 +71,15 @@ pub layer Current.Live: Current {
     }
 }
 
+/// Runs `body` as somebody, for tests of what asks who is calling and is not behind a route, such as the
+/// tools of AI clients:
+///
+///     stinger.http.as_caller(.{ id: "ada" }) { TodoTools.list_todos()? }
+@inline
+pub fn as_caller<T>(caller: Caller, body: || -> T from { body } fails E) -> T needs { Current } fails E {
+    let before = Current.swap(.Some(Context { request_id: "", caller: .Some(caller.clone()) }))
+    defer { let _ = Current.swap(before) }
+    body()?
+}
+
 priv fn close_contexts(move active: std.sync.Mutex<Map<u64, Context>>) { let _ = std.sync.Mutex.into_inner(move active) }

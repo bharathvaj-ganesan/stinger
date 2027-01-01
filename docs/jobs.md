@@ -28,7 +28,7 @@ pub layer Mail.Live: Mail needs { sql.Db, std.sys.Clock, std.Log } {
 }
 ```
 
-`examples/todos` has one in `app/todo_jobs.blood`. Add two layers for each such service to `Resources` in `app/routes.blood`: the work, and the
+Your project has one in `app/todo_jobs.blood`. Add two layers for each such service to `Resources` in `app/routes.blood`: the work, and the
 part that finds it by name.
 
 ```blood
@@ -48,7 +48,7 @@ let _ = Mail.Jobs.welcome(Welcome { account: account.clone() }, delay_seconds: .
 The function that does this has to say `needs { sql.Db, std.sys.Clock, std.sys.Random, stinger.jobs.Wake }`. With a `singleton_key`, a second job
 of the same name and key is not added while the first one waits or runs.
 
-Started inside a database transaction, the job only exists if the transaction succeeds. `packages/jobs/README.md` shows how.
+Started inside a database transaction, the job only exists if the transaction succeeds. `vendor/stinger/jobs/README.md` shows how.
 
 ## What you can set
 
@@ -65,6 +65,8 @@ Give a new field of an input a default, because older jobs may still be waiting.
 
 Finished jobs are deleted after a week, and failed ones after 90 days. What a job takes and gives back is stored as it is, where super
 admins can read it: pass the ID of a secret, not the secret.
+
+[Testing](testing.md#a-job-and-its-log) shows how to test a job.
 
 ## Look at them
 

@@ -28,9 +28,22 @@ Three rules explain most of it:
 
 ## Updating the framework
 
-There are no releases yet. To update, pull the newest Stinger and rebuild its `stinger` command. Make a new project with it
-elsewhere, and replace your `vendor/stinger` with the one of that project. Then run `blood pkg lock`, `stinger check`, `stinger test` and
-`stinger db plan`, and compare `app/` and `server/` with the new project for changes you need to make by hand.
+There are no releases yet. Commit your work first, then get the newest Stinger and make a new project with it, outside of yours:
+
+```sh
+cd stinger && git pull && blood build stinger.cli.main -o bin/stinger
+mkdir /tmp/newest && cd /tmp/newest && stinger new shop
+```
+
+Use the name of your own project in place of `shop`. In your project, take over the framework from there:
+
+```sh
+rm -rf vendor/stinger && cp -R /tmp/newest/shop/vendor/stinger vendor/stinger
+blood pkg lock && stinger check && stinger test && stinger db plan
+```
+
+Compare `app/` and `server/` with the new project for changes that you need to make by hand, such as a new migration. `git diff --no-index /tmp/newest/shop/server server`
+shows them.
 
 ## Commands
 
@@ -39,7 +52,7 @@ elsewhere, and replace your `vendor/stinger` with the one of that project. Then 
 | `stinger dev` | Builds, migrates and serves, again after each change |
 | `stinger generate resource` | A table with its API, page and tests: see [The generator](generator.md) |
 | `stinger check` | Types, ownership and lint |
-| `stinger test` | The tests. Takes the arguments of `blood test`, such as `-k todos` |
+| `stinger test` | The tests. Takes the arguments of `blood test`, such as `-k adding` |
 | `stinger db status`, `plan`, `migrate` | See [Resources and migrations](resources-and-migrations.md) |
 | `stinger admin list`, `add EMAIL`, `remove EMAIL` | Who is a super admin |
 | `stinger build` | `bin/server`, one program for a server |

@@ -12,7 +12,7 @@ You need Linux on x64 or a Mac with Apple silicon.
 Pages run in the browser as WebAssembly, so you need an LLVM that can make it:
 
 ```sh
-brew install llvm lld              # macOS
+brew install llvm lld              # macOS. Both: lld is not in llvm
 sudo apt install clang lld         # Debian, Ubuntu
 ```
 
@@ -41,7 +41,8 @@ stinger dev
 
 `stinger new shop --db postgres` makes one for PostgreSQL. Then set `DATABASE_URL` in `.env` to an empty database first.
 
-`stinger dev` builds the app, brings the database up to date and serves it at <http://localhost:8080>. Stop it with Ctrl+C.
+`stinger dev` builds the app, brings the database up to date and serves it at <http://localhost:8080>. Stop it with Ctrl+C. If
+that port is taken, write another into `.env`, such as `PORT=4200`.
 
 ## 3. Make the first account
 
@@ -79,6 +80,8 @@ The name of the app is in `app/name.blood`.
 stinger check     # types, ownership and lint
 stinger test      # the tests of the app
 ```
+
+`stinger check` also prints advice about files in `vendor/`. Those are the framework's, so you can ignore it. What counts is `ok: check`.
 
 ## 6. Build and run it
 

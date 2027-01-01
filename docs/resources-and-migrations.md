@@ -77,6 +77,63 @@ What happens here:
 To refuse something else, `fail stinger.http.problem(409, "note_locked", "This note is locked.")`. Programs compare the code, and people
 read the text.
 
+### Limits
+
+These can stand in `@stinger.http.Input(…)`, several at once:
+
+| | For | |
+| --- | --- | --- |
+| `required: true` | text | Not empty. Spaces alone do not count |
+| `min: 2`, `max: 100` | text | The fewest and most characters. An empty text may break `min`, unless it is required |
+| `email: true` | text | Looks like an address |
+| `date: true` | text | A day that exists, as `2027-01-31` |
+| `choices: "inside,terrace"` | text | One of these |
+| `least: 1`, `most: 12` | `i64`, `f64` | The smallest and largest number |
+
+```blood
+@derive(std.Json, stinger.http.Input)
+struct Booking.Input {
+    @stinger.http.Input(required: true, min: 2, max: 100) name: str,
+    @stinger.http.Input(required: true, email: true, max: 254) email: str,
+    @stinger.http.Input(date: true) day: str = "",
+    @stinger.http.Input(choices: "inside,terrace") place: str = "inside",
+    @stinger.http.Input(least: 1, most: 12) people: i64,
+    @stinger.http.Input(least: 0) budget: Option<f64> = .None,
+    children: bool = false,
+}
+```
+
+A field without a default has to be in the JSON, and one with a default may be left out. An `Option` of a number may be `null`. What no limit can
+say, such as "the end is after the start", you check in the operation and answer with
+`fail stinger.http.invalid([.{ field: "end", message: "must be after the start" }])`.
+
+### Your own words for a database error
+
+Let the database find duplicates and broken references, since it does so even when two requests arrive at once. Look at the error before
+`stinger.http.db` gets it. These two belong to the projects and tasks of [the generator](generator.md):
+
+```blood
+fn create(input: Project.Input) -> Project fails { http.Answered } {
+    stinger.http.valid(input)?
+    let made = try sql"""
+        INSERT INTO projects (id, account_id, name, status, notes, budget, created_at)
+        VALUES (${stinger.http.new_id()?}, ${stinger.http.caller_id()}, ${input.name.trim()}, ${input.status}, ${input.notes}, ${input.budget}, ${stinger.http.now()})
+        RETURNING $PROJECT_COLUMNS
+        """.returning_one<Project>()
+    if made is .Err(.UniqueViolation) { fail stinger.http.invalid([.{ field: "name", message: "is the name of another project" }]) }
+    stinger.http.db(move made)?
+}
+
+fn delete(id: str) fails { http.Answered } {
+    let deleted = try sql"DELETE FROM projects WHERE id = $id AND account_id = ${stinger.http.caller_id()}".exec()
+    if deleted is .Err(.ForeignKeyViolation) { fail stinger.http.problem(409, "project_has_tasks", "Delete or move its tasks first.") }
+    if stinger.http.db(deleted)? == 0 { fail stinger.http.problem(404, "not_found", "") }
+}
+```
+
+`invalid` puts the message under the field of the form. `problem` is for what has no field. Both are the same on SQLite and PostgreSQL. Change the
+generated check for `already_exists` too: the answer is `validation_failed` now.
+
 ## 3. Connect it
 
 In `app/routes.blood`, add the mount to `Site`, and its handler to `Site.Live`:

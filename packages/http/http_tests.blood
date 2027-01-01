@@ -235,3 +235,20 @@ test "a page is painted in the theme of the cookie, and nothing else of a cookie
     assert painted("theme=light") == "$PAGE_START data-theme=\"light\">x"
     for cookies in ["", "theme=", "mytheme=dark", "theme=dark\"><script>"] { assert painted(cookies) == "$PAGE_START>x" }
 }
+
+fn refuse_all() -> str fails { http.Answered } { fail problem(400, "no", "") }
+
+fn caller_now() -> str needs { Current } { caller_id() }
+
+test "a test may act as somebody, and is nobody again afterwards" {
+    provide { Current.Live } {
+        let seen = as_caller(.{ id: "ada" }) {
+            let inner = as_caller(.{ id: "bob" }) { caller_now() }
+            "$inner ${caller_now()}"
+        }
+        assert seen == "bob ada"
+        assert caller_now() == ""
+        assert (try { as_caller(.{ id: "ada" }) { refuse_all()? } }) is .Err
+        assert caller_now() == ""
+    }
+}
