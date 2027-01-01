@@ -18,8 +18,10 @@ Uploaded files are kept in a folder on the server's disk, `files` by default. Se
 | `POST /api/folders`, `DELETE /api/folders?path=` | |
 | `GET /api/folders/download?path=` | A folder as a ZIP archive |
 
-All of them need a signed-in person. **Everybody who is signed in shares one space**, and can read, replace and delete every file in it. For
-private files, write operations of your own over `stinger.files.Files` with a folder for each account.
+All of them need a signed-in person. **Each account has files of its own**, which nobody else sees here, administrators included. To let
+everybody who is signed in work on the same files, and read, replace and delete every one, set `shared_files: true` in the `Config` in
+`server/app.blood`. Changing it moves no files: shared ones are at the root of the folder, and those of an account in `accounts/ID/`.
+Deleting an account leaves its files there.
 
 An uploaded HTML page or script never runs as part of your app: it is sent as something to save.
 

@@ -65,7 +65,7 @@ behaviors and some of the texts come from Groot, which Ashik Nesin publishes und
 | Retries, delays, schedules, singleton jobs, job logs | The same. Schedules without a zone use UTC |
 | Jobs dashboard at `/jobs` | At `/admin/jobs` and `/admin/schedules` |
 | File storage on disk, or R2 | On disk. Another place would be one more layer, which nobody has written |
-| Files page, folders, ZIP downloads | The same, at `/files`. As in Groot, everybody who is signed in shares the files |
+| Files page, folders, ZIP downloads | The same, at `/files`. Each account has its own files. `shared_files: true` shares them, as in Groot |
 | AI client: models, streaming, tools, structured output, fallbacks, model catalog | `stinger.ai`, which you connect yourself. Never tried with real keys. Cloudflare AI Gateway and tiny-ai-gateway are there as providers |
 | MCP server with OAuth and API keys | The same. Reusing an old renewal token ends the connection. Clients named by a URL need extra setup |
 
