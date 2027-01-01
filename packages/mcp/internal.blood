@@ -1,0 +1,93 @@
+/// What `@derive(stinger.mcp.Tools)` writes calls of. Not for use by hand.
+namespace stinger.mcp.internal
+
+/// The input schema of a tool while its parameters are collected.
+pub struct Params { priv properties: Vec<(str, std.json.Value)>, priv required: Vec<str> }
+
+/// The flags of `@stinger.mcp.tool(...)`.
+@derive(Copy)
+pub struct Hints { pub read_only: bool, pub idempotent: bool, pub admin: bool }
+
+pub fn Params.none() -> Params { Params { properties: [], required: [] } }
+
+pub fn param<T: std.JsonSchema>(move p: Params, name: str, required: bool) -> Params {
+    p.properties.push((name.clone(), T.json_schema()))
+    if required { p.required.push(name.clone()) }
+    p
+}
+
+pub fn add<T: std.JsonSchema>(
+    move tools: Vec<stinger.mcp.Tool>, name: str, description: str, hints: Hints, move params: Params,
+) -> Vec<stinger.mcp.Tool> {
+    let output = T.json_schema()
+    let wrapped = if is_object(output) { output } else { object([("result", output)], ["result"]) }
+    push(move tools, name, description, hints, move params, (try mcp.JsonObject.from_value(wrapped)).ok())
+}
+
+pub fn add_silent(
+    move tools: Vec<stinger.mcp.Tool>, name: str, description: str, hints: Hints, move params: Params,
+) -> Vec<stinger.mcp.Tool> {
+    push(move tools, name, description, hints, move params, .None)
+}
+
+priv fn push(
+    move tools: Vec<stinger.mcp.Tool>, name: str, description: str, hints: Hints,
+    move params: Params, move output_schema: Option<mcp.JsonObject>,
+) -> Vec<stinger.mcp.Tool> {
+    let input = object(params.properties, params.required)
+    tools.push(stinger.mcp.Tool {
+        admin: hints.admin,
+        definition: mcp.Tool {
+            name: name.clone(),
+            description: .Some(description.clone()),
+            input_schema: mcp.Schema.parse(input.encode()) ?? mcp.Schema.empty_object(),
+            output_schema,
+            annotations: .Some(mcp.Tool.Annotations { read_only_hint: .Some(hints.read_only), idempotent_hint: .Some(hints.idempotent) }),
+        },
+    })
+    tools
+}
+
+/// A schema of an object that has these properties and no others.
+priv fn object(properties: Vec<(str, std.json.Value)>, required: Vec<str>) -> std.json.Value {
+    let fields = std.text.join(["${std.json.encode(name)}:${schema.encode()}" for (name, schema) in properties], ",")
+    let text = "{\"type\":\"object\",\"properties\":{$fields},\"required\":${std.json.encode(required)},\"additionalProperties\":false}"
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+/// Clients of the 2025 protocol take only an object as structured content, so any other result is
+/// sent as `{"result": ...}`.
+priv fn is_object(schema: std.json.Value) -> bool {
+    match schema.get_view("type") { .Some(t) => t.as_str() == .Some("object"), .None => false }
+}
+
+/// The argument `name`, or the problem that the model reads.
+pub fn argument<T: std.Json>(arguments: str, name: str, required: bool) -> T fails { http.Answered } {
+    let found = std.json.Cursor.new(arguments).get_field(name) catch { _ => fail wrong(name, "cannot be read") }
+    let .Some(value) = found else {
+        // `absent` alone would make an empty text of a missing one.
+        if required { fail wrong(name, "is missing") }
+        return T.absent() catch { _ => fail wrong(name, "is missing") }
+    }
+    value.decode<T>() catch {
+        std.json.Bad { expected, field, .. } => {
+            let at = match field { .Some(inner) => "$name.$inner", .None => name.clone() }
+            fail wrong(at, "expected $expected")
+        },
+    }
+}
+
+priv fn wrong(name: str, message: str) -> http.Answered {
+    stinger.http.invalid([stinger.http.FieldError { field: name.clone(), message: message.clone() }])
+}
+
+/// The result as structured content, and as text for clients that read only that.
+pub fn answer<T: std.Json + std.JsonSchema>(move value: T) -> Option<mcp.Tool.Result> {
+    let json = std.json.encode(value)
+    let structured = if is_object(std.JsonSchema.json_schema<T>()) { json.clone() } else { "{\"result\":$json}" }
+    // Plain text is easier to read without its quotes.
+    let text = std.json.decode<str>(json) ?? json
+    .Some(mcp.Tool.Result { content: [.Text(text)], structured: (try mcp.JsonValue.parse(structured)).ok() })
+}
+
+pub fn done() -> Option<mcp.Tool.Result> { .Some(mcp.Tool.Result.text("Done.")) }

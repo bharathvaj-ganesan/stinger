@@ -1,0 +1,69 @@
+/// What an app decides in its settings.
+namespace stinger.mcp
+
+/// Whether `Protocol.Live` opens, or why not.
+fn opening(s: Settings) -> str needs { Toolbox } {
+    try { check_setup(s)?; "opens" } catch { BadSetup { reason } => reason }
+}
+
+test "a server that could not work does not open" {
+    provide { stinger.http.Current.Live, AllTools } {
+        assert opening(settings()) == "opens"
+        assert opening(Settings { origin: "https://app.example.com/some/path", ..settings() }) == "opens"
+        assert opening(Settings { origin: "app.example.com", ..settings() }).contains("must be the public URL")
+        assert opening(Settings { access_seconds: 0, ..settings() }).contains("live for some time")
+        provide { AdminTools.Mcp } { assert opening(settings()) == "The tools cannot be served: duplicate tool: delete_note." }
+    }
+}
+
+test "the origin is the issuer without its path" {
+    for origin in ["https://app.example.com", "https://app.example.com/", "https://APP.example.com:443/x?y"] {
+        assert Settings { origin: origin.clone(), ..settings() }.resource() == ENDPOINT
+    }
+}
+
+/// Lets nobody pass.
+layer Limits.Closed: Limits { fn wait(_req: http.Request) -> Option<u64> { .Some(30) } }
+
+test "what is turned off is refused and not offered" {
+    provide { stinger.http.TestHost, sql.sqlite.Memory, stinger.db.TestDb(schema()), People.Two, Documents.Few, Limits.None, AllTools } {
+        let s = Settings { legacy_clients: false, dynamic_registration: false, metadata_documents: false, ..settings() }
+        provide {
+            Auth(s), Protocol.Live(s), Connections.Live(s), App.Live, App.Http.App, stinger.http.Stack(app_rules(), .{}), Front(s),
+        } {
+            let server = body_of(http.call(.Get, "/.well-known/oauth-authorization-server"))
+            assert !server.contains("registration_endpoint")
+            assert server.contains("\"client_id_metadata_document_supported\":false")
+            assert refusal(http.call(.Post, "/oauth/register", "", "{\"redirect_uris\":[\"https://a.example/\"]}")) == "403 invalid_request"
+            assert open_page(ask_url(DOCUMENT, "http://localhost/callback", s256("v"))?).starts_with("/connect?error=invalid_client")
+            let key = new_key("ada")?.secret
+            assert ask(key).status == 200
+            assert send(key, "MCP-Protocol-Version: 2025-06-18", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").status == 400
+        }
+    }
+}
+
+test "whoever calls too often waits" {
+    provide { stinger.http.TestHost, sql.sqlite.Memory, stinger.db.TestDb(schema()), People.Two, Documents.Few, Limits.Closed, AllTools } {
+        let s = settings()
+        provide {
+            Auth(s), Protocol.Live(s), Connections.Live(s), App.Live, App.Http.App, stinger.http.Stack(app_rules(), .{}), Front(s),
+        } {
+            for res in [form("/oauth/token", ""), form("/oauth/revoke", ""), http.call(.Post, "/oauth/register", "", "{}"), http.call(.Get, "/oauth/authorize")] {
+                assert refusal(res) == "429 temporarily_unavailable"
+                assert res.header("Retry-After") == .Some("30")
+            }
+        }
+    }
+}
+
+test "without the Auth layer the endpoint stays closed" {
+    provide { stinger.http.TestHost, sql.sqlite.Memory, stinger.db.TestDb(schema()), People.Two, Documents.None, Limits.None, AllTools } {
+        let s = settings()
+        provide { Protocol.Live(s), Connections.Live(s), App.Live, App.Http.App, stinger.http.Stack(app_rules(), .{}), Front(s) } {
+            let key = new_key("ada")?.secret
+            assert refusal(ask(key)) == "500 server_error"
+            assert ask("wrong").status == 401
+        }
+    }
+}
