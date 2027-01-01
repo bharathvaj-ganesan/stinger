@@ -1,0 +1,21 @@
+namespace stinger.workers
+
+/// Cloudflare's rate limiting, as the seam for `stinger.limits.Store`. The README has the layer that
+/// joins the two.
+pub shareable service Limiter {
+    /// Counts one request of `key` against the binding of this name. `None` when there is no such
+    /// binding or it did not answer.
+    fn hit(binding: str, key: str) -> Option<bool>
+}
+
+/// The limit and its period, 10 or 60 seconds, are in the configuration of the binding. It counts for
+/// each place of Cloudflare by itself and says only yes or no.
+pub layer RateLimits: Limiter needs { Host } {
+    fn hit(binding: str, key: str) -> Option<bool> {
+        let q: Vec<u8> = []
+        put_bytes(mut q, binding)
+        put_bytes(mut q, key)
+        let a = ask(ASK_LIMIT, q) catch { Refusal { .. } => return .None }
+        .Some(take_u8(mut a) == 1)
+    }
+}
