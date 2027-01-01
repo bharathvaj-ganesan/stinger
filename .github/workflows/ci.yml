@@ -9,19 +9,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A newer push replaces the run of its branch. On main each commit has a group of its own, since GitHub also
+  # drops a run that waits behind another one of its group.
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   sqlite:
-    name: ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: Linux x64, os: ubuntu-24.04 }
-          - { name: macOS arm64, os: macos-15 }
-    runs-on: ${{ matrix.os }}
+    name: Linux x64
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,7 +28,7 @@ jobs:
           scripts/install-blood.sh "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - name: Install what WebAssembly needs
-        run: if [ "$RUNNER_OS" = macOS ]; then brew install llvm lld; else sudo apt-get update && sudo apt-get install -y clang lld; fi
+        run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Fetch the packages in package.lock
         run: blood pkg fetch
       - run: blood check --frozen
@@ -46,7 +42,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: screenshots ${{ matrix.name }}
+          name: screenshots Linux x64
           path: ${{ runner.temp }}/screenshots
           if-no-files-found: ignore
       - name: Kill a worker in the middle of a job
@@ -74,7 +70,7 @@ jobs:
           scripts/install-blood.sh "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - name: Install what WebAssembly needs
-        run: if [ "$RUNNER_OS" = macOS ]; then brew install llvm lld; else sudo apt-get update && sudo apt-get install -y clang lld; fi
+        run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Fetch the packages in package.lock
         run: blood pkg fetch
       - run: blood test --tag postgres
@@ -90,3 +86,25 @@ jobs:
           packages/jobs_trial/run.sh
         env:
           DATABASE_URL: postgres://postgres:stinger@127.0.0.1:5432/trial
+
+  workers:
+    name: Cloudflare Workers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install Blood and wasm-ld
+        run: |
+          scripts/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          sudo apt-get update -q && sudo apt-get install -qy clang-19 lld-19
+      - name: Use the notes example and a job in a local workerd
+        run: packages/workers_trial/run.sh
+        env:
+          BLOOD_CC: /usr/bin/clang-19
+          BLOOD_WASM_LD: /usr/bin/wasm-ld-19

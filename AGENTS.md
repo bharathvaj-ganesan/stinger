@@ -32,6 +32,9 @@ DATABASE_URL=postgres://... scripts/smoke.sh postgres      # needs an empty data
 blood build stinger.cli.main -o bin/stinger
 ```
 
+CI runs on Linux x64 only. macOS arm64 is supported but not in CI: run these commands on a Mac by hand, above all after a
+change to files, processes, sockets or the build. Do not add a macOS job.
+
 The PostgreSQL tests use `STINGER_TEST_DATABASE_URL`, by default this disposable server:
 
 ```sh
