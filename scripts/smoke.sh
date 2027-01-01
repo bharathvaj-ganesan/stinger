@@ -157,6 +157,13 @@ if [ "$db" = sqlite ]; then
   if [ -n "${BROWSER:-}" ]; then
     say "the release in a browser"
     node "$home/scripts/browser.mjs" "http://127.0.0.1:$port" "$(setup_path server.log)" "${SHOTS:-}"
+    kill -TERM "$server"; ends 0 wait "$server"; server=
+    say "its settings, passkeys and AI clients in a browser"
+    # A new database, and the address that passkeys belong to.
+    rm -rf app.db* && ./server db migrate
+    ORIGIN="http://localhost:$port" ./server 2>server.log & server=$!
+    answers 20
+    node "$home/scripts/settings.mjs" "http://localhost:$port" "$(setup_path server.log)" "${SHOTS:-}"
   fi
   kill -TERM "$server"; ends 0 wait "$server"; server=
   unset DATABASE_URL

@@ -113,7 +113,7 @@ priv fn new_key(s: McpPage) -> html.Html {
 
 /// A text to copy.
 priv fn copied(label: str, text: str) -> html.Html {
-    html"<div class=\"copy\"><code class=\"grow\" tabindex=\"0\" role=\"group\" aria-label=\"$label\">$text</code>${stinger.ui.button("Copy", stinger.page.copies(text), look: .Outline, icon: .Copy)}</div>"
+    html"<div class=\"copy\"><span class=\"unseen\">$label: </span><code class=\"grow\">$text</code>${stinger.ui.button("Copy", stinger.page.copies(text), look: .Outline, icon: .Copy)}</div>"
 }
 
 priv fn key_row(k: stinger.mcp.Key, busy: bool) -> html.Html {

@@ -72,6 +72,22 @@ export async function start(base, shots) {
     }
   }
 
+  /** What a screen reader would stumble over on the page of `t`: controls without a name, and more. */
+  async function complaints(t) {
+    await t.cdp('Accessibility.enable')
+    const { nodes } = await t.cdp('Accessibility.getFullAXTree')
+    const controls = ['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'switch', 'radio', 'menuitem', 'tab', 'option', 'dialog', 'alertdialog', 'navigation', 'img']
+    const out = nodes.filter(n => !n.ignored && controls.includes(n.role?.value) && !n.name?.value?.trim()).map(n => `a ${n.role.value} without a name`)
+    return out.concat(JSON.parse(await t.run(`JSON.stringify((() => {
+      const ids = [...document.querySelectorAll('[id]')].map(e => e.id), out = ids.filter((id, i) => ids.indexOf(id) !== i).map(id => 'the ID ' + id + ' twice')
+      const shown = selector => [...document.querySelectorAll(selector)].filter(e => e.checkVisibility()).length
+      if (shown('h1') !== 1) out.push(shown('h1') + ' headings of the page')
+      if (shown('main') !== 1) out.push(shown('main') + ' main parts')
+      for (const a of ['aria-labelledby', 'aria-describedby', 'aria-controls', 'for']) for (const e of document.querySelectorAll('[' + a + ']')) for (const id of e.getAttribute(a).split(' ')) if (!document.getElementById(id)) out.push(a + ' points to nothing: ' + id)
+      return out
+    })())`)))
+  }
+
   const step = async (name, body) => {
     await body(text => expected.add(text))
     assert.deepEqual(problems, [], `errors in the browser during: ${name}`)
@@ -86,5 +102,5 @@ export async function start(base, shots) {
     // Chrome's helpers may write for a moment longer. What stays is in the temporary folder.
     try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) } catch { }
   }
-  return { tab, step, stop }
+  return { tab, step, stop, complaints }
 }

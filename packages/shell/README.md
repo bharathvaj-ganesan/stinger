@@ -36,13 +36,16 @@ service Screens {
 
 A page that is marked `@stinger.http.admin` is for administrators. Others do not see it, and the browser never hears of it.
 
-The handler opens the page with what it starts from:
+The handler opens the page at its path, with what it starts from:
 
 ```blood
 fn todos() -> http.Response fails { http.Answered } {
-    stinger.shell.open<Shop, TodosPage>("/", stinger.shell.person()?, TodosPage { todos: stinger.ui.Loaded.ready(todos) })
+    stinger.shell.open("/", TodosPage { todos: stinger.ui.Loaded.ready(todos) })?
 }
 ```
+
+Its layer needs `stinger.shell.Shell`, `stinger.page.Assets`, `sql.Db` and `stinger.http.Current`. A page without anything
+to do in the browser is `stinger.shell.open_plain(path, title, content)?`.
 
 The page is a `stinger.page.Page` and draws what goes into `<main>`, usually a `stinger.ui.page(title, content, ...)`. It
 knows nothing of the shell. It needs its line in `app/browser.blood`, like every page:
@@ -51,20 +54,23 @@ knows nothing of the shell. It needs its line in `app/browser.blood`, like every
 if t.is<TodosPage>() { return t.run<TodosPage, TodosPage.Msg>(TodosPage.on) }
 ```
 
-A package that brings pages (`/admin`, files) declares them in a service of its own, and the app joins the lists.
+A package that brings pages (`/admin`, files) declares them in a service of its own, opens them the same way, and the app
+joins the lists. It may also bring its own WebAssembly: `stinger.shell.open_from(path, state, "admin.wasm")?`, with the
+file in `stinger.page.ASSET_NAMES` and in `cli/web.blood`. That keeps the app's own small.
 
 ## The app
 
 ```blood
-struct Shop {}
-
-impl stinger.shell.App for Shop {
-    fn shell() -> stinger.shell.Config {
-        let pages = Screens.pages("")
-        pages.append_cloned(stinger.admin.Screens.pages("/admin"))
-        .{ brand: "Shop", pages, commands: [.{ label: "New todo", path: "/?new", icon: .Plus, suggested: true }] }
+fn shell() -> stinger.shell.Config {
+    let pages = Screens.pages("")
+    pages.append_cloned(stinger.settings.Settings.pages(""))
+    .{
+        brand: "Shop", pages, sections: stinger.settings.Settings.sections(""),
+        commands: [.{ label: "New todo", path: "/?new", icon: .Plus, suggested: true }],
     }
 }
+
+provide { stinger.shell.Shell.Of(shell()), Screens.Live, ... }
 ```
 
 `commands` are entries of the command menu beside the pages. They open an address. `suggested` ones, and the primary
@@ -105,4 +111,8 @@ out or move them. The shell draws the title, so the page draws only what is belo
 
 The server draws everything. What goes on in the browser are separate parts of the document (`stinger.page.part`), which
 know nothing of each other: the page, from `app.wasm`, and the command menu and the search of the settings, from
-`shell.wasm`. The browser only gets `shell.wasm` when somebody uses one of them.
+`shell.wasm`. The standard settings are in `settings.wasm`. The browser only gets
+`shell.wasm` when somebody uses one of them.
+
+What a page costs in the browser, compressed with brotli, in the example app: 105 KB for the todos and 144 KB for a section
+of the settings, each with the styles and scripts, which are 15 KB and come once. The command menu adds 101 KB on first use.

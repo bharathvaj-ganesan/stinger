@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto'
 import { start } from './chrome.mjs'
 
 const [base, setupPath, shots] = process.argv.slice(2)
-const { tab, step, stop } = await start(base, shots)
+const { tab, step, stop, complaints } = await start(base, shots)
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 const at = path => `location.pathname === '${path}' && document.readyState === 'complete'`
 const news = `document.querySelector('[data-news-here]')?.innerText ?? ''`
@@ -20,6 +20,7 @@ try {
   const looks = async name => {
     for (const [width, size] of [[1200, 'desktop'], [390, 'phone']]) for (const scheme of ['light', 'dark']) { await t.look(width, scheme); await pause(150); await t.shot(`${name}-${size}-${scheme}`) }
     assert.ok(await t.run('document.documentElement.scrollWidth <= innerWidth'), `${name} is wider than a phone`)
+    assert.deepEqual(await complaints(t), [], name)
     await t.look(1200, 'light')
   }
   const press = async (text, within) => { await t.until(`!!${button(text, within)}`, `a button "${text}"`); await t.run(`${button(text, within)}.click()`) }

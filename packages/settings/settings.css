@@ -6,6 +6,8 @@
   .item > .icon { color: var(--muted-foreground); }
   .initial.large { width: 2.5rem; height: 2.5rem; font-size: var(--text-title); }
   .themes { padding: 0.1875rem; border-radius: var(--radius-control); background: var(--muted); }
+  .item:has(.themes) { flex-wrap: wrap; }
+  .item:has(.themes) > .grow { flex-basis: 12rem; }
   .themes > button { gap: 0.375rem; }
   .themes > [aria-pressed="true"] { background: var(--float); box-shadow: 0 0 0 1px var(--border); }
   .add-passkey { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.75rem; }
