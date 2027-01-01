@@ -1,0 +1,211 @@
+/// What clients call: the endpoint, its metadata and the OAuth server. All of it is open to
+/// everyone, and checks by itself who calls.
+namespace stinger.mcp
+
+/// RFC 9728.
+@derive(std.Json)
+struct ResourceMetadata {
+    resource: str, authorization_servers: Vec<str>, scopes_supported: Vec<str>, bearer_methods_supported: Vec<str>, resource_name: str,
+}
+
+/// RFC 8414.
+@derive(std.Json)
+struct ServerMetadata {
+    issuer: str,
+    authorization_endpoint: str,
+    token_endpoint: str,
+    @std.Json(omit_empty) registration_endpoint: Option<str>,
+    revocation_endpoint: str,
+    scopes_supported: Vec<str>,
+    response_types_supported: Vec<str>,
+    response_modes_supported: Vec<str>,
+    grant_types_supported: Vec<str>,
+    code_challenge_methods_supported: Vec<str>,
+    token_endpoint_auth_methods_supported: Vec<str>,
+    revocation_endpoint_auth_methods_supported: Vec<str>,
+    client_id_metadata_document_supported: bool,
+    authorization_response_iss_parameter_supported: bool,
+}
+
+/// Mount it at the root of the app, whose public addresses these are:
+///
+///     @http.mount(path: "/")
+///     fn mcp(mut r: http.At<stinger.mcp.Protocol.Http.Routes>) -> http.Response
+@derive(http.Api, stinger.http.Declared)
+pub service Protocol {
+    @http.post(path: "/mcp") @stinger.http.public
+    @http.request(req)
+    fn message(req: http.Request) -> http.Response fails { http.Answered }
+
+    @http.get(path: "/mcp") @stinger.http.public
+    @http.request(req)
+    fn listen(req: http.Request) -> http.Response fails { http.Answered }
+
+    @http.delete(path: "/mcp") @stinger.http.public
+    @http.request(req)
+    fn end(req: http.Request) -> http.Response fails { http.Answered }
+
+    @http.get(path: "/.well-known/oauth-protected-resource/mcp") @stinger.http.public
+    fn resource() -> ResourceMetadata
+
+    @http.get(path: "/.well-known/oauth-protected-resource") @stinger.http.public
+    fn root_resource() -> ResourceMetadata
+
+    @http.get(path: "/.well-known/oauth-authorization-server") @stinger.http.public
+    fn server() -> ServerMetadata
+
+    @http.get(path: "/oauth/authorize") @stinger.http.public
+    @http.request(req)
+    fn authorize(req: http.Request) -> http.Response fails { http.Answered }
+
+    @http.post(path: "/oauth/token", max_body: 16_384) @stinger.http.public
+    @http.request(req)
+    fn token(req: http.Request) -> Tokens fails { http.Answered }
+
+    @http.post(path: "/oauth/register", status: 201, max_body: 16_384) @stinger.http.public
+    @http.request(req)
+    fn register(req: http.Request) -> Registered fails { http.Answered }
+
+    @http.post(path: "/oauth/revoke", max_body: 16_384) @stinger.http.public
+    @http.request(req)
+    fn revoke(req: http.Request) -> http.Response fails { http.Answered }
+}
+
+/// Does not open when the settings or the tools cannot be served.
+pub layer Protocol.Live(settings: Settings): Protocol
+    needs { Toolbox, Accounts, Documents, Limits, sql.Db, stinger.http.Current, std.sys.Clock, std.sys.Random } fails { BadSetup } {
+    let _checked: () = check_setup(settings)?
+
+    fn message(req: http.Request) -> http.Response fails { http.Answered } { serve(settings, req)? }
+    fn listen(req: http.Request) -> http.Response fails { http.Answered } { serve(settings, req)? }
+    fn end(req: http.Request) -> http.Response fails { http.Answered } { serve(settings, req)? }
+
+    fn resource() -> ResourceMetadata { resource_metadata(settings) }
+    fn root_resource() -> ResourceMetadata { resource_metadata(settings) }
+    fn server() -> ServerMetadata { server_metadata(settings) }
+
+    fn authorize(req: http.Request) -> http.Response fails { http.Answered } {
+        check_limit(req)?
+        let query = std.bytes.to_str(req.query()) catch { _ => fail stinger.http.problem(400, "invalid_request", "The query is not text.") }
+        http.Response.empty(302).with_header("Location", authorize(settings, query)?)
+    }
+    fn token(req: http.Request) -> Tokens fails { http.Answered } {
+        check_limit(req)?
+        try { exchange(settings, req)? } catch { Refusal { status, code, detail } => fail oauth_error(status, code, detail), e => fail e }
+    }
+    fn register(req: http.Request) -> Registered fails { http.Answered } {
+        check_limit(req)?
+        if !settings.dynamic_registration { fail stinger.http.problem(403, "invalid_request", "Clients cannot register themselves here.") }
+        try { register(req.body_bytes())? } catch { Refusal { status, code, detail } => fail oauth_error(status, code, detail), e => fail e }
+    }
+    fn revoke(req: http.Request) -> http.Response fails { http.Answered } {
+        check_limit(req)?
+        try { revoke(req)? } catch { Refusal { status, code, detail } => fail oauth_error(status, code, detail), e => fail e }
+        http.Response.empty(200)
+    }
+}
+
+priv fn check_setup(settings: Settings) needs { Toolbox } fails { BadSetup } {
+    check_settings(settings)?
+    // Two services may have tools of the same name.
+    if (try mcp.Catalog.new(tools: [t.definition.clone() for t in Toolbox.list()])) is .Err(e) { fail BadSetup { reason: "The tools cannot be served: ${e.message}." } }
+}
+
+priv fn check_limit(req: http.Request) needs { Limits } fails { http.Answered } {
+    if Limits.wait(req) is .Some(seconds) {
+        fail http.Answered { answer: stinger.http.problem(429, "too_many_requests", "Too many requests. Try again later.").answer.with_header("Retry-After", "$seconds") }
+    }
+}
+
+priv fn resource_metadata(s: Settings) -> ResourceMetadata {
+    ResourceMetadata {
+        resource: s.resource(), authorization_servers: [s.issuer()], scopes_supported: [SCOPE], bearer_methods_supported: ["header"],
+        resource_name: s.name.clone(),
+    }
+}
+
+priv fn server_metadata(s: Settings) -> ServerMetadata {
+    let issuer = s.issuer()
+    ServerMetadata {
+        authorization_endpoint: "$issuer/oauth/authorize",
+        token_endpoint: "$issuer/oauth/token",
+        registration_endpoint: if s.dynamic_registration { .Some("$issuer/oauth/register") } else { .None },
+        revocation_endpoint: "$issuer/oauth/revoke",
+        scopes_supported: [SCOPE],
+        response_types_supported: ["code"],
+        response_modes_supported: ["query"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["none", "client_secret_basic", "client_secret_post"],
+        revocation_endpoint_auth_methods_supported: ["none", "client_secret_basic", "client_secret_post"],
+        client_id_metadata_document_supported: s.metadata_documents,
+        authorization_response_iss_parameter_supported: true,
+        issuer,
+    }
+}
+
+/// The access rules of [[Protocol]], mounted at the root.
+pub fn rules() -> Vec<stinger.http.Rule> { stinger.http.rules("", Protocol.Http.contract(), Protocol.access()) }
+
+/// Wraps `stinger.http.Stack`, to its left, and speaks to MCP clients the way their standards ask:
+/// errors in the form of OAuth and of JSON-RPC instead of problems, and answers that browser-based
+/// clients on other origins may read. Every other route passes as it is.
+///
+///     provide { Api.Http.App, stinger.http.Stack(rules, options), stinger.mcp.Front(settings) } { ... }
+pub layer Front(settings: Settings): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let is_endpoint = path == PATH
+        if !is_endpoint && !path.starts_with("/oauth/") && !path.starts_with("/.well-known/oauth-") { return http.App.handle(mut req) }
+        let origin = req.header("Origin") ?? ""
+        // People go to the authorization page, scripts do not. The rest uses no cookies, so that a
+        // page of any origin may call it does no harm. The endpoint has a list.
+        let open_to = if origin == "" || path == "/oauth/authorize" { "" }
+            else if !is_endpoint { "*" }
+            else if is_allowed_origin(settings, origin) { origin }
+            else { "" }
+        let res = if open_to != "" && req.method() is .Options { http.Response.empty(204) } else { standard(http.App.handle(mut req)) }
+        if open_to == "" { return res }
+        res = res.with_header("Access-Control-Allow-Origin", open_to)
+            .with_header("Access-Control-Expose-Headers", "WWW-Authenticate, MCP-Protocol-Version, Retry-After")
+            .with_added_header("Vary", "Origin")
+        if !(req.method() is .Options) { return res }
+        let asked = req.header("Access-Control-Request-Headers") ?? ""
+        res = res.with_header("Access-Control-Allow-Methods", "GET, POST, DELETE").with_header("Access-Control-Max-Age", "600")
+        if is_header_list(asked) { res.with_header("Access-Control-Allow-Headers", asked) } else { res }
+    }
+}
+
+priv fn is_header_list(text: str) -> bool {
+    if text == "" || text.len() > 1000 { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_alnum(text.byte(i)) && text.byte(i) != '-' && text.byte(i) != ',' && text.byte(i) != ' ' { return false } }
+    true
+}
+
+/// RFC 6749, section 5.2.
+@derive(std.Json)
+priv struct OAuthError { error: str, error_description: str }
+
+/// An error of the stack in the form that MCP clients read.
+priv fn standard(move res: http.Response) -> http.Response {
+    if res.status < 400 || res.content_type != http.PROBLEM_MEDIA_TYPE { return res }
+    let text = match res.body { .Text(t) => t.clone(), _ => "" }
+    let .Ok(p) = try std.json.decode<stinger.http.Problem>(text) else { return res }
+    let body = if p.code == WHOLE { p.detail } else {
+        let description = if p.detail == "" { p.title.clone() } else { p.detail.clone() }
+        std.json.encode(OAuthError { error: oauth_code(p), error_description: description })
+    }
+    http.Response { content_type: "application/json", body: .Text(body), ..res }
+}
+
+/// RFC 6749 knows a few codes, and clients decide by them. The others say by their status what
+/// they are.
+priv fn oauth_code(p: stinger.http.Problem) -> str {
+    match p.code {
+        "invalid_request" | "invalid_client" | "invalid_grant" | "invalid_scope" | "invalid_target" | "invalid_token"
+            | "unsupported_grant_type" | "invalid_redirect_uri" | "invalid_client_metadata" => p.code.clone(),
+        _ => if p.status == 429 || p.status == 503 { "temporarily_unavailable" } else if p.status >= 500 { "server_error" } else { "invalid_request" },
+    }
+}
