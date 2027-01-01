@@ -1,0 +1,67 @@
+/// Serves the file browser on a folder, to whoever can reach this machine's own address. Nobody signs
+/// in, so it is only for trying the page out.
+namespace files_example
+
+@derive(http.Api, stinger.http.Declared, stinger.shell.Pages)
+service Screens {
+    @http.get(path: "/files") @stinger.http.session
+    @http.query_params(folder)
+    @stinger.shell.page(label: "Files", icon: .Folder, primary)
+    fn files(folder: Option<str>) -> http.Response fails { http.Answered }
+}
+
+layer Screens.Live: Screens needs { stinger.files.Api, stinger.page.Assets } {
+    fn files(folder: Option<str>) -> http.Response fails { http.Answered } {
+        let page = stinger.files_page.load("/api/storage", "/files", folder ?? "")
+        stinger.shell.open_from<Drive, stinger.files_page.FilesPage>("/files", stinger.shell.Person { email: "ada@example.com" }, page, stinger.files_page.PROGRAM)
+    }
+}
+
+struct Drive {}
+impl stinger.shell.App for Drive { fn shell() -> stinger.shell.Config { .{ brand: "Drive", home: "/files", pages: Screens.pages("") } } }
+
+@derive(http.Api)
+service Site {
+    @http.mount(path: "/")
+    fn screens(mut r: http.At<Screens.Http.Routes>) -> http.Response
+    @http.mount(path: "/api/storage")
+    fn storage(mut r: http.At<stinger.files.Api.Http.Routes>) -> http.Response
+    @http.mount(path: "/assets")
+    fn assets(mut r: http.At<stinger.page.Files.Http.Routes>) -> http.Response
+}
+
+layer Site.Live: Site needs { Screens, stinger.files.Api, stinger.page.Files } {
+    fn screens(mut r: http.At<Screens.Http.Routes>) -> http.Response { Screens.Http.handle(mut r) }
+    fn storage(mut r: http.At<stinger.files.Api.Http.Routes>) -> http.Response { stinger.files.Api.Http.handle(mut r) }
+    fn assets(mut r: http.At<stinger.page.Files.Http.Routes>) -> http.Response { stinger.page.Files.Http.handle(mut r) }
+}
+
+layer Everybody: stinger.http.Auth {
+    fn identify(_req: http.Request) -> Option<stinger.http.Caller> fails { stinger.http.AuthUnavailable } { .Some(stinger.http.Caller { id: "ada" }) }
+}
+
+/// Takes the port and the folder for the files.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(.{}) } {
+        let args = std.os.args()
+        let port = if args.len() > 0 { std.num.parse_u16(args[0]) ?? 8091 } else { 8091 }
+        let root = if args.len() > 1 { args[1].clone() } else { ".stinger/files/stored" }
+        let rules = stinger.http.rules("", Screens.Http.contract(), Screens.access())
+        for part in [stinger.http.rules("/api/storage", stinger.files.Api.Http.contract(), stinger.files.Api.access()), stinger.http.rules("/assets", stinger.page.Files.Http.contract(), stinger.page.Files.access())] {
+            for rule in part { rules.push(rule.clone()) }
+        }
+        try {
+            provide {
+                stinger.page.Assets.Live([], ".stinger/files"), stinger.page.Files.Live,
+                Everybody, stinger.http.Current.Live, stinger.http.ErrorPages.None,
+                stinger.files.Files.Disk(root), stinger.files.Sender.Streaming(.{}), stinger.files.Api.Live,
+                Screens.Live, Site.Live, Site.Http.App, stinger.http.Stack(rules, .{}),
+            } { stinger.http.serve(port)? }
+            0
+        } catch {
+            stinger.http.BadRoutes { reason } => { std.sys.Stdio.eprintln(reason); 1 },
+            stinger.files.Fault.Unavailable { .. } | stinger.files.Fault.Missing | stinger.files.Fault.Changed | stinger.files.Fault.TooLong => { std.sys.Stdio.eprintln("the folder for files cannot be used"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$kind $path"); 1 },
+        }
+    }
+}
