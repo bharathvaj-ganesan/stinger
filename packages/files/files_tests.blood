@@ -88,18 +88,25 @@ test "files of others are not objects" {
     }
 }
 
-/// On Linux the limit is 4095 bytes, which the longest key does not reach.
+/// The limit of macOS is 1023 bytes, which the longest key passes by itself.
 @target(os: "macos")
-test "a path too long for the disk is refused and leaves nothing" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.new()?
-        defer dir.close()?
-        provide { Files.Disk(dir.path().clone()) } {
-            let deep = key("${"%%%/".repeat(255)}x")?
-            assert (try Files.put(deep, "x")) is .Err(.TooLong)
-            assert std.sys.Fs.list(dir.join(".partial")?)?.len() == 0
-            assert !std.sys.Fs.exists(dir.join("%25%25%25")?)?
-        }
+test "a path too long for the disk is refused and leaves nothing" { provide { std.sys.Host } { refuses_long_path("")? } }
+
+/// The limit of Linux is 4095 bytes, which the longest key passes only in a deep folder.
+@target(os: "linux")
+test "a path too long for the disk, in a deep folder, is refused and leaves nothing" {
+    provide { std.sys.Host } { refuses_long_path("/${"d".repeat(200)}".repeat(8))? }
+}
+
+fn refuses_long_path(below: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Fault, BadKey, std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    defer dir.close()?
+    let root = "${dir.path()}$below"
+    provide { Files.Disk(root) } {
+        let deep = key("${"%%%/".repeat(255)}x")?
+        assert (try Files.put(deep, "x")) is .Err(.TooLong)
+        assert std.sys.Fs.list("$root/.partial")?.len() == 0
+        assert !std.sys.Fs.exists("$root/%25%25%25")?
     }
 }
 

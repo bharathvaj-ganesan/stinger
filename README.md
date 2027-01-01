@@ -9,9 +9,24 @@ tools and the pages. There is no Node or npm in the framework or in the apps it 
 > **Pre-alpha. Not for production.** Everything will change. Blood itself is pre-alpha, and its cryptography and TLS are
 > unaudited. The server speaks plain HTTP: run it behind a proxy that terminates TLS.
 
-What exists today: a typed JSON API, pages written in Blood, accounts with sign-in, migrations, and a command that makes,
-develops and builds a project. `packages/` also has passkeys, jobs, files, AI, MCP and more, which a new project does not use
-yet. A full UI kit and an admin area come later.
+**In a new project you get** a typed JSON API, pages written in Blood, sign-in with a first-run setup, sessions that people can end,
+reviewed migrations on SQLite or PostgreSQL, a server that reloads while you work, and a release that is one program. These are
+connected too, mostly as an API whose pages are still to come:
+
+| Package | What |
+| --- | --- |
+| `jobs` | Background jobs and schedules, kept in the app's database |
+| `files` | File uploads and downloads, kept on disk |
+| `passkeys` | Signing in with passkeys |
+| `mcp` | An MCP server with OAuth and API keys, for AI agents |
+| `admin` | The server side of an internal area for super admins: errors, logs, overview |
+| `kv`, `limits`, `health`, `log`, `peer` | A key-value store and settings, rate limits, health checks, log redaction, client addresses |
+
+`stinger.start` joins them, and [its README](packages/start/README.md) lists the addresses and the settings.
+
+**To add yourself:** `ai`, calls to AI models, and `report`, exports to monitoring.
+
+**Not here yet:** a full UI kit, an app shell with settings, pages for the internal area, and generators.
 
 ## Try it
 
@@ -29,7 +44,7 @@ cd .. && stinger new shop && cd shop     # or: stinger new shop --db postgres
 stinger dev
 ```
 
-The server logs a path like `/setup?code=…`. Open it on <http://localhost:8080>, make the first account and add a todo.
+The server prints an address like `http://localhost:8080/setup?code=…`. Open it, make the first account and add a todo.
 Save a file, and the browser follows. For a server, `stinger build` makes one program, `bin/server`, that needs no other file.
 
 ## A route

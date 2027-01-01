@@ -58,6 +58,8 @@ const FRAMEWORK: [str; 16] = ["admin", "auth", "db", "files", "health", "http", 
 /// Writes the files of project `name` into the folder of that name.
 fn write_project(home: str, name: str, db: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     copy_folder(std.path.join(home, "examples/todos"), name, name, true)?
+    let naming = std.path.join(name, "app/name.blood")
+    std.sys.write_text(naming, read(naming)?.replace("\"Todos\"", std.json.encode(title_of(name))))?
     copy_folder(std.path.join(home, "templates/common"), name, name, true)?
     // Files of the database replace those of the example.
     copy_folder(std.path.join(home, "templates/$db"), name, name, true)?
@@ -65,6 +67,13 @@ fn write_project(home: str, name: str, db: str) needs { std.sys.Fs } fails { std
         copy_folder(std.path.join(home, "packages/$package"), std.path.join(name, "vendor/stinger/$package"), name, false)?
     }
     for file in ["LICENSE", "NOTICE"] { std.sys.write_text(std.path.join(name, "vendor/stinger/$file"), read(std.path.join(home, file))?)? }
+}
+
+/// `my-shop` is "My shop".
+fn title_of(name: str) -> str {
+    let parts = name.split("/")
+    let words = parts[parts.len() - 1].replace("-", " ").trim()
+    "${std.text.upper(words[0..1])}${words[1..]}"
 }
 
 /// Copies a folder. Files of the app get the project's name for `{{name}}`. Vendored packages leave

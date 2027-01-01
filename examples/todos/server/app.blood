@@ -12,7 +12,7 @@ pub fn migrations() -> Vec<sql.Migration> {
 /// super admin. Returns the exit status.
 fn run(args: Vec<str>, env: stinger.start.Env) -> u8
     needs { stinger.start.Machine, sql.Db } fails { sql.Error } {
-    let c = stinger.start.Config { name: "Todos", env: env.clone(), migrations: migrations() }
+    let c = stinger.start.Config { name: app.NAME.clone(), env: env.clone(), migrations: migrations() }
     if !args.is_empty() { return stinger.start.command(args, c)? }
     try { serve(c)? } catch {
         stinger.files.Fault.Unavailable { cause } => stinger.start.stop("FILES_DIR cannot be used: $cause."),
