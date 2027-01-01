@@ -29,6 +29,10 @@ pub fn security_headers() -> Vec<(str, str)> {
 pub service Guarded {
     /// The largest body the route takes. An unknown route has the default limit.
     fn max_body(route_id: u32) -> u64
+    /// Whether anyone may call the route. An unknown route counts as one that anyone may.
+    fn is_public(route_id: u32) -> bool
+    /// Whether the sender of `req` may call the route, judged by its headers.
+    fn admits(route_id: u32, req: http.Request) -> bool
 }
 
 /// Answers errors as pages for people who open an address in a browser, which asks for `text/html`.
@@ -52,6 +56,11 @@ pub layer Stack(rules: Vec<Rule>, options: Options): http.App, Guarded
     let access: Vec<Access> = resolve_access(router, rules)?
 
     fn max_body(route_id: u32) -> u64 { body_limit(router, route_id, options) }
+    fn is_public(route_id: u32) -> bool { route_id.to_u64() >= access.len() || access[route_id.to_u64()] is .Public }
+    fn admits(route_id: u32, req: http.Request) -> bool {
+        if route_id.to_u64() >= access.len() || access[route_id.to_u64()] is .Public { return true }
+        match try Auth.identify(req) { .Ok(.Some(caller)) => caller.admin || !(access[route_id.to_u64()] is .Admin), _ => false }
+    }
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
