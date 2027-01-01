@@ -1,7 +1,7 @@
 /// An example resource: its routes, its rules and its queries. `todos_page.blood` is its page.
 namespace app
 
-@derive(sql.Row, std.Json, Eq, Show)
+@derive(sql.Row, std.Json, std.JsonSchema, Eq, Show)
 struct Todo { id: str, title: str, done: bool, created_at: str }
 
 /// The form on the page shows the same limits that the API enforces.

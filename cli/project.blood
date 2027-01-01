@@ -52,12 +52,11 @@ fn test_project(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } fail
     status_of(start("blood", all, project_root()?, false)?)
 }
 
-/// The app itself knows its migrations and its database, so this builds it and asks it.
-fn run_db(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+/// The app itself knows its migrations and its database, so this builds it and asks it. On a server,
+/// where there is no project, `./server db ...` and `./server admin ...` do the same.
+fn run_app(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
     let root = project_root()?
     let built = start("blood", ["build", "server.main", "--dev", "-o", "bin/server"], root, true)?
     must_build(built, "The app does not build.")?
-    let all: Vec<str> = ["db"]
-    for a in args { all.push(a.clone()) }
-    status_of(start("./bin/server", all, root, false)?)
+    status_of(start("./bin/server", args, root, false)?)
 }

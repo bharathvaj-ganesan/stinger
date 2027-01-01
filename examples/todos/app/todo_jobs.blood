@@ -1,0 +1,26 @@
+/// The background job of the example. It runs at night, and an administrator can start it at any time.
+namespace app
+
+@derive(std.Json, Copy)
+pub struct OldTodos { pub days_to_keep: u64 = 30 }
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct DeletedTodos { pub deleted: i64 }
+
+@derive(stinger.jobs.Jobs)
+pub service TodoJobs {
+    /// Deletes todos that are done and were made more than `days_to_keep` days ago. A job may run more
+    /// than once, and doing this twice does no harm.
+    @stinger.jobs.job(name: "todo_cleanup", cron: "30 3 * * *")
+    fn cleanup(input: OldTodos, run: stinger.jobs.Run) -> DeletedTodos fails { sql.Error }
+}
+
+pub layer TodoJobs.Live: TodoJobs needs { sql.Db, std.sys.Clock, std.Log } {
+    fn cleanup(input: OldTodos, run: stinger.jobs.Run) -> DeletedTodos fails { sql.Error } {
+        let days = std.num.min(input.days_to_keep, 36_500).to_i64()
+        let before = std.time.format_rfc3339(.{ ns: std.sys.Clock.wall().ns - days * 86_400_000_000_000 })
+        let deleted = sql"DELETE FROM todos WHERE done = ${true} AND created_at < $before".exec()?
+        run.log(.Info, "Deleted old todos", [.Int("deleted", deleted)])
+        DeletedTodos { deleted }
+    }
+}

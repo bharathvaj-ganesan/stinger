@@ -13,8 +13,7 @@ pub struct NewUser {
 
 /// `next` asks for the accounts after these, if there may be more.
 @derive(std.Json)
-pub struct User.List { pub users: Vec<Me.Info>, @std.Json(omit_empty) pub next: str = "" }
-pub struct User {}
+pub struct Users.List { pub users: Vec<Me.Info>, @std.Json(omit_empty) pub next: str = "" }
 
 pub const KEY_HEADER: str = "X-Admin-Auth-Key"
 
@@ -23,7 +22,7 @@ pub const KEY_HEADER: str = "X-Admin-Auth-Key"
 pub service Users {
     @http.get(path: "/") @stinger.http.public
     @http.query_params(after) @http.request(req)
-    fn list(after: Option<str>, req: http.Request) -> User.List fails { http.Answered }
+    fn list(after: Option<str>, req: http.Request) -> Users.List fails { http.Answered }
 
     @http.post(path: "/", status: 201, max_body: 8192) @stinger.http.public
     @http.body(user) @http.request(req)
@@ -39,11 +38,11 @@ priv const PAGE: u64 = 100
 /// Without a `key`, the routes are as good as not there.
 pub layer Users.Live(key: Option<std.Redacted<str>>): Users
     needs { sql.Db, Passwords, Leaving, stinger.http.Current, std.sys.Clock, std.sys.Random, std.Log } {
-    fn list(after: Option<str>, req: http.Request) -> User.List fails { http.Answered } {
+    fn list(after: Option<str>, req: http.Request) -> Users.List fails { http.Answered } {
         check_key(key, req)?
         let from = after ?? ""
         let found = stinger.http.db(try sql"SELECT id, email, role, created_at FROM accounts WHERE id > $from ORDER BY id LIMIT $PAGE".query_as<Account>())?
-        User.List { users: [info_of(a) for a in found], next: if found.len() == PAGE { found[found.len() - 1].id.clone() } else { "" } }
+        Users.List { users: [info_of(a) for a in found], next: if found.len() == PAGE { found[found.len() - 1].id.clone() } else { "" } }
     }
 
     fn create(user: NewUser, req: http.Request) -> Me.Info fails { http.Answered } {

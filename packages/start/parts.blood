@@ -1,0 +1,99 @@
+/// The routes of the framework, at addresses that stay. Pages and programs rely on them.
+namespace stinger.start
+
+@derive(http.Api)
+priv service Parts {
+    /// `/login`, `/logout` and `/setup`.
+    @http.mount(path: "/")
+    fn sign_in(mut r: http.At<stinger.auth.Pages.Http.Routes>) -> http.Response
+    /// `/health` and `/ready`.
+    @http.mount(path: "/")
+    fn health(mut r: http.At<stinger.health.Health.Http.Routes>) -> http.Response
+    /// `/mcp`, `/oauth/*` and `/.well-known/*`.
+    @http.mount(path: "/")
+    fn mcp(mut r: http.At<stinger.mcp.Protocol.Http.Routes>) -> http.Response
+    @http.mount(path: "/assets")
+    fn assets(mut r: http.At<stinger.page.Files.Http.Routes>) -> http.Response
+    @http.mount(path: "/api/me")
+    fn me(mut r: http.At<stinger.auth.Me.Http.Routes>) -> http.Response
+    @http.mount(path: "/api/users")
+    fn users(mut r: http.At<stinger.auth.Users.Http.Routes>) -> http.Response
+    @http.mount(path: "/api/passkeys")
+    fn passkeys(mut r: http.At<stinger.passkeys.Passkeys.Http.Routes>) -> http.Response
+    @http.mount(path: "/api/passkeys/ceremony")
+    fn ceremonies(mut r: http.At<stinger.passkeys.Ceremonies.Http.Routes>) -> http.Response
+    /// `/api/files` and `/api/folders`.
+    @http.mount(path: "/api")
+    fn files(mut r: http.At<stinger.files.Api.Http.Routes>) -> http.Response
+    @http.mount(path: "/api/mcp")
+    fn connections(mut r: http.At<stinger.mcp.Connections.Http.Routes>) -> http.Response
+    @http.mount(path: "/admin/api/settings")
+    fn settings(mut r: http.At<stinger.kv.Settings.Http.Routes>) -> http.Response
+    @http.mount(path: "/admin/api/jobs")
+    fn jobs(mut r: http.At<stinger.jobs.Admin.Http.Routes>) -> http.Response
+    @http.mount(path: "/admin/api")
+    fn admin(mut r: http.At<stinger.admin.Admin.Http.Routes>) -> http.Response
+}
+
+priv fn part_rules() -> Vec<stinger.http.Rule> {
+    let all: Vec<stinger.http.Rule> = []
+    for part in [
+        stinger.http.rules("", stinger.auth.Pages.Http.contract(), stinger.auth.Pages.access()),
+        stinger.http.rules("", stinger.health.Health.Http.contract(), stinger.health.Health.access()),
+        stinger.mcp.rules(),
+        stinger.http.rules("/assets", stinger.page.Files.Http.contract(), stinger.page.Files.access()),
+        stinger.http.rules("/api/me", stinger.auth.Me.Http.contract(), stinger.auth.Me.access()),
+        stinger.http.rules("/api/users", stinger.auth.Users.Http.contract(), stinger.auth.Users.access()),
+        stinger.http.rules("/api/passkeys", stinger.passkeys.Passkeys.Http.contract(), stinger.passkeys.Passkeys.access()),
+        stinger.http.rules("/api/passkeys/ceremony", stinger.passkeys.Ceremonies.Http.contract(), stinger.passkeys.Ceremonies.access()),
+        stinger.http.rules("/api", stinger.files.Api.Http.contract(), stinger.files.Api.access()),
+        stinger.mcp.account_rules("/api/mcp"),
+        stinger.http.rules("/admin/api/settings", stinger.kv.Settings.Http.contract(), stinger.kv.Settings.access()),
+        stinger.jobs.admin_rules("/admin/api/jobs"),
+        stinger.http.rules("/admin/api", stinger.admin.Admin.Http.contract(), stinger.admin.Admin.access()),
+    ] { for rule in part { all.push(rule.clone()) } }
+    all
+}
+
+priv layer PartsLive(on: Features): Parts
+    needs {
+        stinger.auth.Pages, stinger.auth.Me, stinger.auth.Users, stinger.health.Health, stinger.mcp.Protocol, stinger.mcp.Connections, stinger.page.Files,
+        stinger.passkeys.Passkeys, stinger.passkeys.Ceremonies, stinger.files.Api, stinger.kv.Settings, stinger.jobs.Admin, stinger.admin.Admin,
+    } {
+    fn sign_in(mut r: http.At<stinger.auth.Pages.Http.Routes>) -> http.Response { stinger.auth.Pages.Http.handle(mut r) }
+    fn health(mut r: http.At<stinger.health.Health.Http.Routes>) -> http.Response { stinger.health.Health.Http.handle(mut r) }
+    fn mcp(mut r: http.At<stinger.mcp.Protocol.Http.Routes>) -> http.Response { if on.mcp { stinger.mcp.Protocol.Http.handle(mut r) } else { absent() } }
+    fn assets(mut r: http.At<stinger.page.Files.Http.Routes>) -> http.Response { stinger.page.Files.Http.handle(mut r) }
+    fn me(mut r: http.At<stinger.auth.Me.Http.Routes>) -> http.Response { stinger.auth.Me.Http.handle(mut r) }
+    fn users(mut r: http.At<stinger.auth.Users.Http.Routes>) -> http.Response { stinger.auth.Users.Http.handle(mut r) }
+    fn passkeys(mut r: http.At<stinger.passkeys.Passkeys.Http.Routes>) -> http.Response { if on.passkeys { stinger.passkeys.Passkeys.Http.handle(mut r) } else { absent() } }
+    fn ceremonies(mut r: http.At<stinger.passkeys.Ceremonies.Http.Routes>) -> http.Response { if on.passkeys { stinger.passkeys.Ceremonies.Http.handle(mut r) } else { absent() } }
+    fn files(mut r: http.At<stinger.files.Api.Http.Routes>) -> http.Response { if on.files { stinger.files.Api.Http.handle(mut r) } else { absent() } }
+    fn connections(mut r: http.At<stinger.mcp.Connections.Http.Routes>) -> http.Response { if on.mcp { stinger.mcp.Connections.Http.handle(mut r) } else { absent() } }
+    fn settings(mut r: http.At<stinger.kv.Settings.Http.Routes>) -> http.Response { stinger.kv.Settings.Http.handle(mut r) }
+    fn jobs(mut r: http.At<stinger.jobs.Admin.Http.Routes>) -> http.Response { stinger.jobs.Admin.Http.handle(mut r) }
+    fn admin(mut r: http.At<stinger.admin.Admin.Http.Routes>) -> http.Response { stinger.admin.Admin.Http.handle(mut r) }
+}
+
+priv fn absent() -> http.Response { stinger.http.problem(404, "not_found", "").answer }
+
+/// Adds these routes to those of the app, which keep their numbers.
+priv layer WithParts: http.App needs { http.App, Parts } fails { BadStart } {
+    let first: u32 = count_routes()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        let _ = Parts.Http.Routes.register(mut b, first)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200 || req.route_id < first { return http.App.handle(mut req) }
+        let (table, _) = Parts.Http.Routes.layout(first, 0)
+        let at = http.internal.take_at(mut req, move table)
+        let res = Parts.Http.handle(mut at)
+        req = http.internal.into_request(move at)
+        res
+    }
+}
+
+priv fn count_routes() -> u32 needs { http.App } fails { BadStart } {
+    (http.compile_app() catch { e => fail BadStart { reason: "$e" } }).len().to_u32()
+}

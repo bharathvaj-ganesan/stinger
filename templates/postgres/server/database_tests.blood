@@ -5,8 +5,8 @@ namespace server
 @tag("postgres")
 test "the app" {
     provide { std.sys.Host, std.Log.Null, crypto.awslc.Sys, crypto.awslc.Live, tls.Unaudited } {
-        let pool = sql.pg.Pool.open_url(app.load_settings()?.database_url)?
+        let pool = sql.pg.Pool.open_url(stinger.start.Env.load()?.database_url)?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), stinger.db.TestDb(app.migrations()) } { app.checks()? }
+        provide { sql.pg.Pooled(pool), stinger.db.TestDb(migrations()) } { app.checks()? }
     }
 }
