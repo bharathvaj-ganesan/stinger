@@ -154,12 +154,15 @@ priv fn recover() -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { sql.Er
     recovered
 }
 
-/// Deletes completed and cancelled jobs that ended long ago, with their logs. Failed jobs stay until
-/// someone deletes them.
-priv fn clean_up(keep_days: u64) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let before = now_ms() - std.num.min(keep_days, 36_500).to_i64() * 86_400_000
+/// Deletes jobs that ended long ago, with their logs. Failed ones have days of their own, so that
+/// somebody can look at them.
+priv fn clean_up(keep_days: u64, keep_failed_days: u64) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
     let gone = 0u64
-    for state in ["completed", "cancelled"] { gone += delete_where(sql"state = $state AND finished_at < $before")? }
+    for (state, days) in [("completed", keep_days), ("cancelled", keep_days), ("failed", keep_failed_days)] {
+        let before = now - std.num.min(days, 36_500).to_i64() * 86_400_000
+        gone += delete_where(sql"state = $state AND finished_at < $before")?
+    }
     gone
 }
 
@@ -177,8 +180,8 @@ priv fn delete_where(what: sql.Query) -> u64 needs { sql.Db } fails { sql.Error 
 /// PostgreSQL has no NUL character and refuses a statement that carries one.
 priv fn no_nul(text: str) -> str { text.replace("\0", "") }
 
-/// What a handler said, short enough to show in a page.
+/// What a handler said, without secrets and short enough to show in a page.
 priv fn clean(text: str) -> str {
-    let out = no_nul(text)
+    let out = no_nul(stinger.log.redact(text))
     if out.len() <= MAX_TEXT { out } else { "${out[0..out.floor_char_boundary(MAX_TEXT)].clone()}..." }
 }

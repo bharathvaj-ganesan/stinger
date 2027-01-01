@@ -100,8 +100,12 @@ provide {
 - Time is the clock of each process. Servers that share a queue need clocks that agree to within a small part of the shortest
   timeout.
 
-Completed and cancelled jobs are deleted with their logs after `keep_days`, seven by default. Failed ones stay until someone
-deletes them.
+Completed and cancelled jobs are deleted with their logs after `keep_days`, seven by default, and failed
+ones after `keep_failed_days`, 90 by default.
+
+Log lines and errors are stored without the secrets that `stinger.log.redact` knows. The **input and output of a job are
+stored as they are**, and administrators and everyone with a copy of the database can read them: pass the ID of a secret,
+not the secret.
 
 ## Schedules
 
