@@ -22,7 +22,7 @@ layer Screens.Live: Screens needs { stinger.page.Assets, sql.Db, stinger.http.Cu
 struct Shop {}
 
 impl stinger.shell.App for Shop {
-    fn shell() -> stinger.shell.Config { .{ brand: "Todos", pages: Screens.pages("") } }
+    fn shell() -> stinger.shell.Config { .{ brand: NAME, pages: Screens.pages("") } }
 }
 
 @derive(http.Api)

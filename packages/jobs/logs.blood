@@ -3,14 +3,15 @@ namespace stinger.jobs
 /// Writes a line for the job to its log in the database and to the log of the program. `Debug` and
 /// `Trace` only go to the latter. Inside a transaction (`sql.InTx`) the line is part of it.
 ///
-/// Losing a line does not fail the job.
+/// Secrets are taken out first, as `stinger.log.redact` knows them, because the lines stay in the
+/// database and administrators read them. Losing a line does not fail the job.
 pub fn Run.log(run: Run, level: std.log.Level, message: str, fields: [std.log.Field] = [])
     needs { sql.Db, std.sys.Clock, std.Log } {
     let about: Vec<std.log.Field> = [.Str("job", run.name), .Str("job_id", run.job_id)]
     for f in fields { about.push(f) }
     std.Log.log(level, "stinger.jobs", message, about)
     if level is .Trace | .Debug { return }
-    if (try store_log(run.job_id, level, clean(message), fields_json(fields), now_ms())) is .Err(e) {
+    if (try store_log(run.job_id, level, clean(message), fields_json(stinger.log.redact_fields(fields)), now_ms())) is .Err(e) {
         let reason = "$e"
         std.Log.log(.Warn, "stinger.jobs", "a log line was not stored", [.Str("job_id", run.job_id), .Str("reason", reason)])
     }
@@ -31,14 +32,13 @@ priv fn store_log(job_id: str, level: std.log.Level, message: str, data: str, no
     }
 }
 
-priv fn fields_json(fields: [std.log.Field]) -> str {
+priv fn fields_json(fields: [std.log.OwnedField]) -> str {
     let parts: Vec<str> = []
     for f in fields {
-        let value = match f {
-            .Str(_, v) => std.json.encode(v.to_owned()), .Int(_, v) => "$v", .Uint(_, v) => "$v",
-            .Float(_, v) => std.json.encode(v), .Bool(_, v) => "$v",
+        let value = match f.value {
+            .Str(v) => std.json.encode(no_nul(v)), .Int(v) => "$v", .Uint(v) => "$v", .Float(v) => std.json.encode(v), .Bool(v) => "$v",
         }
-        parts.push("${std.json.encode(f.key().to_owned())}:$value")
+        parts.push("${std.json.encode(f.key)}:$value")
     }
     "{${std.text.join(parts, ",")}}"
 }

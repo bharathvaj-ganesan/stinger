@@ -45,7 +45,7 @@ test "a project is complete and named" {
         defer dir.close() ?? ()
         let home = dir.join("home")?
         for (path, text) in [
-            ("examples/todos/app/todos.blood", "namespace app\n"), ("examples/todos/server/main.blood", "// sqlite\n"),
+            ("examples/todos/app/todos.blood", "namespace app\n"), ("examples/todos/app/name.blood", "const NAME: str = \"Todos\"\n"), ("examples/todos/server/main.blood", "// sqlite\n"),
             ("templates/common/dot-gitignore", "/bin/\n"), ("templates/common/README.md", "# {{name}}\n"),
             ("templates/sqlite/dot-env", "DATABASE_URL=app.db\n"), ("templates/postgres/server/main.blood", "// postgres\n"), ("templates/postgres/dot-env", "DATABASE_URL={{name}}\n"),
             ("packages/auth/a.blood", ""), ("packages/shell/shell.css", ""), ("packages/page/app.js", "// {{name}}\n"), ("packages/ui/stinger.css", ""),
@@ -58,7 +58,7 @@ test "a project is complete and named" {
         let lite = dir.join("lite")?
         write_project(home, lite, "sqlite")?
         for (path, text) in [
-            ("app/todos.blood", "namespace app\n"), ("server/main.blood", "// sqlite\n"), (".gitignore", "/bin/\n"), (".env", "DATABASE_URL=app.db\n"),
+            ("app/todos.blood", "namespace app\n"), ("app/name.blood", "const NAME: str = \"Lite\"\n"), ("server/main.blood", "// sqlite\n"), (".gitignore", "/bin/\n"), (".env", "DATABASE_URL=app.db\n"),
             ("vendor/stinger/page/app.js", "// {{name}}\n"), ("vendor/stinger/NOTICE", "Groot\n"),
         ] { assert read("$lite/$path")? == text }
         assert !std.sys.Fs.exists("$lite/vendor/stinger/http/http_tests.blood")?
@@ -69,4 +69,9 @@ test "a project is complete and named" {
         assert read("$large/server/main.blood")? == "// postgres\n"
         assert read("$large/README.md")? == "# $large\n"
     }
+}
+
+test "a name becomes what people read" {
+    assert title_of("shop") == "Shop"
+    assert title_of("my-2nd-shop") == "My 2nd shop"
 }

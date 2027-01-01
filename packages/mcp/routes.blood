@@ -77,6 +77,8 @@ pub layer Protocol.Live(settings: Settings): Protocol
     let _checked: () = check_setup(settings)?
     let swept: std.sync.Mutex<i64> = std.sync.Mutex.new(-60)
     defer close_swept(move swept)
+    let library: Library = open_library()
+    defer close_library(move library)
 
     fn message(req: http.Request) -> http.Response fails { http.Answered } { serve(settings, req)? }
     fn listen(req: http.Request) -> http.Response fails { http.Answered } { serve(settings, req)? }
@@ -90,7 +92,7 @@ pub layer Protocol.Live(settings: Settings): Protocol
         check_limit(req)?
         sweep_sometimes(swept)
         let query = std.bytes.to_str(req.query()) catch { _ => fail stinger.http.problem(400, "invalid_request", "The query is not text.") }
-        http.Response.empty(302).with_header("Location", authorize(settings, query)?)
+        http.Response.empty(302).with_header("Location", authorize(settings, library, query)?)
     }
     fn token(req: http.Request) -> Tokens fails { http.Answered } {
         check_limit(req)?

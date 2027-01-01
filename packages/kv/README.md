@@ -53,7 +53,6 @@ provide {
   that is in `Proxies`.
 - Hops in `X-Forwarded-For` that are not plain addresses, such as `1.2.3.4:5678`, are not believed, and the proxy counts
   as the client. Groot takes them as they are, which gives a client a new count for every port.
-- `Store` is a service. One that only says yes or no, as Cloudflare's does, leaves the other fields out, and the headers with them.
 
 ## stinger.health
 

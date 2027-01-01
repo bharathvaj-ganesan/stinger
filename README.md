@@ -9,9 +9,22 @@ tools and the pages. There is no Node or npm in the framework or in the apps it 
 > **Pre-alpha. Not for production.** Everything will change. Blood itself is pre-alpha, and its cryptography and TLS are
 > unaudited. The server speaks plain HTTP: run it behind a proxy that terminates TLS.
 
-What exists today: a typed JSON API, pages written in Blood, accounts with sign-in, migrations, and a command that makes,
-develops and builds a project. `packages/` also has passkeys, jobs, files, AI, MCP and more, which a new project does not use
-yet. A full UI kit and an admin area come later.
+**In a new project you get** a typed JSON API, pages written in Blood, sign-in with a first-run setup, reviewed migrations
+on SQLite or PostgreSQL, a server that reloads while you work, and a release that is one program.
+
+**In `packages/`, working and tested on their own, but not connected in a new project yet:**
+
+| Package | What |
+| --- | --- |
+| `jobs` | Background jobs and schedules, kept in the app's database |
+| `files` | File uploads and downloads, kept on disk |
+| `passkeys` | Signing in with passkeys |
+| `ai` | Calls to AI models |
+| `mcp` | An MCP server with OAuth, for AI agents |
+| `admin` | The server side of an internal area: errors, logs, overview |
+| `kv`, `limits`, `health`, `log`, `report`, `peer` | A key-value store and settings, rate limits, health checks, log redaction, exports to monitoring, client addresses |
+
+**Not here yet:** a full UI kit, an app shell with settings, pages for the internal area, and generators.
 
 ## Try it
 
