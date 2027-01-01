@@ -47,8 +47,8 @@ export async function start(base, shots) {
       if (exceptionDetails) throw new Error(`${code}: ${exceptionDetails.exception?.description ?? exceptionDetails.text}`)
       return result.value
     }
-    const until = async (code, what = code) => {
-      for (let i = 0; i < 200; i++) {
+    const until = async (code, what = code, seconds = 10) => {
+      for (const end = Date.now() + seconds * 1000; Date.now() < end;) {
         if (await run(code).catch(() => false)) return
         await new Promise(r => setTimeout(r, 50))
       }
@@ -80,10 +80,11 @@ export async function start(base, shots) {
   }
   const stop = async () => {
     const ended = new Promise(resolve => browser.once('exit', resolve))
-    socket.close()
+    await sending('Browser.close').catch(() => {})
+    await Promise.race([ended, new Promise(resolve => setTimeout(resolve, 5000))])
     browser.kill()
-    await ended
-    rmSync(profile, { recursive: true, force: true, maxRetries: 5 })
+    // Chrome's helpers may write for a moment longer. What stays is in the temporary folder.
+    try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) } catch { }
   }
   return { tab, step, stop }
 }

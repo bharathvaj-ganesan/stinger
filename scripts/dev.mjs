@@ -8,6 +8,8 @@ import { start } from './chrome.mjs'
 
 const [base, setupPath, project] = process.argv.slice(2)
 const { tab, step, stop } = await start(base)
+// A rebuild can take a minute on a busy machine.
+const rebuilt = (t, code) => t.until(code, code, 180)
 const edit = (file, from, to) => {
   const path = join(project, file), text = readFileSync(path, 'utf8')
   assert.ok(text.includes(from), `${file} has no ${from}`)
@@ -26,12 +28,12 @@ try {
     expect('ERR_CONNECTION_REFUSED')
     await t.click('.add input'); await t.type('half a thought')
     edit('app/todos_page.blood', '<h1>Todos</h1>', '<h1>Plans</h1>')
-    await t.until(`document.querySelector('h1').textContent === 'Plans' && 'ready' in document.body.dataset`)
+    await rebuilt(t, `document.querySelector('h1').textContent === 'Plans' && 'ready' in document.body.dataset`)
     assert.equal(await t.run(`document.querySelector('.add input').value`), 'half a thought')
   })
   await step('a broken build is shown, and the last good server goes on', async () => {
     edit('app/todos_page.blood', '<h1>Plans</h1>', '<h1>${s.nothing}</h1>')
-    await t.until(`document.querySelector('.build-error')?.textContent.includes('nothing')`)
+    await rebuilt(t, `document.querySelector('.build-error')?.textContent.includes('nothing')`)
     await t.click('.add button')
     await t.until(`document.querySelector('.list .text')?.textContent === 'half a thought'`)
   })
@@ -41,12 +43,12 @@ try {
     edit('app/todos_page.blood', '<h1>${s.nothing}</h1>', '<h1>Again</h1>')
     edit('app/todos_page.blood', '    email: str,', '    email: str,\n    /// New.\n    greeting: str,')
     edit('app/routes.blood', 'TodosPage { email', 'TodosPage { greeting: "hi", email')
-    await t.until(`document.querySelector('h1').textContent === 'Again' && !document.querySelector('.build-error') && 'ready' in document.body.dataset`)
+    await rebuilt(t, `document.querySelector('h1').textContent === 'Again' && !document.querySelector('.build-error') && 'ready' in document.body.dataset`)
     assert.equal(await t.run(`document.querySelector('.add input').value`), '')
   })
   await step('a migration that loses data is not applied by saving a file', async expect => {
     edit('app/migrations.blood', '    ]\n}', '        sql.Migration { version: 3, name: "drop", up: "DROP TABLE todos;" },\n    ]\n}')
-    await t.until(`document.querySelector('.build-error')?.textContent.includes('needs approval')`)
+    await rebuilt(t, `document.querySelector('.build-error')?.textContent.includes('needs approval')`)
     assert.equal(await t.run(`fetch('/api/todos').then(r => r.status)`), 200)
   })
   console.log('dev: passed')
