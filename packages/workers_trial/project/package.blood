@@ -1,3 +1,0 @@
-/// Names the program of the project. Without it, Blood lets no other package use `app`, because
-/// `app.main` provides the whole machine.
-Package { name: "project", entry: "app.main" }

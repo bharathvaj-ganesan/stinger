@@ -39,11 +39,11 @@ fn serve(settings: Settings)
     let proxies = stinger.limits.Proxies.parse([p.trim() for p in settings.trusted_proxies.split(",") if p.trim() != ""])?
     provide {
         stinger.page.Assets.Live(built_assets(), ".stinger/web"), stinger.page.Files.Live, stinger.http.Streams.None,
-        stinger.http.Current.Live, stinger.ui.ErrorPages("Todos", "/login"),
+        stinger.http.Current.Live, stinger.ui.ErrorPages(NAME, "/login"),
         // Who a request comes from, and how often it came. Nobody may guess passwords for long.
         stinger.limits.Peer.Socket, stinger.limits.Client.Behind(proxies), stinger.limits.Store.Memory(100_000),
         // Two hashes at once keep memory safe when many people sign in. Few wait, the others try again.
-        stinger.auth.Passwords.Argon2(stinger.auth.STRONG, 2), stinger.auth.Sessions, stinger.auth.Pages.Live("Todos"),
+        stinger.auth.Passwords.Argon2(stinger.auth.STRONG, 2), stinger.auth.Sessions, stinger.auth.Pages.Live(NAME),
         Todos.Sql, Site.Live, Site.Http.App, stinger.limits.Limited([stinger.auth.sign_in_limit()]),
         stinger.http.Stack(access_rules(), .{ quiet: ["/assets/news"] }),
     } { stinger.http.serve_with_peers(settings.port)? }

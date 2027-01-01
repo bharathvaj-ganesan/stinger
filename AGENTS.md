@@ -29,6 +29,9 @@ DATABASE_URL=postgres://... scripts/smoke.sh postgres      # needs an empty data
 blood build stinger.cli.main -o bin/stinger
 ```
 
+CI runs on Linux x64 only. macOS arm64 is supported but not in CI: run these commands on a Mac by hand, above all after a
+change to files, processes, sockets or the build. Do not add a macOS job.
+
 The PostgreSQL tests use `STINGER_TEST_DATABASE_URL`, by default this disposable server:
 
 ```sh
@@ -38,8 +41,8 @@ docker run -d --rm --name stinger-test-pg -e POSTGRES_PASSWORD=stinger -p 127.0.
 ## Rules
 
 - No Node, no npm, no code from Moskito. Build on Blood's packages before writing something new.
-- Reach the clock, network, files, database and randomness only through services (`needs`), so that another runtime can
-  provide them. Only `main` and tests provide host layers.
+- Reach the clock, network, files, database and randomness only through services (`needs`), so that tests can
+  provide their own. Only `main` and tests provide host layers.
 - Features are services with layers. Callback types cannot carry `needs`.
 - A service that an app implements with a database must not be `shareable`: `sql.Db` is not, and Blood refuses the layer.
 - Every behavior of the database is tested on SQLite and on PostgreSQL. Tag the latter `@tag("postgres")`.

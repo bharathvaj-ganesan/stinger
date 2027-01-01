@@ -28,19 +28,19 @@ pub struct Limit {
     pub by: By = .Address,
 }
 
-/// What a store says about one request. One that cannot tell the rest leaves it out.
+/// What a store says about one request.
 @derive(Copy, Eq, Show)
 pub struct Verdict {
     pub allowed: bool,
     /// Requests left right now.
-    pub remaining: Option<u64> = .None,
+    pub remaining: u64 = 0,
     /// Seconds until the whole limit is there again.
-    pub reset_s: Option<u64> = .None,
+    pub reset_s: u64 = 0,
     /// Seconds until one more request would pass.
     pub retry_s: Option<u64> = .None,
 }
 
-/// Where requests are counted. Another runtime provides its own.
+/// Where requests are counted.
 pub service Store {
     /// Counts one request of `key` and says whether it may pass. Code may also call it for what is
     /// not a request, such as failed logins of one account. An impossible limit refuses everything.
@@ -103,8 +103,8 @@ priv fn Buckets.hit(mut b: Buckets, limit: Limit, id: u64, now: u64, max_keys: u
     let left = if shared { b.others.available_tokens(now) } else { b.known.available_tokens(id, now) }
     Verdict {
         allowed: decision.is_allowed(),
-        remaining: .Some(left),
-        reset_s: .Some(((limit.max - left) * limit.window_s + limit.max - 1) / limit.max),
+        remaining: left,
+        reset_s: ((limit.max - left) * limit.window_s + limit.max - 1) / limit.max,
         retry_s: match decision { .Denied { retry_after_ns } => .Some((retry_after_ns - 1) / ratelimit.NS_PER_SEC + 1), _ => .None },
     }
 }
@@ -133,10 +133,8 @@ pub layer Limited(limits: Vec<Limit>): http.App needs { http.App, Store, Client,
         for i in by_route[id] {
             let v = Store.hit(limits[i], count_key(limits[i].by, req))
             if !v.allowed { return with_headers(refused(v), limits[i], v) }
-            if v.remaining is .Some(left) {
-                let closer = match tightest { .Some((_, t)) => left < (t.remaining ?? 0), .None => true }
-                if closer { tightest = .Some((i, v)) }
-            }
+            let closer = match tightest { .Some((_, t)) => v.remaining < t.remaining, .None => true }
+            if closer { tightest = .Some((i, v)) }
         }
         let res = http.App.handle(mut req)
         match tightest { .Some((i, v)) => with_headers(move res, limits[i], v), .None => res }
@@ -154,9 +152,7 @@ priv fn refused(v: Verdict) -> http.Response {
 }
 
 priv fn with_headers(move res: http.Response, limit: Limit, v: Verdict) -> http.Response {
-    if v.remaining is .Some(left) { res = res.with_header("RateLimit-Limit", "${limit.max}").with_header("RateLimit-Remaining", "$left") }
-    if v.reset_s is .Some(s) { res = res.with_header("RateLimit-Reset", "$s") }
-    res
+    res.with_header("RateLimit-Limit", "${limit.max}").with_header("RateLimit-Remaining", "${v.remaining}").with_header("RateLimit-Reset", "${v.reset_s}")
 }
 
 /// Finds the limits of each route, and refuses what cannot work or matches nothing.

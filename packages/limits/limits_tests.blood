@@ -119,21 +119,6 @@ test "several limits on a route all count, and the closest is shown" {
     }
 }
 
-/// Only says yes or no, as the binding of Cloudflare does.
-layer Store.Terse: Store { fn hit(_limit: Limit, key: str) -> Verdict { Verdict { allowed: key != "address 6.6.6.6" } } }
-
-test "a store that knows only yes and no" {
-    provide { stinger.http.ErrorPages.None, std.sys.Clock.Test, std.sys.Random.Fixed, std.Log.Null, stinger.http.Current.Live, stinger.http.Auth.Nobody, Peer.Named, Client.Behind(trusting([])),
-        Store.Terse, Demo.Live, Demo.Http.App, Limited([login_limit()]), stinger.http.Stack(access(), .{}) } {
-        let ok = from("1.1.1.1", .Post, "/login")
-        assert ok.status == 200
-        assert header(ok, "RateLimit-Limit") == "none"
-        let no = from("6.6.6.6", .Post, "/login")
-        assert no.status == 429
-        assert header(no, "Retry-After") == "none"
-    }
-}
-
 fn opens_with(limits: Vec<Limit>) -> str needs { http.App, Store, Client, stinger.http.Current } {
     try { provide { Limited(limits) } { "answers ${http.call(.Get, "/free").status}" } } catch { BadLimits { reason } => reason }
 }

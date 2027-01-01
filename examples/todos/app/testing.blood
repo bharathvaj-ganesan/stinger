@@ -16,7 +16,7 @@ pub fn checks() needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log, crypto.C
     provide { stinger.page.Assets.None, stinger.http.Current.Live } {
         provide {
             NoProxies, stinger.limits.Store.Memory(100),
-            stinger.ui.ErrorPages("Todos", "/login"), TestAuth, stinger.auth.Passwords.Argon2(stinger.auth.CHEAP, 1), stinger.auth.Pages.Live("Todos"),
+            stinger.ui.ErrorPages(NAME, "/login"), TestAuth, stinger.auth.Passwords.Argon2(stinger.auth.CHEAP, 1), stinger.auth.Pages.Live(NAME),
             stinger.page.Files.Live, Todos.Sql, Site.Live, Site.Http.App, stinger.http.Stack(access_rules(), .{}),
         } {
             todos_work()?

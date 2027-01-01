@@ -86,6 +86,8 @@ call 422 POST /login "${here[@]}" -d 'email=ada@example.com&password=wrong'
 call 303 POST /login "${here[@]}" -d 'email=ada@example.com&password=correct horse'
 token=$(sed -n 's/^Set-Cookie: session=\([^;]*\);.*/\1/p' answer.txt)
 [ -n "$token" ]
+for _ in 1 2 3 4 5; do call 422 POST /login "${here[@]}" -d 'email=eve@example.com&password=guess' >/dev/null; done
+call 429 POST /login "${here[@]}" -d 'email=eve@example.com&password=guess'
 
 say "the API creates, reads, updates, deletes and lists"
 auth=(-H "Authorization: Bearer $token")
@@ -159,6 +161,7 @@ if [ "$db" = sqlite ]; then
   ./server 2>server.log & server=$!
   answers 20
   call 200 GET "/setup"
+  has '<p class="brand">Release</p>' <answer.txt
   for file in $(grep -o '/assets/[^"]*' answer.txt); do
     curl -sS -o /dev/null -w "$file %{http_code}, %{size_download} bytes\n" -H 'Accept-Encoding: br, gzip' "http://localhost:$port$file" | tee file.txt
     has " 200," <file.txt
