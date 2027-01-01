@@ -1,0 +1,114 @@
+namespace stinger.health
+
+/// A database that is away, as its error would look if it told more than it should.
+layer Db.Away: sql.Db needs { sql.Db } {
+    fn run(_scope: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail .Connection }
+    ..
+}
+
+fn rules() -> Vec<stinger.http.Rule> { stinger.http.rules("", Health.Http.contract(), Health.access()) }
+
+fn body_of(path: str) -> str needs { http.App } {
+    let res = http.call(.Get, path, "X-Request-Id: r")
+    match res.body { .Text(t) => "${res.status} $t", _ => "${res.status}" }
+}
+
+fn answers_while_it_serves() needs { http.App } {
+    assert body_of("/health") == "200 {\"status\":\"ok\"}"
+    assert body_of("/ready") == "200 {\"status\":\"ready\"}"
+}
+
+test "probes on sqlite" {
+    provide { stinger.http.TestHost, sql.sqlite.Memory } {
+        provide { stinger.http.Auth.Nobody, Shutdown.Live, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}) } {
+            answers_while_it_serves()
+            Shutdown.start()
+            let stopping = "503 {\"status\":503,\"code\":\"shutting_down\",\"title\":\"Service Unavailable\",\"request_id\":\"r\"}"
+            assert body_of("/health") == stopping
+            assert body_of("/ready") == stopping
+        }
+    }
+}
+
+test "a database that is away fails ready, not health, and nobody is told why" {
+    let lines = log.Ring.Buffer.new(8)
+    defer lines.close()
+    provide { std.sys.Host } {
+        provide {
+            sql.sqlite.Memory, Db.Away, std.Log.Null, log.Ring(lines), stinger.http.Current.Live,
+            stinger.http.Auth.Nobody, Shutdown.Live, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}),
+        } {
+            assert body_of("/health") == "200 {\"status\":\"ok\"}"
+            assert body_of("/ready") == "503 {\"status\":503,\"code\":\"not_ready\",\"title\":\"Service Unavailable\",\"request_id\":\"r\"}"
+            assert "${lines.snapshot()}".contains("database: Error.Connection")
+        }
+    }
+}
+
+@tag("postgres")
+test "probes on postgres" {
+    provide { std.sys.Host, std.Log.Null, stinger.http.Current.Live, crypto.Unaudited, tls.Disabled } {
+        let url = std.sys.Env.var("STINGER_TEST_DATABASE_URL") ?? "postgres://postgres:stinger@127.0.0.1:55433/postgres"
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), stinger.http.Auth.Nobody, Shutdown.Live, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}) } {
+            answers_while_it_serves()
+        }
+    }
+}
+
+fn starts_on(sent: std.sys.Signal) -> bool needs { std.sys.Signals, std.sys.Signals.TestControl, Shutdown } fails { std.sys.IoError } {
+    let w = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer w.close() ?? ()
+    std.sys.Signals.Test.inject(sent)
+    let got = std.sys.Signals.try_recv(w)?
+    assert got == .Some(sent)
+    Shutdown.started()
+}
+
+test "a signal to stop starts the shutdown and another does not" {
+    provide { std.sys.Signals.Test, Shutdown.Live, Shutdown.OnSignal } { assert !starts_on(.Hup)? }
+    provide { std.sys.Signals.Test, Shutdown.Live, Shutdown.OnSignal } { assert starts_on(.Term)? }
+    provide { std.sys.Signals.Test, Shutdown.Live, Shutdown.OnSignal } { assert starts_on(.Int)? }
+}
+
+/// The port the server logged.
+fn port(lines: log.Ring.Buffer) -> u16 needs { std.tasks.Tasks } {
+    while true {
+        for r in lines.snapshot() { for f in r.fields { if f.key == "port" { if f.value is .Uint(n) { return n.to_u16() } } } }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    0
+}
+
+/// The status of `/health` on a connection of its own.
+fn probe(url: str) -> u16 needs { http.Client } {
+    match try http.Client.execute(http.ClientRequest.get(url)) { .Ok(res) => res.status, .Err(_) => 0 }
+}
+
+fn probe_until_stopping(lines: log.Ring.Buffer) -> Vec<u16> needs { http.Client, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    let url = "http://127.0.0.1:${port(lines)}/health"
+    let seen = [probe(url), probe(url)]
+    std.sys.Signals.Test.inject(.Term)
+    // The server sees the signal in its next turn.
+    while seen[1] == 200 { seen[1] = probe(url) }
+    [seen[0], seen[1]]
+}
+
+@timeout(ms: 30000)
+test "probes from outside see 503 before the server is gone" {
+    let lines = log.Ring.Buffer.new(1000)
+    defer lines.close()
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        std.Log.Null, log.Ring(lines), sql.sqlite.Memory, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup,
+        http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
+        stinger.http.Current.Live, stinger.http.Auth.Nobody, Shutdown.Live, Shutdown.OnSignal, Health.Live, Health.Http.App, stinger.http.Stack(rules(), .{}),
+    } {
+        scope {
+            let client = fork { probe_until_stopping(lines) }
+            let ended = try { stinger.http.serve(0, .{ linger_ms: 5000 })?; true } catch { stinger.http.BadRoutes { .. } | std.sys.IoError { .. } => false }
+            assert client.join_ok() == [200, 503]
+            assert ended
+        }
+    } }
+}

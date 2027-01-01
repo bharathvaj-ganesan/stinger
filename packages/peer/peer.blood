@@ -1,0 +1,21 @@
+namespace stinger.peer
+
+/// The one call into C. Only `main` and tests can provide it, and their package needs
+/// `allow_ffi: true` on its `Dep` of this one.
+pub shareable extern service Sys {
+    fn getpeername(fd: i32, mut address: std.os.SockAddrIn, mut len: std.os.SockLen) -> i32 fails { std.os.Errno } = "getpeername";
+}
+
+/// Asks the system:
+///
+///     provide { stinger.peer.Sys, stinger.peer.Live } { ... stinger.http.serve_with_peers(port)? ... }
+pub layer Live: stinger.http.Sockets needs { Sys } {
+    fn peer(fd: i32) -> Option<std.sys.IpAddr> {
+        let address = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+        let len = std.os.SockLen { len: 128 }
+        try {
+            let _ = Sys.getpeername(fd, mut address, mut len)?
+            std.os.sockaddr_decode(address, len.len)?.ip()
+        }
+    }
+}

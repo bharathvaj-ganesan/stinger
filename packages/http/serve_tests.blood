@@ -74,7 +74,7 @@ fn talk(base: str, server: http.ServerHandle) -> Vec<str> needs { Gate, http.Cli
 @timeout(ms: 30000)
 test "a slow request holds up nobody, and a signal lets it finish" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide {
-        std.Log.Null, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup,
+        std.Log.Null, Sockets.Unknown, std.sys.Signals.Test, tls.Disabled, http.LiteralLookup,
         http.ClientFetch(.{ allow_http: true, allow_private_ips: true }),
         Gate.Live, Current.Live, Auth.Nobody, Live.App, Live.Http.App, Stack(rules("", Live.Http.contract(), Live.access()), .{}),
     } {

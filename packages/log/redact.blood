@@ -1,0 +1,251 @@
+/// Takes secrets out of log records before anything writes them.
+///
+/// After Groot's logger, https://github.com/AshikNesin/groot, MIT, Ashik Nesin.
+namespace stinger.log
+
+pub const REDACTED: str = "[REDACTED]"
+
+/// Replaces the value of every field with a secret's name, and tokens it recognizes in any text. Put
+/// it last in `provide`, after every layer that writes:
+///
+///     provide { std.Log.Null, log.Stderr(.{}), stinger.log.Redact } { ... }
+pub layer Redact: std.Log needs { std.Log } {
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let clean = redact_fields(fields)
+        std.Log.emit(level, target, ctx, redact(msg), as_fields(clean))
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let clean = redact_fields(fields)
+        std.Log.begin_span(level, target, parent, redact(name), as_fields(clean))
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let clean = redact_fields(fields)
+        std.Log.end_span(move open, status, as_fields(clean))
+    }
+    ..
+}
+
+pub fn redact_fields(fields: [std.log.Field]) -> Vec<std.log.OwnedField> {
+    let out: Vec<std.log.OwnedField> = []
+    for f in fields {
+        let clean = std.log.OwnedField.from_field(f)
+        if is_secret_name(clean.key) { clean.value = .Str(REDACTED.clone()) }
+        else if clean.value is .Str(text) { clean.value = .Str(redact(text)) }
+        out.push(clean)
+    }
+    out
+}
+
+priv fn as_fields(owned: [std.log.OwnedField]) -> Vec<std.log.Field> {
+    let out: Vec<std.log.Field> = []
+    for i in 0..owned.len() { out.push(as_field(owned[i])) }
+    out
+}
+
+priv fn as_field(f: std.log.OwnedField) -> std.log.Field {
+    match f.value {
+        .Str(v) => .Str(f.key, v),
+        .Int(v) => .Int(f.key, v),
+        .Uint(v) => .Uint(f.key, v),
+        .Float(v) => .Float(f.key, v),
+        .Bool(v) => .Bool(f.key, v),
+    }
+}
+
+/// Secret wherever they stand in a name: `smtpPassword`, `password_hash`, `x-api-key`.
+priv const SECRET_PARTS: [str; 12] = [
+    "password", "passwd", "passphrase", "secret", "authorization", "cookie", "credential", "apikey", "privatekey", "accesskey",
+    "cardnumber", "authkey",
+]
+
+/// Secret only as a whole word, because others contain them: `token_id`, but not `tokens_used`.
+priv const SECRET_WORDS: [str; 8] = ["token", "otp", "totp", "pin", "cvc", "cvv", "jwt", "bearer"]
+
+/// Whether a field with this name is taken for a secret. Case and separators do not matter.
+pub fn is_secret_name(name: str) -> bool {
+    let joined = ""
+    let word = ""
+    let was_lower = false
+    for i in 0..name.len() {
+        let b = name.byte(i) & 0x7f
+        let upper = b >= 'A' && b <= 'Z'
+        let letter = name.byte(i) < 128 && std.text.is_ascii_alnum(b)
+        if !letter || upper && was_lower {
+            if is_secret_word(word) { return true }
+            word = ""
+        }
+        was_lower = letter && !upper
+        if letter {
+            word.push_byte(b | (if upper { 0x20 } else { 0 }))
+            joined.push_byte(b | (if upper { 0x20 } else { 0 }))
+        }
+    }
+    if is_secret_word(word) { return true }
+    for part in SECRET_PARTS { if joined.contains(part) { return true } }
+    false
+}
+
+priv fn is_secret_word(word: str) -> bool {
+    for w in SECRET_WORDS { if w == word { return true } }
+    false
+}
+
+/// How tokens of well-known services begin.
+priv const PREFIXES: [str; 23] = [
+    "sk-", "sk_live_", "sk_test_", "rk_live_", "rk_test_", "whsec_", "re_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+    "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "AKIA", "ASIA", "AIza", "npm_",
+]
+
+/// `text` without the secrets that can be told by their shape: bearer and basic credentials, JSON web
+/// tokens, keys of well-known services, private keys, the password in a URL, and what follows a
+/// secret's name as `name=value` or `"name": "value"`. Any other secret stays, so log it under a name
+/// that says what it is.
+pub fn redact(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let at: u64 = 0
+    while at < b.len() {
+        let (keep, until) = secret_at(b, at)
+        if until > at {
+            out.push_bytes(b[at..keep])
+            out.push_str(REDACTED)
+            at = until
+        } else {
+            out.push_byte(b[at])
+            at += 1
+        }
+    }
+    out.to_str() ?? REDACTED
+}
+
+/// The secret that begins at `at`: where the part to keep ends, and where the secret ends. The
+/// second is `at` when there is none. Every search stops soon or leads to a replacement, so the
+/// time rises with the length of the text and not with its square.
+priv fn secret_at(b: [u8], at: u64) -> (u64, u64) {
+    if b[at] == '-' && starts(b, at, "-----BEGIN ") {
+        let end = private_key_end(b, at)
+        if end > at { return (at, end) }
+    }
+    if b[at] == ':' && starts(b, at, "://") {
+        let (from, to) = url_password(b, at + 3)
+        if to > from { return (from, to) }
+    }
+    if at > 0 && is_word(b[at - 1]) || !is_word(b[at]) { return (at, at) }
+
+    let end = run(b, at, is_word)
+    let value = after_scheme(b, at, end)
+    if value > end {
+        let stop = run(b, value, is_credential)
+        if looks_random(b, value, stop, 8) { return (value, stop) }
+    }
+    if starts(b, at, "eyJ") {
+        let stop = run(b, at, is_jwt)
+        let dots: u64 = 0
+        for i in at..stop { if b[i] == '.' { dots += 1 } }
+        if dots >= 2 { return (at, stop) }
+    }
+    for p in PREFIXES {
+        if starts(b, at, p) && looks_random(b, at + p.len(), end, 16) { return (at, end) }
+    }
+    let name = std.text.from_utf8_lossy(b[at..end])
+    if is_secret_name(name) {
+        let (from, to) = assigned(b, end)
+        if to > from { return (from, to) }
+    }
+    (at, at)
+}
+
+priv fn starts(b: [u8], at: u64, what: str) -> bool {
+    let w: [u8] = what
+    if b.len() - at < w.len() { return false }
+    for i in 0..w.len() { if b[at + i] != w[i] { return false } }
+    true
+}
+
+/// Where the bytes from `at` that `f` accepts end.
+priv fn run(b: [u8], at: u64, f: u8 -> bool) -> u64 {
+    let end = at
+    while end < b.len() && f(b[end]) { end += 1 }
+    end
+}
+
+priv fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+priv fn is_jwt(c: u8) -> bool { is_word(c) || c == '.' }
+priv fn is_credential(c: u8) -> bool { is_jwt(c) || c == '~' || c == '+' || c == '/' || c == '=' }
+priv fn is_unquoted(c: u8) -> bool { c > ' ' && c != '&' && c != ',' && c != ';' && c != '"' && c != '\'' && c != ')' && c != '}' && c != ']' && c != '<' }
+priv fn is_url(c: u8) -> bool { c > ' ' && c != '"' && c != '\'' && c != '<' && c != '>' }
+
+/// Long enough, and with a digit or a capital, which a plain word has not.
+priv fn looks_random(b: [u8], from: u64, to: u64, least: u64) -> bool {
+    if to < from + least { return false }
+    for i in from..to { if b[i] >= '0' && b[i] <= '9' || b[i] >= 'A' && b[i] <= 'Z' { return true } }
+    false
+}
+
+/// Where the credentials begin if the word is `Bearer` or `Basic`, else 0.
+priv fn after_scheme(b: [u8], at: u64, end: u64) -> u64 {
+    if end == b.len() || b[end] != ' ' { return 0 }
+    let word = std.text.from_utf8_lossy(b[at..end])
+    if !word.eq_ignore_ascii_case("bearer") && !word.eq_ignore_ascii_case("basic") { return 0 }
+    run(b, end, { c => c == ' ' })
+}
+
+/// The value after a name that ends at `end`, in `name=value`, `"name": "value"` and the same inside
+/// a JSON string, where the quotes have backslashes.
+priv fn assigned(b: [u8], end: u64) -> (u64, u64) {
+    let none = (end, end)
+    let quoted = run(b, end, { c => c == '\\' })
+    let colon = quoted < b.len() && b[quoted] == '"'
+    let at = if colon { quoted + 1 } else { end }
+    if colon { at = run(b, at, { c => c == ' ' }) }
+    if at >= b.len() || b[at] != (if colon { ':' } else { '=' }) { return none }
+    at = run(b, at + 1, { c => c == ' ' })
+    let slashes = run(b, at, { c => c == '\\' }) - at
+    let open = at + slashes
+    if open >= b.len() || b[open] != '"' { return (at, run(b, at, is_unquoted)) }
+    let from = open + 1
+    let before: u64 = 0
+    for i in from..b.len() {
+        if b[i] == '"' && before <= slashes { return (from, i - before) }
+        before = if b[i] == '\\' { before + 1 } else { 0 }
+    }
+    (from, b.len())
+}
+
+/// The password of `user:password@host`, or all before the `@` if there is no colon. `at` is after
+/// the `://`.
+priv fn url_password(b: [u8], at: u64) -> (u64, u64) {
+    let limit = std.num.min(b.len(), at + 1024)
+    let colon: Option<u64> = .None
+    let path: Option<u64> = .None
+    let sign: Option<u64> = .None
+    for i in at..limit {
+        let c = b[i]
+        if !is_url(c) { break }
+        if c == '@' && (path is .None || colon is .Some(_)) { sign = .Some(i) }
+        if path is .None {
+            if c == ':' && colon is .None { colon = .Some(i) }
+            if c == '/' || c == '?' || c == '#' { path = .Some(i) }
+        }
+    }
+    let .Some(end) = sign else { return (at, at) }
+    let .Some(from) = colon else { return (at, end) }
+    // `host:80/a@b` has a port there, while a password may hold a slash that should be escaped.
+    if path is .Some(p) { if p < end && run(b, from + 1, { c => c >= '0' && c <= '9' }) == p { return (at, at) } }
+    (from + 1, end)
+}
+
+priv fn private_key_end(b: [u8], at: u64) -> u64 {
+    let label = std.num.min(b.len(), at + 64)
+    let is_private = for i in at..label { if starts(b, i, "PRIVATE KEY-----") { break true } } else { false }
+    if !is_private { return at }
+    for i in at + 11..b.len() {
+        if b[i] == '-' && starts(b, i, "-----END ") {
+            // Past the dashes that follow the label.
+            let dashes = i + 9
+            while dashes < b.len() && b[dashes] != '-' { dashes += 1 }
+            return run(b, dashes, { c => c == '-' })
+        }
+    }
+    b.len()
+}
