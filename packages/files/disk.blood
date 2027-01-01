@@ -1,0 +1,354 @@
+/// Objects as files below one folder. Each file starts with the content type, version and time of
+/// its object, so one rename replaces all of it at once.
+///
+/// A name on disk is the name in the key with everything but `a-z 0-9 . _ -` as `%xx`, which keeps
+/// names apart on disks that ignore case or normalize accents. A file's name ends in `@`, so
+/// `a` and `a/b` can both be objects. A name too long for the disk goes on in a folder ending in `+`.
+namespace stinger.files
+
+priv const MAGIC: str = "stinger1"
+/// Magic, version, time, and length of the content type, which follows.
+priv const FIXED_HEADER: u64 = 50
+priv const LONGEST_HEADER: u64 = FIXED_HEADER + 255
+priv const LONGEST_NAME: u64 = 200
+/// Uploads in progress. Encoded names never start with a dot.
+priv const PARTIAL: str = ".partial"
+/// After this many seconds, a partial upload was left behind by a crash.
+priv const STALE_SECONDS: i64 = 86_400
+
+/// Opens the folder `root`, creating it if it is missing. Several processes may share it.
+pub layer Files.Disk(root: str): Files needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let base: str = open_root(root)?
+
+    fn head(key: Key) -> Option<Object> fails { Fault } {
+        let .Some((fd, object)) = open_object(base, key)? else { return .None }
+        std.sys.Fs.close_quiet(move fd)
+        .Some(object)
+    }
+
+    fn read(object: Object, at: u64, most: u64, mut out: std.bytes.Bytes) fails { Fault } {
+        let .Some((fd, now)) = open_object(base, object.key)? else { fail .Changed }
+        defer std.sys.Fs.close_quiet(move fd)
+        if now.version != object.version { fail .Changed }
+        if at >= now.size { return }
+        let wanted = std.num.min(most, now.size - at)
+        if disk(try std.sys.Fs.read_at(fd, header_size(now.content_type) + at, wanted, mut out))? < wanted { fail .Changed }
+    }
+
+    fn begin(key: Key, content_type: str) -> Upload fails { Fault } {
+        let id = new_id()?
+        if !is_dir("$base/$PARTIAL")? { fail Fault.Unavailable { cause: "$base/$PARTIAL is not a folder" } }
+        let fd = disk(try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$base/$PARTIAL/$id"), .CreateNew, 0o600))?
+        std.sys.Fs.close_quiet(move fd)
+        Upload { id, key: key.clone(), content_type: media_type(content_type), size: 0 }
+    }
+
+    fn append(mut upload: Upload, bytes: [u8]) fails { Fault } {
+        let fd = disk(try std.sys.Fs.open("$base/$PARTIAL/${upload.id}", .WriteOnlyNoFollow))?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = disk(try std.sys.Fs.write_at(fd, header_size(upload.content_type) + upload.size, bytes))?
+        upload.size += bytes.len()
+    }
+
+    fn finish(move upload: Upload) -> Object fails { Fault } {
+        let Upload { id, key, content_type, size } = move upload
+        let object = Object { key, size, content_type, modified: std.sys.Clock.wall(), version: id }
+        let partial = "$base/$PARTIAL/${object.version}"
+        errdefer { std.sys.Fs.remove(partial) ?? () }
+        seal(partial, object)?
+        place(base, partial, object.key)?
+        object
+    }
+
+    fn abort(move upload: Upload) {
+        let Upload { id, .. } = move upload
+        std.sys.Fs.remove("$base/$PARTIAL/$id") ?? ()
+    }
+
+    fn rename(r#from: Key, to: Key) fails { Fault } {
+        let .Some((fd, _)) = open_object(base, r#from)? else { fail .Missing }
+        std.sys.Fs.close_quiet(move fd)
+        if r#from == to { return }
+        let source = "$base/${object_path(r#from.text)}"
+        place(base, source, to) catch { e => if kind_at(source)? is .None { fail .Missing } else { fail e } }
+        prune(base, r#from)
+    }
+
+    fn delete(keys: [Key]) fails { Fault } {
+        for key in keys {
+            let path = object_path(key.text)
+            if !has_folders(base, path)? { continue }
+            match try std.sys.Fs.remove("$base/$path") {
+                .Ok(_) => prune(base, key),
+                .Err(e) => if !is_absent(e.kind) { fail fault(e) },
+            }
+        }
+    }
+
+    fn list(query: Query) -> Page fails { Fault } {
+        let filler = new_filler(query.limit)
+        let folder = query.prefix[..folder_end(query.prefix)].clone()
+        // A prefix that no key can have matches nothing, and must not reach the disk.
+        if folder != "" && (try Key.parse(folder[..folder.len() - 1].clone())).is_err() { return filler.page }
+        let path = folder_path(folder)
+        if path == "" || has_folders(base, "$path/x")? { let _ = walk(base, path, folder, query, mut filler)? }
+        filler.page
+    }
+}
+
+// ── Names ───────────────────────────────────────────────────────────────────────────────────────
+
+priv fn encode_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || (b == '.' && i > 0)
+        if plain && b < 128 { out.push_byte(b) } else { out.push("%"); std.enc.push_hex(mut out, [b], 1) }
+    }
+    out
+}
+
+/// The name behind `text`, or `None` for a file this package did not write.
+priv fn decode_name(text: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < text.len() {
+        if text.byte(at) != '%' { out.push_byte(text.byte(at)); at += 1; continue }
+        if at + 3 > text.len() { return .None }
+        let (.Some(high), .Some(low)) = (std.enc.hex_nibble(text.byte(at + 1)), std.enc.hex_nibble(text.byte(at + 2))) else { return .None }
+        out.push_byte(high * 16 + low)
+        at += 3
+    }
+    let name = match try out.into_str() { .Ok(name) => name, .Err(_) => return .None }
+    if encode_name(name) == text { .Some(name) } else { .None }
+}
+
+/// `a/b/` as a path below the root, without a slash at the end.
+priv fn folder_path(folder: str) -> str {
+    let out = ""
+    for name in std.text.split_views(folder, "/") {
+        if name == "" { continue }
+        let rest = encode_name(name.to_owned())
+        while rest.len() > LONGEST_NAME {
+            add_name(mut out, "${rest[..LONGEST_NAME]}+")
+            rest = rest[LONGEST_NAME..].clone()
+        }
+        add_name(mut out, rest)
+    }
+    out
+}
+
+priv fn add_name(mut path: str, name: str) { if path != "" { path.push("/") }; path.push(name) }
+
+priv fn object_path(key: str) -> str { "${folder_path(key)}@" }
+
+// ── Files ───────────────────────────────────────────────────────────────────────────────────────
+
+priv fn fault(e: std.sys.IoError) -> Fault {
+    if is_code(e, std.os.ENAMETOOLONG) { .TooLong } else { .Unavailable { cause: "$e" } }
+}
+
+priv fn is_code(e: std.sys.IoError, code: i32) -> bool { e.kind == std.sys.io_of(code, "").kind }
+
+priv fn disk<T: ?Discard>(move result: Result<T, std.sys.IoError>) -> T fails { Fault } {
+    match move result { .Ok(value) => value, .Err(e) => fail fault(e) }
+}
+
+priv fn is_absent(kind: std.sys.IoKind) -> bool { kind is .NotFound | .NotDir }
+
+/// What is at `path` itself, without following a link.
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { Fault } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => .Some(stat.kind),
+        .Err(e) => if is_absent(e.kind) { .None } else { fail fault(e) },
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } fails { Fault } { kind_at(path)? is .Some(.Dir) }
+
+/// Whether every folder on the way to `path` is a real one. A symbolic link could lead out of the
+/// root. Keys cannot make one, but someone with access to the disk can.
+priv fn has_folders(base: str, path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    for i in 0..path.len() {
+        if path.byte(i) == '/' && !is_dir("$base/${path[..i]}")? { return false }
+    }
+    true
+}
+
+priv fn open_root(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if root == "" { fail Fault.Unavailable { cause: "the storage folder has no name" } }
+    disk(try std.sys.Fs.make_dir_all(root))?
+    let base = disk(try std.sys.Fs.resolve(root))?
+    let partial = "$base/$PARTIAL"
+    let _ = make_folders(base, "$PARTIAL/")?
+    let oldest = std.sys.Clock.wall().ns - STALE_SECONDS * 1_000_000_000
+    for entry in disk(try std.sys.Fs.list(partial))? {
+        let path = "$partial/${entry.name}"
+        // Another process may finish or remove it at the same moment.
+        if (try std.sys.Fs.lstat(path)) is .Ok(stat) && stat.modified.ns < oldest { std.sys.Fs.remove(path) ?? () }
+    }
+    base
+}
+
+priv fn sync_dir(path: str) needs { std.sys.Fs } fails { Fault } { disk(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)))? }
+
+priv fn header_size(content_type: str) -> u64 { FIXED_HEADER + content_type.len() }
+
+/// Opens the file of an object and reads its header. `None` when there is no such object.
+priv fn open_object(base: str, key: Key) -> Option<(std.os.Fd, Object)> needs { std.sys.Fs } fails { Fault } {
+    let path = object_path(key.text)
+    if !has_folders(base, path)? { return .None }
+    let fd = match try std.sys.Fs.open("$base/$path", .ReadNonBlockNoFollow) {
+        .Ok(fd) => fd,
+        // A symbolic link is refused as one loop too many.
+        .Err(e) => if is_absent(e.kind) || is_code(e, std.os.ELOOP) { return .None } else { fail fault(e) },
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stat = disk(try std.sys.Fs.stat_fd(fd))?
+    let header = std.bytes.Bytes.new()
+    if stat.kind is .File { let _ = disk(try std.sys.Fs.read_at(fd, 0, LONGEST_HEADER, mut header))? }
+    match read_header(key, stat.len, header) {
+        .Some(object) => .Some((move fd, object)),
+        .None => { std.sys.Fs.close_quiet(move fd); .None },
+    }
+}
+
+priv fn write_header(object: Object) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(MAGIC)
+    out.push_str(object.version)
+    out.push_u64_le(object.modified.ns.to_u64())
+    out.push_u16_le(object.content_type.len().to_u16())
+    out.push_str(object.content_type)
+    out
+}
+
+priv fn read_header(key: Key, file_size: u64, header: std.bytes.Bytes) -> Option<Object> {
+    let r = std.bytes.Reader.new(header.view_of())
+    let .Some(magic) = r.take(MAGIC.len()) else { return .None }
+    if !std.bytes.eq(magic, MAGIC) { return .None }
+    let .Some(version) = r.take(32) else { return .None }
+    let .Some(modified) = r.u64_le() else { return .None }
+    let .Some(type_size) = r.u16_le() else { return .None }
+    let .Some(content_type) = r.take(type_size.to_u64()) else { return .None }
+    if file_size < r.pos() { return .None }
+    .Some(Object {
+        key: key.clone(), size: file_size - r.pos(), content_type: std.text.from_utf8_lossy(content_type),
+        modified: .{ ns: modified.to_i64() }, version: std.text.from_utf8_lossy(version),
+    })
+}
+
+/// Completes the file and waits until the disk has it, so that a name never points at less.
+priv fn seal(path: str, object: Object) needs { std.sys.Fs } fails { Fault } {
+    let fd = disk(try std.sys.Fs.open(path, .WriteOnlyNoFollow))?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = disk(try std.sys.Fs.write_at(fd, 0, write_header(object)))?
+    disk(try std.sys.Fs.sync(fd, .Stable))?
+}
+
+/// Renames a file to where `key` lives, creating the folders on the way.
+priv fn place(base: str, file: str, key: Key) needs { std.sys.Fs } fails { Fault } {
+    let path = object_path(key.text)
+    errdefer prune(base, key)
+    // Deleting the last object of a folder removes the folder, perhaps just before the rename.
+    for _ in 0..100 {
+        if !make_folders(base, path)? { continue }
+        match try std.sys.Fs.rename(file, "$base/$path") {
+            .Ok(_) => { sync_dir("$base/${path[..folder_end(path)]}")?; return },
+            .Err(e) => if !(e.kind is .NotFound) { fail fault(e) },
+        }
+    }
+    fail Fault.Unavailable { cause: "$base/$path cannot be put in place" }
+}
+
+/// Returns whether all folders were made. Not if someone removed one of them in the meantime.
+priv fn make_folders(base: str, path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        let folder = "$base/${path[..i]}"
+        if is_dir(folder)? { continue }
+        match try std.sys.Fs.create_dir_mode(folder, 0o700) {
+            .Ok(_) => sync_dir("$base/${path[..folder_end(path[..i].clone())]}")?,
+            .Err(e) => {
+                if e.kind is .NotFound { return false }
+                if !(e.kind is .Exists) { fail fault(e) }
+                // Another upload made it, or this is a file or a link and stays so.
+                if kind_at(folder)? is .Some(.File | .Symlink | .Other) { fail Fault.Unavailable { cause: "$folder is not a folder" } }
+            },
+        }
+    }
+    true
+}
+
+/// Removes the folders that `key` leaves empty. The disk refuses to remove one that is not.
+priv fn prune(base: str, key: Key) needs { std.sys.Fs } {
+    let path = object_path(key.text)
+    while folder_end(path) > 0 {
+        path = path[..folder_end(path) - 1].clone()
+        match try kind_at("$base/$path") {
+            .Ok(.Some(.Dir)) => if (try std.sys.Fs.remove("$base/$path")).is_err() { return },
+            .Ok(.None) | .Err(.TooLong) => (),
+            _ => return,
+        }
+    }
+}
+
+// ── Listing ─────────────────────────────────────────────────────────────────────────────────────
+
+/// What one folder holds. `name` ends in `/` for a folder.
+priv struct Child { name: str, path: str }
+
+priv fn children(base: str, path: str, start: str, mut out: Vec<Child>) needs { std.sys.Fs } fails { Fault } {
+    let entries = match try std.sys.Fs.list(if path == "" { base.clone() } else { "$base/$path" }) {
+        .Ok(entries) => entries,
+        .Err(e) => if is_absent(e.kind) { return } else { fail fault(e) },
+    }
+    for entry in entries {
+        let below = if path == "" { entry.name.clone() } else { "$path/${entry.name}" }
+        let text = "$start${entry.name}"
+        let folder = entry.kind is .Dir
+        if folder && text.ends_with("+") { children(base, below, text[..text.len() - 1].clone(), mut out)?; continue }
+        if !folder && !(entry.kind is .File && text.ends_with("@")) { continue }
+        let encoded = if folder { text } else { text[..text.len() - 1].clone() }
+        if decode_name(encoded) is .Some(name) && name != "" { out.push(Child { name: if folder { "$name/" } else { name }, path: below }) }
+    }
+}
+
+/// Adds what is below the folder `prefix` in the order of the keys. Returns whether to go on.
+priv fn walk(base: str, path: str, prefix: str, query: Query, mut filler: Filler) -> bool needs { std.sys.Fs } fails { Fault } {
+    let found: Vec<Child> = []
+    children(base, path, "", mut found)?
+    found.sort_by_key { c => c.name.clone() }
+    for child in found {
+        let full = "$prefix${child.name}"
+        if !full.starts_with(query.prefix) { continue }
+        if child.name.ends_with("/") {
+            if query.by_folder {
+                // A crash can leave an empty folder behind.
+                if full <= query.cursor || !holds_object(base, child.path)? { continue }
+                if !take_entry(mut filler, full) { return false }
+                filler.page.folders.push(full)
+            } else {
+                // Everything in the folder comes before the cursor.
+                if full < query.cursor && !query.cursor.starts_with(full) { continue }
+                if !walk(base, child.path, full, query, mut filler)? { return false }
+            }
+            continue
+        }
+        if full <= query.cursor { continue }
+        let key = match try Key.parse(full) { .Ok(key) => key, .Err(_) => continue }
+        let .Some((fd, object)) = open_object(base, key)? else { continue }
+        std.sys.Fs.close_quiet(move fd)
+        if !take_entry(mut filler, full) { return false }
+        filler.page.objects.push(object)
+    }
+    true
+}
+
+priv fn holds_object(base: str, path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    let found: Vec<Child> = []
+    children(base, path, "", mut found)?
+    for child in found { if !child.name.ends_with("/") { return true } }
+    for child in found { if child.name.ends_with("/") && holds_object(base, child.path)? { return true } }
+    false
+}

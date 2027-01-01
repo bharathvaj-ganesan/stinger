@@ -1,0 +1,14 @@
+/// File storage: one service with layers for disk and memory, and an HTTP API for signed-in callers.
+Package {
+    name: "stinger.files"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "stinger.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_caps: [.Env, .Stdio]
+    test_deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "zip", source: .Blood, caps: [] }
+    ]
+}
