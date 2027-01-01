@@ -4,11 +4,16 @@
 /// does, and has one time limit for all requests. But it reads and waits through services, so the
 /// layers here count what arrives on each connection and end the ones that go too far:
 ///
-/// - A request has `idle_ms` to arrive, unless its body is large, which is more than the default limit.
+/// - The head of a request has `head_ms` to arrive once it began, and the whole of it `idle_ms`, unless
+///   its body is large, which is more than the default limit.
+/// - When nearly all connections are taken, each new one ends another: the address with the most of them
+///   loses the one that has waited longest. So nobody can take them all, and a proxy needs no exception.
 /// - A large body has as long as it needs, but must not stay below `min_pace`. Its size must be declared.
 /// - All large bodies together have `max_body_memory`. Only bytes that are here count, so a client who
 ///   announces much and sends little holds nothing. When the memory is full, the address that has
 ///   most of it loses its slowest upload.
+/// - Who sends a large body to a route that is not public is asked for while it arrives, on a thread of
+///   its own. Without a caller the upload ends. Until the answer is there, it is the first to make way.
 namespace stinger.http
 
 /// What the connection thread tells about each connection, and what it asks.
@@ -19,8 +24,12 @@ priv shareable service Bodies {
     fn received(fd: i32, n: u64, now: u64) -> bool
     fn sent(fd: i32, now: u64)
 
-    /// Whether a large body may come. `here` is how much of it came with the headers.
-    fn admit(conn: http.ConnId, size: u64, here: u64, now: u64) -> bool
+    /// The headers of the next request are complete.
+    fn headed(conn: http.ConnId)
+    /// Whether a large body may come. `here` is how much of it came with the headers, and `known` whether
+    /// its sender may send it. If not, `answer` has to say.
+    fn admit(conn: http.ConnId, request: u64, size: u64, here: u64, known: bool, now: u64) -> bool
+    fn answer(conn: http.ConnId, request: u64, welcome: bool)
     /// The request was answered without reading its body. What still comes is thrown away.
     fn refused(conn: http.ConnId)
     /// The request is complete and a handler has it until `release`.
@@ -40,13 +49,16 @@ priv struct Limits {
     memory: u64,
     pace: u64,
     window_ms: u64,
+    head_ms: u64,
     idle_ms: u64,
+    /// Open connections before new ones end old ones.
+    connections: u64,
 }
 
-/// A large body on its way. `before` and `lately` are what came in the last two stretches of
+/// A large body on its way. `request` is the end of its number. `before` and `lately` are what came in the last two stretches of
 /// `STRETCH_MS`, the second from `turn` on. `here` may count the headers as well. `fine` is when it last was fast enough.
 @derive(Copy)
-priv struct Body { size: u64, here: u64, started: u64, turn: u64, fine: u64, before: u64 = 0, lately: u64 = 0 }
+priv struct Body { request: u32, known: bool, size: u64, here: u64, started: u64, turn: u64, fine: u64, before: u64 = 0, lately: u64 = 0 }
 
 priv const STRETCH_MS: u64 = 2000
 
@@ -57,6 +69,9 @@ priv struct Line {
     since: u64,
     /// Bytes since the last complete request.
     unread: u64 = 0,
+    /// When the first bytes of the next request came, until its headers are complete.
+    begun: Option<u64> = .None,
+    headed: bool = false,
     busy: bool = false,
     refused: bool = false,
     cut: bool = false,
@@ -79,6 +94,7 @@ priv layer TrackedBodies(limits: Limits): Bodies {
             forget(mut l, fd)
             l.by_conn.insert(conn.raw(), fd)
             l.all.insert(fd, Line { conn, group: group_of(address), since: now })
+            make_way(mut l, fd, limits)
         }
     }
     fn closed(fd: i32) { lines.with { mut l => forget(mut l, fd) } }
@@ -87,6 +103,7 @@ priv layer TrackedBodies(limits: Limits): Bodies {
         lines.with { mut l =>
             let .Some(line) = l.all.remove(fd) else { return true }
             line.unread += n
+            if n > 0 && !line.headed && line.begun is .None { line.begun = .Some(now) }
             if line.body is .Some(b) { line.body = .Some(Body { here: std.num.min(b.size, b.here + n), lately: b.lately + n, ..b }) }
             // A chunked body is twice its size at worst, and answers to what is too large are polite.
             else if !line.refused && line.unread > 2 * limits.ordinary + 262_144 { line.cut = true }
@@ -98,7 +115,22 @@ priv layer TrackedBodies(limits: Limits): Bodies {
     }
     fn sent(fd: i32, now: u64) { lines.with { mut l => if l.all.remove(fd) is .Some(line) { l.all.insert(fd, Line { since: now, ..line }) } } }
 
-    fn admit(conn: http.ConnId, size: u64, here: u64, now: u64) -> bool {
+    fn headed(conn: http.ConnId) {
+        lines.with { mut l => if take_line(mut l, conn) is .Some((fd, line)) { l.all.insert(fd, Line { begun: .None, headed: true, ..line }) } }
+    }
+    fn answer(conn: http.ConnId, request: u64, welcome: bool) {
+        lines.with { mut l =>
+            let .Some((fd, line)) = take_line(mut l, conn) else { return }
+            // Another request may be on its way by now, or the body complete.
+            if line.body is .Some(b) && b.request == request.to_u32() {
+                line.body = .Some(Body { known: welcome, ..b })
+                if !welcome { line.cut = true; l.tell = true }
+            }
+            l.all.insert(fd, line)
+        }
+    }
+
+    fn admit(conn: http.ConnId, request: u64, size: u64, here: u64, known: bool, now: u64) -> bool {
         lines.with { mut l =>
             let .Some(fd) = l.by_conn.get_cloned(conn.raw()) else { return size <= limits.memory }
             let .Some(line) = l.all.remove(fd) else { return false }
@@ -111,7 +143,7 @@ priv layer TrackedBodies(limits: Limits): Bodies {
                 if other.group == line.group && b.size - b.here <= 60 * pace { soon += std.num.min(b.size, b.here + 10 * pace) }
             }
             let fits = soon <= limits.memory
-            if fits { line.body = .Some(Body { size, here: std.num.min(size, here), started: now, turn: now, fine: now }) }
+            if fits { line.body = .Some(Body { request: request.to_u32(), known, size, here: std.num.min(size, here), started: now, turn: now, fine: now }) }
             l.all.insert(fd, line)
             fits
         }
@@ -123,7 +155,7 @@ priv layer TrackedBodies(limits: Limits): Bodies {
         lines.with { mut l =>
             let .Some((fd, line)) = take_line(mut l, conn) else { return }
             if line.body is .Some(b) { l.handled.insert(request, b.here) }
-            l.all.insert(fd, Line { body: .None, busy: true, unread: 0, ..line })
+            l.all.insert(fd, Line { body: .None, busy: true, unread: 0, begun: .None, headed: false, ..line })
         }
     }
     fn answered(conn: http.ConnId, now: u64) {
@@ -178,6 +210,7 @@ priv fn judge(move line: Line, limits: Limits, now: u64) -> Line {
     if line.busy { return line }
     let .Some(b) = line.body else {
         if now > line.since + limits.idle_ms { line.cut = true }
+        if line.begun is .Some(at) && now > at + limits.head_ms { line.cut = true }
         return line
     }
     if pace_of(b, now) >= limits.pace { b.fine = now }
@@ -200,15 +233,38 @@ priv fn make_room(mut l: Lines, limits: Limits, now: u64) {
         if sum <= limits.memory { return }
         let most = 0u64
         for n in held.values_view() { most = std.num.max(most, n) }
+        let unknown = for line in l.all.values_view() { if !line.cut && line.body is .Some(b) && !b.known { break true } } else { false }
         let slowest: Option<(i32, u64)> = .None
         for fd in l.all.keys_view() {
             let .Some(line) = l.all.get_view(fd) else { continue }
             let .Some(b) = line.body else { continue }
-            if line.cut || held.get_cloned(line.group) != .Some(most) { continue }
+            if line.cut || (if unknown { b.known } else { held.get_cloned(line.group) != .Some(most) }) { continue }
             let pace = pace_of(b, now)
             if slowest is .None || slowest is .Some((_, least)) && pace < least { slowest = .Some((fd, pace)) }
         }
         let .Some((fd, _)) = slowest else { return }
+        if l.all.remove(fd) is .Some(line) { l.all.insert(fd, Line { cut: true, ..line }) }
+        l.tell = true
+    }
+}
+
+/// Ends connections until there is room again for more than the one that just came.
+priv fn make_way(mut l: Lines, newest: i32, limits: Limits) {
+    while true {
+        let open: Map<str, u64> = Map.new<str, u64>()
+        let sum = 0u64
+        for line in l.all.values_view() { if !line.cut { sum += 1; open.insert(line.group.clone(), (open.get_cloned(line.group) ?? 0) + 1) } }
+        if sum <= limits.connections { return }
+        // A connection whose request is being handled, or that brings a large body, does something.
+        let oldest: Option<(i32, u64, u64)> = .None
+        for fd in l.all.keys_view() {
+            let .Some(line) = l.all.get_view(fd) else { continue }
+            if fd == newest || line.cut || line.busy || line.body is .Some(_) { continue }
+            let n = open.get_cloned(line.group) ?? 0
+            let better = match oldest { .Some((_, most, since)) => n > most || n == most && line.since < since, .None => true }
+            if better { oldest = .Some((fd, n, line.since)) }
+        }
+        let .Some((fd, _, _)) = oldest else { return }
         if l.all.remove(fd) is .Some(line) { l.all.insert(fd, Line { cut: true, ..line }) }
         l.tell = true
     }

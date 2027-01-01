@@ -1,0 +1,78 @@
+/// Files of several accounts in one storage.
+namespace stinger.files
+
+fn people() -> Vec<(std.Redacted<str>, stinger.http.Caller)> {
+    [
+        (std.Redacted.new("ada"), .{ id: "ada" }), (std.Redacted.new("bob"), .{ id: "bob" }), (std.Redacted.new("root"), .{ id: "root", admin: true }),
+        (std.Redacted.new("none"), .{ id: "" }), (std.Redacted.new("up"), .{ id: ".." }), (std.Redacted.new("in"), .{ id: "ada/docs" }),
+    ]
+}
+
+fn as_person(who: str, method: http.Method, path: str, body: str = "", headers: str = "") -> http.Response needs { http.App } {
+    http.call(method, path, "Authorization: Bearer $who$headers", body)
+}
+
+fn put_as(who: str, folder: str, name: str, text: str) -> http.Response needs { http.App } {
+    as_person(who, .Post, "/files/upload", form(folder, [(name.clone(), "text/plain", text.clone())]), "\r\nContent-Type: multipart/form-data; boundary=XyZ")
+}
+
+fn sees(who: str, query: str = "") -> Listing needs { http.App } fails { std.json.Bad } { std.json.decode<Listing>(text_of(as_person(who, .Get, "/files$query")))? }
+
+fn stored_keys() -> Vec<str> needs { Files } fails { Fault } { [o.key.text.clone() for o in Files.list(.{})?.objects] }
+
+test "each account has files of its own, and nobody learns of the others" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(people()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Space.Live(false), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+        let sent = std.json.decode<Uploaded>(text_of(put_as("ada", "docs", "plan.txt", "of Ada")))?
+        assert sent.files[0].path == "docs/plan.txt"
+        assert put_as("bob", "docs", "plan.txt", "of Bob").status == 200
+        let _ = Files.put(key("old.txt")?, "shared before")?
+        assert stored_keys()? == ["accounts/ada/docs/plan.txt", "accounts/bob/docs/plan.txt", "old.txt"]
+
+        // Paths are those of the account, in both directions.
+        assert sees("ada")?.folders == [FolderInfo { path: "docs/", name: "docs" }]
+        assert sees("ada")?.files == []
+        assert sees("ada", "?folder=docs")?.files[0].path == "docs/plan.txt"
+        assert text_of(as_person("ada", .Get, "/files/download?path=docs/plan.txt")) == "of Ada"
+        // An administrator sees no more than anybody else.
+        assert sees("root")? == Listing { folder: "", folders: [], files: [] }
+        for who in ["ada", "root"] {
+            for path in ["accounts/bob/docs/plan.txt", "old.txt", "docs/none"] { assert as_person(who, .Get, "/files/download?path=$path").status == 404 }
+            for path in ["../bob/docs/plan.txt", "/../bob/docs/plan.txt", "docs/../../bob/docs/plan.txt"] {
+                assert as_person(who, .Get, "/files/download?path=$path").status == 422
+                assert as_person(who, .Delete, "/files", "{\"paths\":[\"$path\"]}").status == 422
+                assert as_person(who, .Put, "/files/rename", "{\"from\":\"docs/plan.txt\",\"to\":\"$path\"}").status == 422
+            }
+            assert as_person(who, .Get, "/files?folder=..").status == 422
+            assert as_person(who, .Delete, "/folders?path=../bob").status == 422
+        }
+        // A cursor is only a place in what the account sees.
+        for cursor in ["accounts/a", "accounts/bob/docs/a", "a"] { assert !text_of(as_person("ada", .Get, "/files?cursor=$cursor")).contains("bob") }
+
+        // The archive of everything is of everything one has, and its names start there.
+        let zip = text_of(as_person("ada", .Get, "/folders/download"))
+        assert zip.contains("docs/plan.txt")
+        assert !zip.contains("accounts")
+        assert !zip.contains("of Bob")
+
+        assert as_person("ada", .Put, "/files/rename", "{\"from\":\"docs/plan.txt\",\"to\":\"b.txt\"}").status == 200
+        assert as_person("ada", .Post, "/folders", "{\"path\":\"new\"}").status == 201
+        assert as_person("ada", .Delete, "/files", "{\"paths\":[\"b.txt\",\"accounts/bob/docs/plan.txt\"]}").status == 204
+        assert stored_keys()? == ["accounts/ada/new/.keep", "accounts/bob/docs/plan.txt", "old.txt"]
+        assert as_person("bob", .Delete, "/folders?path=docs").status == 200
+        assert stored_keys()? == ["accounts/ada/new/.keep", "old.txt"]
+
+        // An ID that is no folder of its own gets nothing.
+        for who in ["none", "up", "in"] {
+            assert as_person(who, .Get, "/files").status == 500
+            assert put_as(who, "", "x", "x").status == 500
+        }
+    }
+}
+
+test "a shared space is the same for everybody" {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(people()), Files.Memory, Sender.Buffered(MAX_BUFFERED), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}) } {
+        assert put_as("ada", "docs", "plan.txt", "of Ada").status == 200
+        assert text_of(as_person("bob", .Get, "/files/download?path=docs/plan.txt")) == "of Ada"
+        assert stored_keys()? == ["docs/plan.txt"]
+    }
+}

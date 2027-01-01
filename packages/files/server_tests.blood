@@ -103,7 +103,7 @@ test "100 MB down and up through the server in bounded memory" {
         defer dir.close()?
         provide {
             stinger.http.ErrorPages.None, std.Log.Null, log.Ring(lines), std.sys.Signals.Test, stinger.http.Current.Live, stinger.http.Auth.Tokens(callers()),
-            Files.Disk(dir.path().clone()), Sender.Streaming(.{}), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}),
+            Files.Disk(dir.path().clone()), Sender.Streaming(.{}), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}),
         } {
             put_huge(key("stored")?)?
             let want = huge_check()

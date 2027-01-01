@@ -1,14 +1,14 @@
 /// Who may send how much, first by a clock that the test moves, then on real sockets.
 namespace stinger.http
 
-const LIMITS: Limits = Limits { ordinary: 1000, memory: 300_000, pace: 100, window_ms: 30_000, idle_ms: 60_000 }
+const LIMITS: Limits = Limits { ordinary: 1000, memory: 300_000, pace: 100, window_ms: 30_000, head_ms: 10_000, idle_ms: 60_000, connections: 1000 }
 
 fn conn(n: u32) -> http.ConnId { .{ slot: n, gen: 1 } }
 
 /// Opens connection `n` and starts a body of `size` bytes on it.
 fn start(n: u32, address: str, size: u64, now: u64) -> bool needs { Bodies } {
     Bodies.opened(n.to_i32(), conn(n), (try std.sys.IpAddr.parse(address)).ok(), now)
-    Bodies.admit(conn(n), size, 0, now)
+    Bodies.admit(conn(n), 1, size, 0, true, now)
 }
 
 fn cut(now: u64) -> Vec<u32> needs { Bodies } {
@@ -119,6 +119,71 @@ test "a connection cannot bring more than its request may have" {
     }
 }
 
+test "headers have less time than a request" {
+    provide { TrackedBodies(LIMITS) } {
+        for i in 1..5u32 { Bodies.opened(i.to_i32(), conn(i), .None, 0) }
+        // Two begin after five seconds, and one of them gets its headers through.
+        assert Bodies.received(1, 10, 5000)
+        assert Bodies.received(2, 10, 5000)
+        Bodies.headed(conn(2))
+        assert cut(15_000) == []
+        assert Bodies.received(1, 1, 15_000)
+        assert cut(16_001) == [1]
+        // What answers its first request starts again with the second.
+        Bodies.complete(conn(2), 1)
+        Bodies.answered(conn(2), 20_000)
+        assert Bodies.received(2, 10, 30_000)
+        assert cut(40_000) == [1]
+        assert cut(41_001) == [1, 2]
+    }
+}
+
+test "when connections run out, the address with the most of them loses the one that waited longest" {
+    provide { TrackedBodies(Limits { connections: 6, ..LIMITS }) } {
+        for i in 1..6u32 { Bodies.opened(i.to_i32(), conn(i), (try std.sys.IpAddr.parse("10.0.0.1")).ok(), i.to_u64()) }
+        Bodies.opened(6, conn(6), (try std.sys.IpAddr.parse("10.0.0.2")).ok(), 0)
+        // The first of them is being handled, and the second brings a large body.
+        Bodies.complete(conn(1), 1)
+        assert Bodies.admit(conn(2), 1, 100_000, 0, true, 10)
+        assert cut(1000) == []
+        Bodies.opened(7, conn(7), (try std.sys.IpAddr.parse("10.0.0.3")).ok(), 1001)
+        assert cut(1002) == [3]
+        Bodies.opened(8, conn(8), (try std.sys.IpAddr.parse("10.0.0.3")).ok(), 1003)
+        assert cut(2100) == [3, 4]
+        Bodies.closed(3)
+        Bodies.closed(4)
+        Bodies.opened(9, conn(9), (try std.sys.IpAddr.parse("10.0.0.3")).ok(), 2200)
+        assert cut(3300).len() == 1
+    }
+}
+
+test "an upload without a caller ends, and until that is known it makes way first" {
+    provide { TrackedBodies(LIMITS) } {
+        assert start(1, "10.0.0.1", 200_000, 0)
+        assert Bodies.received(1, 199_000, 1000)
+        Bodies.opened(2, conn(2), (try std.sys.IpAddr.parse("10.0.0.2")).ok(), 0)
+        assert Bodies.admit(conn(2), 7, 200_000, 0, false, 0)
+        // It holds less than the other, and still it is the one to go.
+        assert !Bodies.received(2, 150_000, 1000)
+        assert Bodies.received(1, 1000, 1001)
+
+        Bodies.opened(3, conn(3), (try std.sys.IpAddr.parse("10.0.0.3")).ok(), 0)
+        assert Bodies.admit(conn(3), 8, 50_000, 0, false, 0)
+        Bodies.answer(conn(3), 7, false)
+        assert Bodies.received(3, 10, 1002)
+        Bodies.answer(conn(3), 8, false)
+        assert !Bodies.received(3, 10, 1003)
+        Bodies.opened(4, conn(4), (try std.sys.IpAddr.parse("10.0.0.3")).ok(), 0)
+        assert Bodies.admit(conn(4), 9, 50_000, 0, false, 0)
+        Bodies.answer(conn(4), 9, true)
+        assert Bodies.received(4, 50_000, 1004)
+        // An answer that comes after the body has nothing left to end.
+        Bodies.complete(conn(4), 9)
+        Bodies.answer(conn(4), 9, false)
+        assert Bodies.received(4, 0, 1005)
+    }
+}
+
 // ── On real sockets ─────────────────────────────────────────────────────────────────────────────
 
 const BIG: u64 = 20_000_000
@@ -128,6 +193,9 @@ service Uploads {
     @http.post(path: "/big", max_body: 20_000_000) @public
     @http.raw_body(body)
     fn big(body: [u8]) -> u64
+    @http.post(path: "/mine", max_body: 20_000_000) @session
+    @http.raw_body(body)
+    fn mine(body: [u8]) -> u64
     @http.post(path: "/echo") @public
     @http.body(body)
     fn echo(body: Echo) -> Echo
@@ -136,6 +204,7 @@ service Uploads {
 }
 layer Uploads.Live: Uploads {
     fn big(body: [u8]) -> u64 { body.len() }
+    fn mine(body: [u8]) -> u64 { body.len() }
     fn echo(body: Echo) -> Echo { body.clone() }
     fn fast() -> str { "fast" }
 }
@@ -220,12 +289,37 @@ fn take_time(port: u16) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } fails
     [rest_of(slow), rest_of(idle), status_of(rest_of(large))]
 }
 
+/// Many requests that never end, and then five that do.
+fn crowd(port: u16) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let open = Vec.new_linear<std.os.Fd>()
+    defer hang_up(move open)
+    for _ in 0..200 { open.push_linear(dial(port, "GET /fast HTTP/1.1\r\nHost: x\r\n")?) }
+    [ask(port) for _ in 0..5]
+}
+
+fn mine_head(who: str) -> str { "POST /mine HTTP/1.1\r\nHost: x\r\n${who}Connection: close\r\nContent-Length: $BIG\r\n\r\n" }
+
+/// Large bodies for a route that needs a caller: from nobody, from somebody unknown, and from Ada.
+fn strangers(port: u16) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let nobody = dial(port, mine_head(""))?
+    defer std.sys.Net.close_quiet(move nobody)
+    // Most of this body never comes, so the answer is not about a complete request.
+    let unknown = dial(port, "${mine_head("Authorization: Bearer wrong\r\n")}x")?
+    defer std.sys.Net.close_quiet(move unknown)
+    let out: Vec<str> = [status_of(rest_of(nobody)), status_of(rest_of(unknown))]
+    let ada = dial(port, mine_head("Authorization: Bearer user-token\r\n"))?
+    defer std.sys.Net.close_quiet(move ada)
+    std.sys.Net.send(ada, "x".repeat(BIG))?
+    out.push(status_of(rest_of(ada)))
+    out
+}
+
 @derive(Copy)
-enum Scene { Announce, FillUp, TakeTime }
+enum Scene { Announce, FillUp, TakeTime, Crowd, Strangers }
 
 fn play(scene: Scene, port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Signals.TestControl, std.tasks.Tasks } {
     defer std.sys.Signals.Test.inject(.Term)
-    try { match scene { .Announce => announce(port)?, .FillUp => fill_up(port)?, .TakeTime => take_time(port)? } } catch { e => ["$e"] }
+    try { match scene { .Announce => announce(port)?, .FillUp => fill_up(port)?, .TakeTime => take_time(port)?, .Crowd => crowd(port)?, .Strangers => strangers(port)? } } catch { e => ["$e"] }
 }
 
 /// Runs the server while the scene plays.
@@ -275,4 +369,20 @@ test "a large body may take its time, and nothing else" {
         ErrorPages.None, std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, Current.Live, Auth.Nobody, Uploads.Live, Uploads.Http.App,
         Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
     } { assert seen_by(.TakeTime, .{ workers: 2, idle_ms: 400 })? == ["", "", "200"] } }
+}
+
+@timeout(ms: 30000)
+test "one client cannot take all connections" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        ErrorPages.None, std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, Current.Live, Auth.Nobody, Uploads.Live, Uploads.Http.App,
+        Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
+    } { assert seen_by(.Crowd, .{ workers: 2, max_connections: 64 })? == ["200", "200", "200", "200", "200"] } }
+}
+
+@timeout(ms: 30000)
+test "a large body needs its caller before it is here" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide {
+        ErrorPages.None, std.Log.Null, Sockets.Unknown, Streams.None, std.sys.Signals.Test, Current.Live, Auth.Tokens(demo_callers()), Uploads.Live, Uploads.Http.App,
+        Stack(rules("", Uploads.Http.contract(), Uploads.access()), .{}),
+    } { assert seen_by(.Strangers, .{ workers: 2 })? == ["401", "cut", "200"] } }
 }

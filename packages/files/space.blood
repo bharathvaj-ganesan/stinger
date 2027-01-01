@@ -1,0 +1,27 @@
+/// Which files a caller sees.
+namespace stinger.files
+
+/// The folder of the storage that the API shows to a caller as the root. Every path that comes in is
+/// put below it, and every path that goes out is without it, so nobody learns of anything else.
+pub service Space {
+    /// "" for all of the storage, or a prefix such as `accounts/ada/`.
+    fn folder() -> str fails { http.Answered }
+}
+
+/// Everybody has files of their own, administrators as well: they do not see those of others. With
+/// `shared`, all callers work on the same files and can read, replace and delete each of them.
+pub layer Space.Live(shared: bool): Space needs { stinger.http.Current } {
+    fn folder() -> str fails { http.Answered } {
+        if shared { return "" }
+        let .Some(caller) = stinger.http.Current.caller() else { fail stinger.http.problem(401, "unauthenticated", "This needs a signed-in caller.") }
+        // An empty ID, or one with a slash or dots, would name the folder of somebody else or of all.
+        let folder = if caller.id == "" || caller.id.contains("/") { "" } else { folder_prefix("$ACCOUNTS${caller.id}") ?? "" }
+        if folder == "" {
+            stinger.http.Current.explain("The ID of the caller cannot be a folder.")
+            fail stinger.http.problem(500, "internal_server_error", "")
+        }
+        folder
+    }
+}
+
+priv const ACCOUNTS: str = "accounts/"

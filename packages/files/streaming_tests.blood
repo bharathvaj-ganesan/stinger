@@ -19,7 +19,7 @@ fn get(server: http.TestServer, path: str, headers: [(str, str)] = []) -> http.T
 fn numbers() -> str { let out = ""; for i in 0..40_000 { out.push("${10_000 + i}") }; out }
 
 test "a stream gives the same bytes and headers" {
-    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Streaming(.{}), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}), Streamed } {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Streaming(.{}), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}), Streamed } {
         let server = http.TestServer.new()?
         let object = Files.put(key("big é")?, numbers(), "text/plain")?
         let res = get(server, "/files/download?path=big%20%C3%A9")
@@ -121,7 +121,7 @@ test "a download that starts at the same moment on another thread" {
 // ── Archives ────────────────────────────────────────────────────────────────────────────────────
 
 test "a folder as an archive" {
-    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Streaming(.{}), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}), Streamed } {
+    provide { stinger.http.TestHost, stinger.http.Auth.Tokens(callers()), Files.Memory, Sender.Streaming(.{}), Space.Live(true), Api.Live, Api.Http.App, stinger.http.Stack(rules(), .{}), Streamed } {
         let server = http.TestServer.new()?
         let _ = Files.put(key("x/docs/big")?, numbers())?
         let _ = Files.put(key("x/docs/sub/é.txt")?, "small")?
