@@ -211,25 +211,27 @@ fn oauth(base: str, who: str) -> str needs { http.Client } {
 
 // ── Running both ────────────────────────────────────────────────────────────────────────────────
 
-/// The code of the setup, once the server is there.
-fn setup_code(lines: log.Ring.Buffer) -> str needs { std.tasks.Tasks } {
-    let code = ""
+/// The server prints a code of its own. This is another one, which the database knows.
+const CODE: str = "0123456789abcdef"
+
+fn know_the_code() needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO setup (key) VALUES (${"code:${std.enc.hex_32(std.crypto.sha256(CODE))}"})".exec()? }
+
+/// Waits for the server, and says whether it started.
+fn is_up(lines: log.Ring.Buffer) -> bool needs { std.tasks.Tasks } {
     while true {
         for r in lines.snapshot() {
-            for f in r.fields { if f.key == "path" { if f.value is .Str(text) && text.contains("code=") { code = text.split("code=")[1].clone() } } }
-            if r.msg == "listening" { return code }
-            if r.msg == "refused to start" { return "" }
+            if r.msg == "listening" { return true }
+            if r.msg == "refused to start" { return false }
         }
         std.tasks.sleep(std.time.millis(5)) ?? ()
     }
-    ""
+    false
 }
 
 fn visit(base: str, lines: log.Ring.Buffer) -> bool needs { http.Client, std.tasks.Tasks, std.sys.Signals.TestControl } {
     defer std.sys.Signals.Test.inject(.Term)
-    let code = setup_code(lines)
-    if code == "" { return false }
-    use_the_app(base, code)
+    if !is_up(lines) { return false }
+    use_the_app(base, CODE)
     true
 }
 
@@ -250,6 +252,7 @@ fn side_by_side(c: Config, lines: log.Ring.Buffer) -> u8
         let written = "${lines.snapshot()}"
         assert written.contains("looked for the note")
         assert !written.contains("hunter2")
+        assert !written.contains("setup?code")
         assert visitor.join_ok()
         status
     }
@@ -274,8 +277,8 @@ fn config_for(url: str, port: u16, folder: str) -> Config {
 /// What is off is not there, and the rest is.
 fn miss_what_is_off(base: str, lines: log.Ring.Buffer) -> Vec<u16> needs { http.Client, std.tasks.Tasks, std.sys.Signals.TestControl } {
     defer std.sys.Signals.Test.inject(.Term)
-    let code = setup_code(lines)
-    let _ = ask(base, .Post, "/setup", "", "code=$code&email=ada@example.com&password=correct+horse", "application/x-www-form-urlencoded")
+    let _ = is_up(lines)
+    let _ = ask(base, .Post, "/setup", "", "code=$CODE&email=ada@example.com&password=correct+horse", "application/x-www-form-urlencoded")
     let ada = sign_in(base, "ada@example.com", "correct+horse")
     [ask(base, .Get, path, ada).status for path in ["/mcp", "/.well-known/oauth-authorization-server", "/api/mcp/keys", "/api/files", "/api/passkeys", "/api/passkeys/ceremony/script.js", "/api/me", "/notes", "/admin/api/jobs"]]
 }
@@ -309,6 +312,7 @@ test "features that are off, and settings that cannot work" {
                 // Pending migrations, and then what is wrong in the settings.
                 assert serve(c, rules) == 1
                 assert stinger.db.command(["migrate"], c.migrations)? == 0
+                know_the_code()?
                 assert serve(Config { env: Env { admin_key: .Some(std.Redacted.new("short")), ..c.env.clone() }, ..c.clone() }, rules) == 1
                 assert serve(Config { env: Env { origin: .Some("app.example.com"), ..c.env.clone() }, ..c.clone() }, rules) == 1
                 assert serve(Config { env: Env { trusted_proxies: "10.0.0.0/99", ..c.env.clone() }, ..c.clone() }, rules) == 1
@@ -336,6 +340,7 @@ test "a whole app on sqlite" {
         } {
             let c = config_for("", free_port()?, dir.join("files")?)
             assert stinger.db.command(["migrate"], c.migrations)? == 0
+                know_the_code()?
             assert serve_it(c, lines, c.env.files_dir)? == 0
         }
     }
@@ -365,6 +370,7 @@ test "a whole app on postgres" {
                 } {
                     let c = config_for("", free_port()?, dir.join("files")?)
                     assert stinger.db.command(["migrate"], c.migrations)? == 0
+                know_the_code()?
                     assert serve_it(c, lines, c.env.files_dir)? == 0
                 }
             }

@@ -87,7 +87,7 @@ does not compile. The closure may only put the reply into a message.
 
 ## `stinger.auth`
 
-- The first account needs a one-time code from the server's log, so a stranger cannot claim a new deployment.
+- The first account needs a one-time code that the server prints, so a stranger cannot claim a new deployment.
 - Passwords are Argon2id hashes, made by AWS-LC. Two are made at a time. Unknown emails and wrong passwords get the same
   answer after the same work.
 - A session is a random token. The database has only its SHA-256. Browsers keep it in an `HttpOnly`, `SameSite=Lax` cookie

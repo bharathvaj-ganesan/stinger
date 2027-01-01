@@ -46,7 +46,7 @@ priv fn start(c: Config, app_rules: Vec<stinger.http.Rule>)
     } {
     let known = checked(c)?
     stinger.db.ensure_current(c.migrations)?
-    stinger.auth.announce_setup()?
+    if stinger.auth.open_setup()? is .Some(path) { std.sys.Stdio.eprintln("No account exists yet. Make the first one here: http://localhost:${c.env.port}$path") }
     let rules = [r.clone() for r in app_rules]
     for r in part_rules() { rules.push(r.clone()) }
     // A layer stands to the right of those it needs and of the one it wraps, so the last is the

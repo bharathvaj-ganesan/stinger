@@ -29,8 +29,8 @@ say() { printf '\n== %s\n' "$*"; }
 # Expects a command to end with a status.
 ends() { local want=$1 got=0; shift; "$@" || got=$?; [ "$got" = "$want" ] || { echo "smoke: '$*' ended with $got, not $want" >&2; return 1; }; }
 has() { grep -qF -- "$1" || { echo "smoke: no '$1' in the output" >&2; return 1; }; }
-# The path with the code that opens the setup, from a server's log.
-setup_path() { sed -n 's/.*"path":"\(\/setup?code=[^"]*\)".*/\1/p' "$1" | tail -1; }
+# The path with the code that opens the setup, from what a server printed.
+setup_path() { sed -n 's/.*\(\/setup?code=[0-9a-f]*\).*/\1/p' "$1" | tail -1; }
 answers() { for _ in $(seq "$1"); do curl -s -o /dev/null "http://127.0.0.1:$port/login" && return; sleep 0.5; done; return 1; }
 
 (cd "$home" && blood build stinger.cli.main --dev -o bin/stinger)

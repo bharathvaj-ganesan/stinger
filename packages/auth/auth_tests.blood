@@ -44,7 +44,7 @@ fn setup_and_sessions() needs { http.App, sql.Db } fails { sql.Error } {
     add_code("right")?
     let wrong = post("/setup", "code=wrong&email=ada%40example.com&password=correct+horse")
     assert wrong.status == 422
-    assert text(wrong).contains("Must be the code from the server&#39;s log.")
+    assert text(wrong).contains("Must be the code that the server printed.")
     let short = post("/setup", "code=right&email=ada&password=short")
     assert text(short).contains("Must be an email address.")
     assert text(short).contains("Must have at least 8 characters.")

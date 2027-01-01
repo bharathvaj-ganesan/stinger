@@ -55,6 +55,7 @@ test "a project is complete and named" {
             std.sys.Fs.make_dir_all(std.path.parent(file)?)?
             std.sys.write_text(file, text)?
         }
+        for name in FRAMEWORK { std.sys.Fs.make_dir_all(std.path.join(home, "packages/$name"))? }
         let lite = dir.join("lite")?
         write_project(home, lite, "sqlite")?
         for (path, text) in [

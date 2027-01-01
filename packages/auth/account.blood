@@ -101,15 +101,14 @@ pub fn needs_setup() -> bool needs { sql.Db } fails { sql.Error } {
     sql"SELECT (SELECT count(*) FROM accounts) + (SELECT count(*) FROM setup WHERE key = ${"done"})".scalar<i64>()? == 0
 }
 
-/// While setup is open, logs where to do it. The code in the address keeps a stranger from claiming
-/// a new deployment. Only its hash is stored, so each start makes another one. All work until one
-/// is used.
-pub fn announce_setup() needs { sql.Db, std.Log, std.sys.Random } fails { sql.Error } {
-    if !needs_setup()? { return }
+/// While setup is open, the path where to do it. The code in it keeps a stranger from claiming a new
+/// deployment. Only its hash is stored, so each start makes another one. All work until one is used.
+/// Show it to whoever starts the program, and not in the log, which others read and which is kept.
+pub fn open_setup() -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if !needs_setup()? { return .None }
     let code = std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail sql.Error.Internal })
     let _ = sql"INSERT INTO setup (key) VALUES (${"code:${digest(code)}"})".exec()?
-    let path = "/setup?code=$code"
-    std.Log.log(.Warn, "stinger.auth", "No account exists yet. Open this path to make the first one.", [.Str("path", path)])
+    .Some("/setup?code=$code")
 }
 
 @derive(Eq, Show)
